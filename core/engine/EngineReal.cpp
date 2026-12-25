@@ -478,12 +478,21 @@ namespace
         return a;
     }
 
+    /** The levels of both takes per frame, for followedConfidence. */
+    struct TakeLevels
+    {
+        std::shared_ptr<const engine::LevelTrack> reference, target;
+    };
+
     /** The confidence the planner gets. Every phrase of the target follows the reference, however sure the alignment is of it
         (PlanConfig::confLo), but one under which the reference has hardly any sound has nothing to follow: it stays as it
         was recorded, unless the alignment is sure of it. Those phrases get a value between -1 (weight 0) and 0 (weight 1).
+        What is far below the reference's own singing is no sound of it (a voice or the backing from the singer's headphones, the
+        room); where nothing in the take is sure, the reference may only be resting there, and then what is far below the
+        target's level is none either. Without levels every frame that is not silent counts.
         silentHere: nothing in the whole take is sure and next to none of its sound has any of the reference under it. */
     std::vector<double> followedConfidence (const Alignment& al, const AnalysisData& ref, const AnalysisData& tgt,
-                                            const ReferenceExtent& extent, bool& silentHere)
+                                            const ReferenceExtent& extent, bool& silentHere, const TakeLevels& levels)
     {
         constexpr double kSureLo = 0.4, kSureHi = 0.7;                  // sure of a phrase: not at all / entirely (1.0.0's weight)
         constexpr double kHeardLo = 0.25, kHeardHi = 0.5, kSilentShare = 0.05;
@@ -497,34 +506,55 @@ namespace
         const planner::PlanConfig cfg;
         const auto perFrame = (int64_t) std::max (1.0, std::floor (hopT / al.step + 0.5));
         const auto N = (int64_t) conf.size();
-        int64_t sound = 0, heard = 0;
+        struct Phrase { int64_t a, b, g0, g1; double sure; };
+        std::vector<Phrase> phrases;
         bool anySure = false;
         for (const auto& [a, b] : planner::detail::phrasesFromClasses (ct.data(), ct.size(), hopT, cfg.phraseMergeGapS, cfg.phraseMinS))
         {
             const int64_t g0 = std::max<int64_t> (0, a * perFrame - perFrame / 2), g1 = std::min<int64_t> (N, (b - 1) * perFrame + perFrame / 2 + 1);
             if (g1 <= g0)
                 continue;
-            int64_t snd = 0, has = 0;
+            const double sure = *std::max_element (conf.begin() + g0, conf.begin() + g1);
+            phrases.push_back ({ a, b, g0, g1, sure });
+            anySure = anySure || sure > kSureLo;
+        }
+        // how much of the reference's sound each of its frames is
+        std::vector<double> sings (cr.size());
+        const bool haveLevels = levels.reference != nullptr && levels.target != nullptr && levels.reference->power.size() >= cr.size();
+        double level = haveLevels ? engine::soundLevel (*levels.reference, cr) : 0.0;
+        if (haveLevels && ! anySure)
+            level = std::max (level, engine::soundLevel (*levels.target, ct));
+        for (size_t j = 0; j < cr.size(); ++j)
+            sings[j] = cr[j] == dsp::kClsSilence ? 0.0 : ! haveLevels ? 1.0
+                           : engine::heardWeight (10.0 * std::log10 (std::max (levels.reference->power[j], 1e-14)) - level);
+        double sound = 0.0, heard = 0.0;
+        for (size_t p = 0; p < phrases.size(); ++p)
+        {
+            const auto& [a, b, g0, g1, sure] = phrases[p];
+            double snd = 0.0, has = 0.0;
             for (int64_t k = a; k < b; ++k)
             {
                 if (ct[(size_t) k] == dsp::kClsSilence)
                     continue;
-                ++snd;
+                snd += 1.0;
                 if (! extent.empty() && ! extent.contains ((double) k * hopT))
                     continue;
                 const double j = std::floor (al.tau[(size_t) std::min (N - 1, k * perFrame)] / hopR + 0.5);
-                has += j >= 0.0 && j < (double) cr.size() && cr[(size_t) j] != dsp::kClsSilence ? 1 : 0;
+                has += j >= 0.0 && j < (double) cr.size() ? sings[(size_t) j] : 0.0;
             }
             sound += snd;
             heard += has;
-            const double sure = *std::max_element (conf.begin() + g0, conf.begin() + g1);
-            anySure = anySure || sure > kSureLo;
-            const double share = snd > 0 ? (double) has / (double) snd : 0.0;
+            const double share = snd > 0.0 ? has / snd : 0.0;
             const double follow = std::max ((sure - kSureLo) / (kSureHi - kSureLo), (share - kHeardLo) / (kHeardHi - kHeardLo));
             if (follow < 1.0)
-                std::fill (conf.begin() + g0, conf.begin() + g1, std::max (0.0, follow) - 1.0);
+            {
+                // with half of the gap to the phrases beside it: voiced frames just outside the phrase are its own
+                const int64_t from = p == 0 ? 0 : (phrases[p - 1].g1 + g0) / 2;
+                const int64_t to = p + 1 == phrases.size() ? N : (g1 + phrases[p + 1].g0) / 2;
+                std::fill (conf.begin() + std::min (from, g0), conf.begin() + std::max (to, g1), std::max (0.0, follow) - 1.0);
+            }
         }
-        silentHere = ! anySure && (double) heard < kSilentShare * (double) sound;
+        silentHere = ! anySure && heard < kSilentShare * sound;
         return conf;
     }
 
@@ -574,7 +604,8 @@ namespace
                      Plan& out, Progress* progress, const ReferenceExtent& extent, bool holdHead, bool holdTail,
                      const std::vector<OctaveSpan>* refOctave = nullptr, const std::vector<OctaveSpan>* tgtOctave = nullptr,
                      double from = 0.0, double to = 1.0, bool keepLayers = false,
-                     const std::shared_ptr<const ReferenceMoves>& moves = nullptr) noexcept
+                     const std::shared_ptr<const ReferenceMoves>& moves = nullptr, const TakeLevels& levels = {},
+                     std::vector<double>* follow = nullptr) noexcept
     {
         out = Plan();
         const auto* R = completeData (reference);
@@ -628,8 +659,24 @@ namespace
             const planner::TakeInput rt = takeInputOf (*R), tt = takeInputOf (*T);
             planner::AlignmentInput ai = alignmentInputOf (alignment);
             bool silentHere = false;
-            const std::vector<double> confidence = followedConfidence (alignment, *R, *T, extent, silentHere);
+            const std::vector<double> confidence = followedConfidence (alignment, *R, *T, extent, silentHere, levels);
             ai.confidence = confidence.data();
+            // the pitch of a phrase that follows only partly follows or stays: half of it would end between two notes
+            std::vector<double> pitchConfidence;
+            if (std::any_of (confidence.begin(), confidence.end(), [] (double c) { return c < 0.0; }))
+            {
+                pitchConfidence = confidence;
+                for (auto& c : pitchConfidence)
+                    if (c < 0.0)
+                        c = c >= -0.5 ? 0.0 : -1.0;
+                ai.pitchConfidence = pitchConfidence.data();
+            }
+            if (follow != nullptr)
+            {
+                follow->resize (confidence.size());
+                for (size_t k = 0; k < confidence.size(); ++k)
+                    (*follow)[k] = std::min (1.0, 1.0 + confidence[k]);
+            }
             ai.referenceSilent = ai.referenceSilent || silentHere;
             const planner::Params pp = plannerParams (params);
             planner::PlanResult res;
@@ -958,6 +1005,8 @@ namespace
             c.applied.resize (n);
             const bool havePlan = ! plan.outTime.empty();
             const ReferenceMoves* moves = havePlan ? plan.referenceMoves.get() : nullptr;
+            if (moves != nullptr && ! noRef)
+                c.followed.resize (n);
             for (size_t k = 0; k < n; ++k)
             {
                 const double t = (double) k * step;
@@ -970,8 +1019,10 @@ namespace
                 c.target[k] = (float) tc;
                 c.reference[k] = (float) rc;
                 c.corrected[k] = (float) (tc + shift);
-                c.displacement[k] = noRef ? 0.0f : (float) (tau + (moves != nullptr ? moves->moveAt (tau) : 0.0) - t
-                                                            - alignment.offsetSeconds);
+                const double followed = moves != nullptr ? moves->moveAt (tau) : 0.0;
+                c.displacement[k] = noRef ? 0.0f : (float) (tau + followed - t - alignment.offsetSeconds);
+                if (! c.followed.empty())
+                    c.followed[k] = (float) followed;
                 c.confidence[k] = noRef ? 0.0f : (float) alignment.confidenceAt (t);
                 c.applied[k] = (float) applied;
             }
@@ -1269,6 +1320,35 @@ namespace
             // with the automatic layers when the edits compose on it now or later (DESIGN_edit.md 7.2, 7.8 item 2);
             // without a reference edit.reference_free_plan's identity and zero layers
             const bool keepLayers = job.keepLayers || ! job.edits.empty();
+            TakeLevels levels;                          // both takes' levels per frame: what is followed, and the level match
+            std::vector<double> follow;
+            if (! noRef)
+            {
+                auto levelsOf = [&] (const Take& take, const Analysis& an, std::shared_ptr<const engine::LevelTrack>& out) -> Status
+                {
+                    const AnalysisData& d = *an.data;
+                    if (cacheable && (out = cache->findLevel (an.contentHash())) != nullptr
+                        && out->power.size() == d.features.classes.size())
+                        return Status::ok;
+                    auto made = std::make_shared<engine::LevelTrack>();
+                    const Status s = engine::runWatched (progress, Stage::plan, 0.6, 0.6, d.durationS * 0.0008,
+                                                         [&] (const std::atomic<bool>& cancel)
+                    {
+                        return engine::levelTrack (take, d.features.hopS, d.features.classes.size(), *made, &cancel) ? Status::ok
+                                                                                                                     : Status::cancelled;
+                    });
+                    if (s != Status::ok)
+                        return s;
+                    out = made;
+                    if (cacheable)
+                        cache->putLevel (an.contentHash(), out);
+                    return Status::ok;
+                };
+                if (const Status s = levelsOf (job.reference, r.referenceAnalysis, levels.reference); s != Status::ok)
+                    return s;
+                if (const Status s = levelsOf (job.target, r.targetAnalysis, levels.target); s != Status::ok)
+                    return s;
+            }
             if (noRef)
             {
                 if (const Status s = referenceFreePlanOf (*r.targetAnalysis.data, r.targetOctaveSpans, job.params, r.plan);
@@ -1280,7 +1360,7 @@ namespace
             else if (const Status s = planImpl (r.referenceAnalysis, r.targetAnalysis, r.alignment, job.params, r.plan,
                                                 progress, job.referenceExtent, job.holdHead, job.holdTail,
                                                 &r.referenceOctaveSpans, &r.targetOctaveSpans, 0.6, 0.95, keepLayers,
-                                                job.referenceMoves);
+                                                job.referenceMoves, levels, &follow);
                      s != Status::ok)
                 return s;
             // the automatic level match, part of the automatic plan (Params::levelAmount)
@@ -1288,19 +1368,19 @@ namespace
             {
                 const AnalysisData& rd = *r.referenceAnalysis.data;
                 const AnalysisData& td = *r.targetAnalysis.data;
-                engine::LevelTrack rl, tl;
-                const Status s = engine::runWatched (progress, Stage::plan, 0.95, 0.97, (rd.durationS + td.durationS) * 0.0008,
-                                                     [&] (const std::atomic<bool>& cancel)
-                {
-                    return engine::levelTrack (job.reference, rd.features.hopS, rd.features.classes.size(), rl, &cancel)
-                                   && engine::levelTrack (job.target, td.features.hopS, td.features.classes.size(), tl, &cancel)
-                               ? Status::ok : Status::cancelled;
-                });
-                if (s != Status::ok)
-                    return s;
+                // beyond an edge where another event goes on with the recording: both measure the same there
+                constexpr size_t kBeside = 62;
+                engine::LevelTrack before, after;
+                if (! job.holdHead && job.context.hasPre())
+                    before = engine::levelBefore (job.context.pre, td.features.hopS, kBeside);
+                if (! job.holdTail && job.context.hasPost())
+                    after = engine::levelAfter (job.target, job.context.post, td.features.hopS, td.features.classes.size(), kBeside);
                 engine::LevelMatchInput in;
-                in.reference = &rl;
-                in.target = &tl;
+                in.reference = levels.reference.get();
+                in.target = levels.target.get();
+                in.before = before.power.empty() ? nullptr : &before;
+                in.after = after.power.empty() ? nullptr : &after;
+                in.follow = &follow;
                 in.referenceClasses = &rd.features.classes;
                 in.targetClasses = &td.features.classes;
                 in.hopS = td.features.hopS;
@@ -1358,7 +1438,36 @@ namespace
             // the take's frozen references (DESIGN_edit.md 9.1 step 7): used when they fit this target
             const RenderRefs* frozen = job.refs.fits (r.targetAnalysis.contentHash()) ? &job.refs : nullptr;
             RenderRefs ownRefs;
-            if (! job.renderIdentity && r.plan.isIdentity())
+            // the caller holds the audio of another plan of this take: only where the two differ
+            if (job.published != nullptr && frozen != nullptr && ! r.plan.isIdentity() && ! job.published->isIdentity()
+                && job.keepStart == 0 && job.keepEnd < 0 && planFits (*job.published, *r.targetAnalysis.data))
+            {
+                engine::PatchInput pi;
+                pi.take = &job.target;
+                pi.analysis = r.targetAnalysis.data.get();
+                pi.context = &job.context;
+                pi.before = job.published;
+                pi.now = &r.plan;
+                pi.refs = frozen;
+                pi.maxRegionSeconds = job.maxRegionSeconds;
+                pi.maxShare = Job::kMaxPatchedShare;
+                pi.threads = threads;
+                pi.memory = job.memory;
+                engine::PatchOutput po;
+                const Status s = engine::makePatches (pi, po, progress, nullptr);
+                if (s == Status::cancelled)
+                    return s;
+                // (whatever else went wrong there, the whole take does not depend on it)
+                r.patched = s == Status::ok && ! po.full;
+                if (r.patched)
+                    r.patches = std::move (po.patches);
+            }
+            if (r.patched)
+            {
+                if (step (progress, Stage::render, 1.0))
+                    return Status::cancelled;
+            }
+            else if (! job.renderIdentity && r.plan.isIdentity())
             {
                 // the caller plays the original for an identity plan: no copy of the target
                 if (step (progress, Stage::render, 1.0))

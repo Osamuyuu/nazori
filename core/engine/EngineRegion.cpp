@@ -89,6 +89,208 @@ namespace
     }
 }
 
+namespace engine
+{
+Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, std::string* error)
+{
+    po = PatchOutput();
+    auto lap = Clock::now();
+    auto msLap = [&lap]
+    {
+        const auto now = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli> (now - lap).count();
+        lap = now;
+        return ms;
+    };
+    const Plan& old = *pi.before;
+    const Plan& now = *pi.now;
+    const AnalysisData* const T = pi.analysis;
+
+    // the regions of the change (DESIGN_edit.md 9.1 step 3)
+    RenderInputs in;
+    makeRenderInputs (*pi.take, *T, pi.context, &now, 0, pi.take->numSamples, in);
+    std::vector<RegionSpec> regions;
+    const bool refsFit = pi.refs->fits (T->contentHash);
+    const BridgeRefs refs = refsFit ? bridgeRefsOf (*pi.refs) : BridgeRefs();
+    std::vector<std::pair<int64_t, int64_t>> copies;    // (E4) patches cut from the take: a gain change alone
+    if (copiesInput (old) && copiesInput (now))
+    {
+        // the renderer copies the input for both plans, so only the gain can differ, and the full render writes the
+        // take times the new gain there: no sub-take render and no references (a plan the renderer copies the input
+        // for makes none, so a gain edit of such a take rendered in full every time before)
+        const int64_t n = pi.take->numSamples;
+        copies = gainRanges (old, now, (double) T->sr, n);
+        for (const auto& c : copies)
+        {
+            const double seconds = (double) (c.second - c.first) / (double) T->sr;
+            if (seconds > pi.maxRegionSeconds || (c.first == 0 && c.second == n))
+            {
+                po.full = true;
+                po.reason = seconds > pi.maxRegionSeconds
+                                ? "a gain change of " + std::to_string (seconds) + " s is longer than maxRegionSeconds"
+                                : std::string ("the gain change covers the whole take");
+                copies.clear();
+                break;
+            }
+        }
+    }
+    else
+    {
+        const bool gains = ! old.gainLin.empty() || ! now.gainLin.empty();
+        std::vector<double> onesOld, onesNew;
+        RegionPlans plans;
+        plans.oldPlan = { old.step, old.outTime.data(), old.shiftCents.data(), (int64_t) old.outTime.size(),
+                          old.edgeFadeSeconds, old.formantCents.empty() ? nullptr : old.formantCents.data() };
+        plans.newPlan = in.plan;            // its formant curve too (makeRenderInputs): render::changedRanges
+                                            // compares a curve present in one plan only with zeros
+        plans.oldGain = gainForCompare (old, gains, onesOld);
+        plans.newGain = gainForCompare (now, gains, onesNew);
+        bool full = false;
+        std::string reason;
+        if (const Status s = fromBridge (chooseRegions (in.take, plans, T->features.energy.data(),
+                                                        (int64_t) T->features.energy.size(), refsFit ? &refs : nullptr,
+                                                        pi.maxRegionSeconds, regions, full, reason, error));
+            s != Status::ok)
+            return s;
+        int64_t inside = 0;
+        for (const auto& r : regions)
+            inside += r.s1 - r.s0;
+        if (! full && pi.maxShare > 0.0 && (double) inside > pi.maxShare * (double) pi.take->numSamples)
+        {
+            full = true;
+            reason = "the changed stretches are most of the take";
+        }
+        if (full)
+        {
+            po.full = true;
+            po.reason = ! refsFit && pi.refs->valid && reason.find ("references") != std::string::npos
+                            ? "the references were made for another take: render in full once"
+                            : reason;
+            regions.clear();
+        }
+    }
+    po.msRegions = msLap();
+
+    // the sub-take renders (DESIGN_edit.md 9.1 step 4), each with the memory asked first
+    struct Hold
+    {
+        MemoryBudget* budget = nullptr;
+        bool held = false;
+        ~Hold() { release(); }
+        void release() noexcept
+        {
+            if (held && budget != nullptr)
+                budget->release();
+            held = false;
+        }
+    } hold { pi.memory };
+    const int threads = std::max (1, pi.threads);
+    const double sr = (double) T->sr;
+    const int C = pi.take->numChannels;
+    if (step (progress, Stage::render, 0.0))
+        return Status::cancelled;
+    for (size_t i = 0; i < regions.size(); ++i)
+    {
+        const RegionSpec& spec = regions[i];
+        const int64_t len = spec.outEnd - spec.outStart;
+        if (len <= 0)
+            continue;
+        if (pi.memory != nullptr)
+        {
+            const int64_t est = estimateSubTakeBytes (in.take, in.plan, spec, &refs, threads);
+            const int64_t need = std::max<int64_t> (0, est) + (int64_t) C * len * 4;     // + the float patch
+            if (! pi.memory->acquire (Stage::render, need))
+            {
+                if (progress != nullptr && progress->isCancelled())
+                    return Status::cancelled;
+                po.memoryNeededBytes = need;
+                return Status::memoryLimit;
+            }
+            hold.held = true;
+        }
+        std::vector<std::vector<double>> y;
+        const double subSeconds = (double) (spec.s1 - spec.s0) / sr;
+        const Status s = runWatched (progress, Stage::render, (double) i / (double) regions.size(),
+                                     (double) (i + 1) / (double) regions.size(), expectRender (subSeconds, sr, C, threads),
+                                     [&] (const std::atomic<bool>& cancel)
+        {
+            return fromBridge (renderSubTake (in.take, in.plan, spec, &refs, y, threads, &cancel, error));
+        });
+        if (s != Status::ok)
+            return s;
+        if ((int) y.size() != C)
+            return Status::internalError;
+        RegionPatch p;
+        p.outStart = spec.outStart;
+        p.fadeIn = spec.fadeIn;
+        p.fadeOut = spec.fadeOut;
+        p.audio.resize ((size_t) C);
+        for (int c = 0; c < C; ++c)
+        {
+            auto& v = y[(size_t) c];
+            if ((int64_t) v.size() != len)
+                return Status::internalError;
+            applyGainCurve (v.data(), v.size(), sr, now, spec.outStart);    // as the full render
+            auto& o = p.audio[(size_t) c];
+            o.resize ((size_t) len);
+            for (int64_t k = 0; k < len; ++k)
+            {
+                const double x = v[(size_t) k];
+                o[(size_t) k] = std::isfinite (x) ? (float) x : 0.0f;      // as renderImpl writes the full render
+            }
+            std::vector<double>().swap (v);
+        }
+        hold.release();
+        po.patches.push_back (std::move (p));
+        if (step (progress, Stage::render, (double) (i + 1) / (double) regions.size()))
+            return Status::cancelled;
+    }
+    // (E4) the gain-only patches: the renderer's input (its identity path's copy) times the new gain, written as the
+    // full render writes it; no crossfade (the gain is the same on both sides of each patch, so are the samples)
+    for (size_t i = 0; i < copies.size(); ++i)
+    {
+        const int64_t a = copies[i].first;
+        const int64_t len = copies[i].second - a;
+        if (pi.memory != nullptr)
+        {
+            const int64_t need = (int64_t) C * len * 4 + len * 8;       // the float patch + one float64 channel
+            if (! pi.memory->acquire (Stage::render, need))
+            {
+                if (progress != nullptr && progress->isCancelled())
+                    return Status::cancelled;
+                po.memoryNeededBytes = need;
+                return Status::memoryLimit;
+            }
+            hold.held = true;
+        }
+        RegionPatch p;
+        p.outStart = a;
+        p.audio.resize ((size_t) C);
+        std::vector<double> v ((size_t) len);
+        for (int c = 0; c < C; ++c)
+        {
+            const float* x = in.take.channels[c] + a;
+            for (int64_t k = 0; k < len; ++k)
+                v[(size_t) k] = (double) x[k];
+            applyGainCurve (v.data(), v.size(), sr, now, a);
+            auto& o = p.audio[(size_t) c];
+            o.resize ((size_t) len);
+            for (int64_t k = 0; k < len; ++k)
+            {
+                const double y = v[(size_t) k];
+                o[(size_t) k] = std::isfinite (y) ? (float) y : 0.0f;
+            }
+        }
+        hold.release();
+        po.patches.push_back (std::move (p));
+        if (step (progress, Stage::render, (double) (i + 1) / (double) copies.size()))
+            return Status::cancelled;
+    }
+    po.msRender = msLap();
+    return Status::ok;
+}
+} // namespace engine
+
 Status renderRegion (const RegionJob& job, RegionResult& result, Progress* progress) noexcept
 {
     result = RegionResult();
@@ -161,184 +363,33 @@ Status renderRegion (const RegionJob& job, RegionResult& result, Progress* progr
         if (engine::step (progress, Stage::plan, 1.0))
             return Status::cancelled;
 
-        // the regions of the change (DESIGN_edit.md 9.1 step 3)
-        engine::RenderInputs in;
-        engine::makeRenderInputs (job.target, *T, &job.context, &r.plan, 0, job.target.numSamples, in);
-        std::vector<engine::RegionSpec> regions;
-        const bool refsFit = job.refs.fits (T->contentHash);
-        const engine::BridgeRefs refs = refsFit ? engine::bridgeRefsOf (job.refs) : engine::BridgeRefs();
-        std::vector<std::pair<int64_t, int64_t>> copies;    // (E4) patches cut from the take: a gain change alone
-        if (composed && copiesInput (*job.previous) && copiesInput (r.plan))
+        // the regions of the change and their renders (DESIGN_edit.md 9.1 steps 3-4)
+        if (composed)
         {
-            // the renderer copies the input for both plans, so only the gain can differ, and the full render writes the
-            // take times the new gain there: no sub-take render and no references (a plan the renderer copies the input
-            // for makes none, so a gain edit of such a take rendered in full every time before)
-            const int64_t n = job.target.numSamples;
-            copies = gainRanges (*job.previous, r.plan, (double) T->sr, n);
-            for (const auto& c : copies)
+            engine::PatchInput pi;
+            pi.take = &job.target;
+            pi.analysis = T;
+            pi.context = &job.context;
+            pi.before = job.previous;
+            pi.now = &r.plan;
+            pi.refs = &job.refs;
+            pi.maxRegionSeconds = job.maxRegionSeconds;
+            pi.threads = job.numThreads;
+            pi.memory = job.memory;
+            engine::PatchOutput po;
+            if (const Status s = engine::makePatches (pi, po, progress, &why); s != Status::ok)
             {
-                const double seconds = (double) (c.second - c.first) / (double) T->sr;
-                if (seconds > job.maxRegionSeconds || (c.first == 0 && c.second == n))
-                {
-                    r.fullRenderNeeded = true;
-                    r.reason = seconds > job.maxRegionSeconds
-                                   ? "a gain change of " + std::to_string (seconds) + " s is longer than maxRegionSeconds"
-                                   : std::string ("the gain change covers the whole take");
-                    copies.clear();
-                    break;
-                }
-            }
-        }
-        else if (composed)
-        {
-            const Plan& old = *job.previous;
-            const bool gains = ! old.gainLin.empty() || ! r.plan.gainLin.empty();
-            std::vector<double> onesOld, onesNew;
-            engine::RegionPlans plans;
-            plans.oldPlan = { old.step, old.outTime.data(), old.shiftCents.data(), (int64_t) old.outTime.size(),
-                              old.edgeFadeSeconds, old.formantCents.empty() ? nullptr : old.formantCents.data() };
-            plans.newPlan = in.plan;            // its formant curve too (makeRenderInputs): render::changedRanges
-                                                // compares a curve present in one plan only with zeros
-            plans.oldGain = gainForCompare (old, gains, onesOld);
-            plans.newGain = gainForCompare (r.plan, gains, onesNew);
-            bool full = false;
-            std::string reason;
-            if (const Status s = engine::fromBridge (engine::chooseRegions (in.take, plans, T->features.energy.data(),
-                                                                            (int64_t) T->features.energy.size(),
-                                                                            refsFit ? &refs : nullptr,
-                                                                            job.maxRegionSeconds, regions, full, reason,
-                                                                            &why));
-                s != Status::ok)
+                if (s == Status::memoryLimit)
+                    result.memoryNeededBytes = po.memoryNeededBytes;
                 return s;
-            if (full)
-            {
-                r.fullRenderNeeded = true;
-                r.reason = ! refsFit && job.refs.valid && reason.find ("references") != std::string::npos
-                               ? "the references were made for another take: render in full once"
-                               : reason;
-                regions.clear();
             }
+            r.fullRenderNeeded = po.full;
+            r.reason = std::move (po.reason);
+            r.patches = std::move (po.patches);
+            r.ms.regions = po.msRegions;
+            r.ms.render = po.msRender;
         }
-        r.ms.regions = msLap();
-
-        // the sub-take renders (DESIGN_edit.md 9.1 step 4), each with the memory asked first
-        struct Hold
-        {
-            MemoryBudget* budget = nullptr;
-            bool held = false;
-            ~Hold() { release(); }
-            void release() noexcept
-            {
-                if (held && budget != nullptr)
-                    budget->release();
-                held = false;
-            }
-        } hold { job.memory };
-        const int threads = std::max (1, job.numThreads);
-        const double sr = (double) T->sr;
-        const int C = job.target.numChannels;
-        if (engine::step (progress, Stage::render, 0.0))
-            return Status::cancelled;
-        for (size_t i = 0; i < regions.size(); ++i)
-        {
-            const engine::RegionSpec& spec = regions[i];
-            const int64_t len = spec.outEnd - spec.outStart;
-            if (len <= 0)
-                continue;
-            if (job.memory != nullptr)
-            {
-                const int64_t est = engine::estimateSubTakeBytes (in.take, in.plan, spec, &refs, threads);
-                const int64_t need = std::max<int64_t> (0, est) + (int64_t) C * len * 4;     // + the float patch
-                if (! job.memory->acquire (Stage::render, need))
-                {
-                    if (progress != nullptr && progress->isCancelled())
-                        return Status::cancelled;
-                    result.memoryNeededBytes = need;
-                    return Status::memoryLimit;
-                }
-                hold.held = true;
-            }
-            std::vector<std::vector<double>> y;
-            const double subSeconds = (double) (spec.s1 - spec.s0) / sr;
-            const Status s = engine::runWatched (progress, Stage::render, (double) i / (double) regions.size(),
-                                                 (double) (i + 1) / (double) regions.size(),
-                                                 engine::expectRender (subSeconds, sr, C, threads),
-                                                 [&] (const std::atomic<bool>& cancel)
-            {
-                return engine::fromBridge (engine::renderSubTake (in.take, in.plan, spec, &refs, y, threads, &cancel,
-                                                                  &why));
-            });
-            if (s != Status::ok)
-                return s;
-            if ((int) y.size() != C)
-                return Status::internalError;
-            RegionPatch p;
-            p.outStart = spec.outStart;
-            p.fadeIn = spec.fadeIn;
-            p.fadeOut = spec.fadeOut;
-            p.audio.resize ((size_t) C);
-            for (int c = 0; c < C; ++c)
-            {
-                auto& v = y[(size_t) c];
-                if ((int64_t) v.size() != len)
-                    return Status::internalError;
-                engine::applyGainCurve (v.data(), v.size(), sr, r.plan, spec.outStart);    // as the full render
-                auto& o = p.audio[(size_t) c];
-                o.resize ((size_t) len);
-                for (int64_t k = 0; k < len; ++k)
-                {
-                    const double x = v[(size_t) k];
-                    o[(size_t) k] = std::isfinite (x) ? (float) x : 0.0f;      // as renderImpl writes the full render
-                }
-                std::vector<double>().swap (v);
-            }
-            hold.release();
-            r.patches.push_back (std::move (p));
-            if (engine::step (progress, Stage::render, (double) (i + 1) / (double) regions.size()))
-                return Status::cancelled;
-        }
-        // (E4) the gain-only patches: the renderer's input (its identity path's copy) times the new gain, written as the
-        // full render writes it; no crossfade (the gain is the same on both sides of each patch, so are the samples)
-        for (size_t i = 0; i < copies.size(); ++i)
-        {
-            const int64_t a = copies[i].first;
-            const int64_t len = copies[i].second - a;
-            if (job.memory != nullptr)
-            {
-                const int64_t need = (int64_t) C * len * 4 + len * 8;       // the float patch + one float64 channel
-                if (! job.memory->acquire (Stage::render, need))
-                {
-                    if (progress != nullptr && progress->isCancelled())
-                        return Status::cancelled;
-                    result.memoryNeededBytes = need;
-                    return Status::memoryLimit;
-                }
-                hold.held = true;
-            }
-            RegionPatch p;
-            p.outStart = a;
-            p.audio.resize ((size_t) C);
-            std::vector<double> v ((size_t) len);
-            for (int c = 0; c < C; ++c)
-            {
-                const float* x = in.take.channels[c] + a;
-                for (int64_t k = 0; k < len; ++k)
-                    v[(size_t) k] = (double) x[k];
-                engine::applyGainCurve (v.data(), v.size(), sr, r.plan, a);
-                auto& o = p.audio[(size_t) c];
-                o.resize ((size_t) len);
-                for (int64_t k = 0; k < len; ++k)
-                {
-                    const double y = v[(size_t) k];
-                    o[(size_t) k] = std::isfinite (y) ? (float) y : 0.0f;
-                }
-            }
-            hold.release();
-            r.patches.push_back (std::move (p));
-            if (engine::step (progress, Stage::render, (double) (i + 1) / (double) copies.size()))
-                return Status::cancelled;
-        }
-        r.ms.render = msLap();
+        msLap();
 
         // the curves of the new plan (no reference: none drawn)
         const Analysis noReference;

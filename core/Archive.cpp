@@ -1,5 +1,6 @@
 #include "Archive.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -440,38 +441,68 @@ Params TrackMix::applyTo (Params p) const noexcept
     return p;
 }
 
-std::vector<uint8_t> writeTrackMix (const TrackMix& m)
+std::vector<uint8_t> writeTrackMix (const TrackMix& m, const std::vector<NamedTrackMix>& tracks)
 {
-    if (m.epoch == 0 && m.isFull())
+    auto never = [] (const TrackMix& x) { return x.epoch == 0 && x.isFull(); };
+    const bool named = std::any_of (tracks.begin(), tracks.end(), [&] (const NamedTrackMix& t) { return ! never (t.mix); });
+    if (never (m) && ! named)
         return {};
     Writer w;
+    auto mix = [&w] (const TrackMix& x)
+    {
+        w.f64 (x.pitch);
+        w.f64 (x.timing);
+        w.f64 (x.level);
+        w.u64 (x.epoch);
+    };
     w.raw ("NZMX", 4);
-    w.u32 (1);
-    w.f64 (m.pitch);
-    w.f64 (m.timing);
-    w.f64 (m.level);
-    w.u64 (m.epoch);
+    w.u32 (named ? 2 : 1);
+    mix (m);
+    if (named)
+    {
+        const size_t n = std::min<size_t> (tracks.size(), 200);         // (with their names below kMaxIdBytes)
+        w.u32 ((uint32_t) n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            w.u32 (tracks[i].order);
+            w.str (tracks[i].track.substr (0, kMaxTrackName));
+            mix (tracks[i].mix);
+        }
+    }
     return std::move (w.bytes);
 }
 
-bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out) noexcept
+bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out, std::vector<NamedTrackMix>* tracks)
 {
     out = TrackMix();
+    if (tracks != nullptr)
+        tracks->clear();
     if (size == 0)
         return true;
-    if (data == nullptr || size != 40 || std::memcmp (data, "NZMX", 4) != 0)
+    if (data == nullptr || size < 40 || std::memcmp (data, "NZMX", 4) != 0)
         return false;
     Reader r (data + 4, size - 4);
-    uint32_t version = 0;
+    auto mix = [&r] (TrackMix& m)                   // (a share that is not a number differs from itself)
+    {
+        return r.f64 (m.pitch) && r.f64 (m.timing) && r.f64 (m.level) && r.u64 (m.epoch) && m == m.clamped();
+    };
+    uint32_t version = 0, count = 0;
     TrackMix m;
-    r.u32 (version);
-    r.f64 (m.pitch);
-    r.f64 (m.timing);
-    r.f64 (m.level);
-    r.u64 (m.epoch);
-    if (version != 1 || m != m.clamped())           // (a share that is not a number differs from itself)
+    if (! r.u32 (version) || version < 1 || version > 2 || ! mix (m) || (version == 2 && ! r.u32 (count)))
+        return false;
+    std::vector<NamedTrackMix> named;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        NamedTrackMix t;
+        if (! r.u32 (t.order) || ! r.str (t.track, kMaxTrackName) || ! mix (t.mix))
+            return false;
+        named.push_back (std::move (t));
+    }
+    if (r.remaining() != 0)
         return false;
     out = m;
+    if (tracks != nullptr)
+        *tracks = std::move (named);
     return true;
 }
 

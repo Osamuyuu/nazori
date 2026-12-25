@@ -91,7 +91,9 @@ document the plug-in was written from; it is not part of this repository.)
 - **A track's mix** (`TrackMix`, core/Archive.h): the shares of the three strengths a track takes, from the bars on its row.
   Like the role it is stored on every modification of the track (blob "NZMX", with an epoch: the latest choice wins, an event
   moved onto the track takes the track's), and `buildCorrectSpec` multiplies it into the event's parameters
-  (`TrackMix::applyTo`). A change is a step of the edit history; one drag of a bar is one step.
+  (`TrackMix::applyTo`). A change is a step of the edit history; one drag of a bar is one step. A modification that is on several
+  tracks (a shared copy) stores the mix of each of them by the track's name and place; a track of nothing but such copies takes
+  its own back from there.
 - **Host communication**: a 30 Hz message-thread timer sends `notifyContentChanged` for regions with new renders
   (samples affected; also when head/tail change), for modifications whose stored state the plug-in changed (role
   edits, inherited roles, parameters, pasted states that now differ), and the merged analysis progress of each source

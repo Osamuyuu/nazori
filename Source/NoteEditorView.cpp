@@ -3348,8 +3348,7 @@ juce::String NoteEditorView::hoverHintAt (juce::Point<float> p) const
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" — 음소거됨 (재생되지 않음). 볼륨 도구로 두 번 클릭하면 다시 들립니다");
             if (isDoubtful (n))
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
-                       + ko (u8") — 이 구절에는 기준 트랙의 소리가 적어 음정 보정을 ") + juce::String (juce::roundToInt (100.0 * n.autoWeight))
-                       + ko (u8" %만 했습니다. 맞는 음이면 [기준에 맞추기]");
+                       + ko (u8") — 이 구절에는 기준 트랙의 소리가 적어 음정을 그대로 두었습니다. 맞는 음이면 [기준에 맞추기]");
             return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
                    + ko (u8") — 진한 선: 보정된 음높이, 회색 선: 녹음 그대로, 빗금: 자음·숨 (음높이를 바꾸지 않음)");
         }
@@ -4435,7 +4434,7 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     setHint (timingStrengthValue, ko (u8"박자 강도 — 이 음만 자동 박자 보정의 세기 (자동 = 노브). 이어진 음 안에서는 옆 음 박자도 조금 바뀝니다"));
     setHint (linkButton, ko (u8"연동 — 켜면 이 음의 음정 강도와 박자 강도가 같은 만큼 함께 움직입니다 (처음엔 노브의 연동을 따름)"));
     setHint (resetButton, ko (u8"자동으로 되돌리기 (Delete) — 선택한 음의 손 편집을 모두 지웁니다. 이 이벤트 전체는 Ctrl+Delete, 트랙 전체는 Ctrl+Shift+Delete"));
-    setHint (matchButton, ko (u8"기준에 맞추기 — 선택한 음의 음정·박자 강도를 100 %로 (기준을 끝까지 따름)"));
+    setHint (matchButton, ko (u8"기준에 맞추기 — 선택한 음의 음정·박자 강도를 100 %로. '보정 안 함'인 음은 기준 음의 높이로 옮깁니다"));
     setHint (offButton, ko (u8"보정 끄기 — 선택한 음의 음정·박자 강도를 0 %로 (자동 보정 없이 녹음 그대로)"));
     setHint (resetMenuButton, ko (u8"종류별로 되돌리기 — 음높이·박자·흔들림·비브라토·강도·나눔만, 또는 이 이벤트·트랙의 편집 전부"));
     setHint (gatedNote, ko (u8"자동 보정이 꺼진 이벤트 — 기준과 맞지 않아 자동 보정이 없으므로 음마다의 강도는 소리를 바꾸지 않습니다"));
@@ -4467,7 +4466,16 @@ NoteInspector::NoteInspector (NoteEditorView& c)
 
     linkButton.onClick = [this] { link = linkButton.getToggleState(); linkSet = true; };
     resetButton.onClick = [this] { resetProps (prop::editable, ko (u8"자동으로 되돌리기")); };
-    matchButton.onClick = [this] { setStrengths (1.0, ko (u8"기준에 맞추기")); };
+    matchButton.onClick = [this]
+    {
+        sendChange ([this] (NoteChange& ch, const EditNote& n)
+        {
+            juce::String why;
+            matchReference (ch, n);
+            ch.centre = canvas.clampCentre (n, ch.centre, why);
+            limited (why);
+        }, prop::pitchStrength | prop::timingStrength, ko (u8"기준에 맞추기"), false);
+    };
     offButton.onClick = [this] { setStrengths (0.0, ko (u8"보정 끄기")); };
     resetMenuButton.onClick = [this]
     {
@@ -4622,23 +4630,18 @@ void NoteInspector::refreshValues()
     resetButton.setVisible (have);
     resetMenuButton.setVisible (have);
     const bool gated = e != nullptr && (e->takeState != TakeState::ok || e->noReference || e->ofReference);
-    // ... and notes that got less of it, the reference having little sound there
+    // ... and notes that were left as they are, the reference having little sound there
     int doubtful = 0;
-    double least = 1.0;
     if (have && ! gated)
         for (int i : sel)
-            if (const auto& n = e->notes[(size_t) i]; isDoubtful (n))
-            {
-                ++doubtful;
-                least = juce::jmin (least, n.autoWeight);
-            }
+            doubtful += isDoubtful (e->notes[(size_t) i]) ? 1 : 0;
     gatedNote.setVisible (have && (gated || doubtful > 0) && page == 0);
     if (doubtful > 0)
     {
-        gatedNote.setText (doubtful == 1 ? ko (u8"기준 소리 적음: 보정 ") + juce::String (juce::roundToInt (100.0 * least)) + ko (u8" %")
-                                         : ko (u8"기준 소리 적은 음 ") + juce::String (doubtful) + ko (u8"개: 덜 보정"),
+        gatedNote.setText (doubtful == 1 ? ko (u8"기준 소리 적음: 보정 안 함")
+                                         : ko (u8"기준 소리 적은 음 ") + juce::String (doubtful) + ko (u8"개: 보정 안 함"),
                            juce::dontSendNotification);
-        setHint (gatedNote, ko (u8"기준 소리 적음 — 이 구절에는 기준 트랙의 소리가 절반도 없어 음정 보정을 덜 했습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
+        setHint (gatedNote, ko (u8"기준 소리 적음 — 이 구절에는 기준 트랙의 소리가 적어 음정을 그대로 두었습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
     }
     if (gated)
     {

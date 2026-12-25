@@ -394,6 +394,12 @@ struct CorrectedRender
     bool manualOnly = false;            // a target without a reference, analysed alone (Job::noReference)
     std::shared_ptr<const RenderEditState> edit;    // plan with layers, notes, ghosts, report, edits; null: none kept
     std::shared_ptr<const EditBase> base;           // what region jobs need; null when no layers were kept
+    /** What the next correction needs of this one when only the edits of the reference (or its own) differ from it
+        (Job::published): its final plan (edit->plan when that is kept), its references and the inputs but those edits
+        (CorrectSpec::followKey; 0: a take without a reference). null: an identity. */
+    std::shared_ptr<const Plan> plan;
+    RenderRefs refs;
+    uint64_t followKey = 0;
 
     size_t bytes() const noexcept
     {
@@ -404,6 +410,9 @@ struct CorrectedRender
         if (archiveItems != nullptr)
             for (const auto& it : *archiveItems)
                 n += it.blob.size();
+        if (plan != nullptr && edit == nullptr)
+            n += (plan->outTime.size() + plan->shiftCents.size() + plan->gainLin.size() + plan->formantCents.size()) * sizeof (double)
+                 + plan->rigid.size();
         return n;
     }
 };
@@ -460,6 +469,9 @@ struct ModificationShared
     void setAllRefs (const std::vector<std::pair<uint64_t, RenderRefs>>&);
     void copyRefsFrom (const ModificationShared&);
     std::atomic<bool> archiveChanged { false };  // keepRefs changed what the archive holds: the host may have to be told
+    /** An event of it follows a reference that was edited by hand: the archive holds its references as it does those of a take
+        with edits of its own (they were made before that edit). */
+    std::atomic<bool> followsEdits { false };
 
     /** The edits the jobs render (the message thread sets them: the committed edits, or a drag's preview), readable
         by bounce threads that build their specs inside the edit gate. */
@@ -954,6 +966,7 @@ struct RegionShared
     std::atomic<double> editAtMs { 0.0 };             // the edit command whose patch is awaited (test 'edit-state')
     std::atomic<double> editToPatchMs { -1.0 };       // ... and the time until its audio was published
     std::atomic<uint64_t> regionPatches { 0 }, regionFullRenders { 0 }, consolidations { 0 };   // counters
+    std::atomic<uint64_t> followPatches { 0 };      // corrections after an edit of the reference made as patches (Job::published)
     std::atomic<uint64_t> lastRegionPatchSamples { 0 };
     std::vector<std::pair<int64_t, int64_t>> lastPatchSpans;    // the last region job's patches (take samples; jobMutex)
     /** The composition's scratch memory (EditWorkspace) of the event shown in the note editor: one call at a time. */

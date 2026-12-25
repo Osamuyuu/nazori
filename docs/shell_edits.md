@@ -129,6 +129,11 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
   block comes out the same bit for bit whether the whole copy is converted or only the blocks a patch reaches. A
   region job patches the copies of the render it patched: only the blocks within the filter's reach of a changed
   sample are converted again, and the other chunks are shared.
+- **Following an edited reference** (`CorrectSpec::from`, in `makeCorrectTicket`): the published render of a target and
+  the wanted one have the same `followKey` (every input but the reference's edits and the take's own), so the job is given
+  the published plan (`Job::published`) and the engine may answer with patches. They are spliced into the published audio
+  and its rate copies as a region job's are, `consolidated = false`; `RegionShared::followPatches` counts them. The host
+  is not told and no references are stored. The consolidation below follows 1.5 s after the reference's last edit.
 - **Consolidation**: 1.5 s after an event's last edit, while no drag runs, `scheduleWork` runs the full correction of
   the same edits with the same frozen references on the pool. It is published as consolidated if its hash is still
   wanted.
@@ -183,7 +188,10 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
   played as recorded (its held edges are part of the key; after a reload the neighbour's outcome is not known at first), a
   knob tried and put back, one passage used in several places of the song. An opened song then sounded different from
   before it was saved (up to 0.014 of full scale in 3,839 samples in H59) and was marked as changed.
-- **Who uses them.** Region jobs use the references of the `EditBase`, i.e. those of the render they patch.
+- **Who uses them.** Region jobs use the references of the `EditBase`, i.e. those of the render they patch. A target
+  that follows an edited reference keeps those it had before the edit: the reference's edits are not part of the key. They
+  are stored with the song although the take has no edits of its own (`ModificationShared::followsEdits`), since the opened
+  song could not make them again.
 - **Not stored.** 자동 renders never store references, so the 자동 and the final render cannot decide them in a
   race.
 - **Result.** Patches, consolidations and a reloaded song all render with the references of the last full render
@@ -195,7 +203,7 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
   - `u32 editsSize + bytes`: the committed edits as an `edit::encodeBlob` "NZED" blob, or a blob kept verbatim;
   - `u32 refsSize + bytes`: a take references bundle,
     `"NZTR" | u32 1 | u32 n | n x { u64 key | u32 size | RenderRefs::serialise () }`, written only for
-    modifications with edits.
+    modifications with edits and for those that follow an edited reference.
 - **Compatibility.**
   - Archives of earlier builds end before these fields and load with no edits.
   - Earlier builds read our records and skip the fields (they drop the edits if they store the song: T8).
@@ -258,6 +266,12 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 | H31 swap crossfade | the old snapshot bit for bit before the swap, the new one after 240 samples (48 kHz), the 5 ms raised cosine in between equal to the formula (0 difference) |
 | H32 44.1 kHz song over 48 kHz sources | the patched rate copy equals the old copy outside the patch's reach and is within 4.2e-8 of the peak of the consolidated render's copy (15 samples differ). A bounce right after the edit equals the consolidated copy bit for bit |
 | H59 references kept (2026-12-25) | a song with edited events beside one that is played as recorded, with separate copies of one recording, with one passage used seven times, saved and opened again: bit for bit the same sound from the first bounce on, the identical archive while it still works and after, no change told to the host; the same after a knob was tried and put back; the references equal those of the same events without edits. 44.1 kHz recordings in a 48 kHz song that play as recorded: bit for bit the same too (the conversion counts its positions from a sample that depends on what the event plays, `conversionOrigin`, not from the first one that was read) |
+| H67 edited reference (1.1.0) | a note of the reference 200 cents up, one 60 ms later, one 9 dB softer: the reference plays them and both targets are corrected to them by themselves, equal to NazoriCli with the reference's moves bit for bit; the notes beside them stay; a song opened again is the same, and undoing everything gives the first sound bit for bit |
+| H68 levels, octaves (1.1.0) | a double 0 to 6 dB softer than the reference comes within 1.5 dB of it note by note; a take an octave below, and one with only its second half below, are in tune in their own octaves; a take that sings other notes is corrected too |
+| H70 tracks of nothing but shared copies (1.1.0) | two tracks whose only event is the same modification keep a mix each, also after the song was opened again, whichever event comes first; a copy of the reference's own event plays the gain of an edited note once |
+| H71 a reference moved as a whole (1.1.0) | every note of the reference 0.3 s later by hand with a largest shift of 100 ms: the target follows, and nothing says that it is too far off |
+| H72 a phrase that is not followed (1.1.0) | the reference sings one note under a phrase of five: the phrase stays as it was sung, from its first note on; the note over the reference's says 기준 소리 적음, with its distance, and takes the reference's pitch with [기준에 맞추기] |
+| H69 following by patches (1.1.0) | after each edit of the reference two targets (48 and 44.1 kHz in a 48 kHz song) play patches: bit for bit as before outside them, equal to the full correction that follows, also patch on patch, after an undo and in a song that was stored and opened; a bounce is the full correction. On 15 pairs of joined singing (46 to 70 s) with 166 random edits of the reference, 156 went by patches, at most 2.8e-8 of the peak from the full correction |
 
 ## 8. Open issues
 

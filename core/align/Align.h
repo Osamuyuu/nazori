@@ -111,6 +111,16 @@ struct AlignConfig
     double trustedConf = 0.7;            // trusted_conf
     double rigidConf = -1.0;             // rigid_conf: phrases at or below it move rigidly (= plan.PlanConfig.conf_lo: none
                                          //   since 1.1.0, but those without any evidence; see there)
+    /** A phrase whose confidence is at or below stray_conf (another interval sung on one vowel, other words) stays near the
+        line of the trusted phrases beside it (the prior without any): what of its path lies further off than stray_s is no
+        evidence, or than stray_max_s where the reference is clearly more like it at its own place (the cost without the
+        pitch smaller by stray_gain than on the line); a phrase that lies there for the greater part moves with them. Of 216
+        unsure phrases of real takes of one line 44 were moved away from their neighbours to a wrong place without this, 17
+        with it; of 180 harmony phrases sung in time 14 and 0 (docs/engine.md 17). */
+    double strayConf = 0.4;              // stray_conf (below 0: off)
+    double strayS = 0.15;                // stray_s
+    double strayMaxS = 0.3;              // stray_max_s
+    double strayGain = 0.25;             // stray_gain
     // time map (timemap.fit_map)
     double mapWeight = 1.0;              // map_weight
     double mapKappaMin = 0.03;           // map_kappa_min

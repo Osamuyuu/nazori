@@ -64,7 +64,8 @@ public:
     // the mix of the track it is on, as the song stores it (a track's mix lives on each of its modifications; the track's,
     // NazoriDocumentController::trackMixes, decides). Message thread
     TrackMix mix;
-    bool mixRestored = false;                              // it came from an archive just now
+    bool mixRestored = false;                              // it came from an archive just now ...
+    std::vector<NamedTrackMix> restoredMixes;              // ... with these of each track it was on (a shared copy)
     /** The edits the jobs render: the preview while a drag runs, else the committed ones. */
     const ModificationEdits& effectiveEdits() const noexcept { return preview != nullptr ? *preview : *edits; }
 };

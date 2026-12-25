@@ -106,7 +106,8 @@ bool readNoteGridScale (const uint8_t* data, size_t size, NoteGridScale& out) no
 
 /** How much of each automatic correction a track takes: shares (0 .. 1) of the document's strengths. A track's mix lives on
     every modification of the track, as its role does. Blob: "NZMX" | u32 version 1 | f64 pitch | f64 timing | f64 level |
-    u64 epoch (40 bytes). */
+    u64 epoch (40 bytes); version 2, of a modification that is on several tracks (a shared copy), goes on with u32 count |
+    count x (u32 the track's place | u32 length | its name, UTF-8 | f64 pitch | f64 timing | f64 level | u64 epoch). */
 struct TrackMix
 {
     double pitch = 1.0, timing = 1.0, level = 1.0;
@@ -122,10 +123,20 @@ struct TrackMix
     bool operator!= (const TrackMix& o) const noexcept { return ! operator== (o); }
 };
 
-/** The mix blob (empty when never set: epoch 0 and every share 1). */
-std::vector<uint8_t> writeTrackMix (const TrackMix&);
-/** Strictly bounds-checked; an empty input is "never set" (true). False (out default) on any problem. */
-bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out) noexcept;
+/** The mix of one of the tracks a modification is on. */
+struct NamedTrackMix
+{
+    std::string track;                  // its name
+    uint32_t order = 0;                 // its place among the tracks
+    TrackMix mix;
+
+    bool operator== (const NamedTrackMix& o) const noexcept { return track == o.track && order == o.order && mix == o.mix; }
+};
+
+/** The mix blob (empty when never set: epoch 0 and every share 1, in 'tracks' too). */
+std::vector<uint8_t> writeTrackMix (const TrackMix&, const std::vector<NamedTrackMix>& tracks = {});
+/** Strictly bounds-checked; an empty input is "never set" (true). False (out default, tracks empty) on any problem. */
+bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out, std::vector<NamedTrackMix>* tracks = nullptr);
 
 struct ModificationState
 {
@@ -156,6 +167,7 @@ struct ArchiveEntry
 
 constexpr uint32_t kArchiveVersion = 1;
 constexpr size_t kMaxIdBytes = 64 * 1024;
+constexpr size_t kMaxTrackName = 256;       // bytes of a name in the mix blob
 constexpr size_t kMaxBlobBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxEntries = 1u << 20;
 

@@ -460,6 +460,8 @@ struct EditedReference
 {
     const Plan* plan = nullptr;
     double start = 0.0;                     // where the event's take begins, seconds of the reference take
+    bool gain = true;                       // false: its gains are not followed (the target has the same edits itself, and
+                                            // they add; a note's own pitch and time replace what it would follow)
 };
 /** Their plans as one curve over the reference take of this length (a later event wins where two overlap); null when none of
     them changes anything. */
@@ -561,6 +563,8 @@ struct Curves
     std::vector<float> displacement;    // seconds: the alignment's wanted displacement tau(t) - t - offset
     std::vector<float> confidence;      // 0..1: the alignment's confidence at t
     std::vector<float> applied;         // seconds: what the plan does, outTime(t) - t (0 while the plan is identity)
+    std::vector<float> followed;        // seconds of 'displacement' that are the reference's own edits (Job::referenceMoves),
+                                        // which the plan follows whatever the largest shift is; empty = none
 
     size_t size() const noexcept { return target.size(); }
     bool empty() const noexcept { return target.empty(); }
@@ -766,6 +770,8 @@ uint64_t contentHash (const Take& take, const RenderContext* context = nullptr) 
     what correct() computes never depends on whether a quantised analysis passed through the cache before. The octave
     spans (render.octave_spans of one take, a few runs each) are kept by a key correct () makes of the take's analysis
     and its context audio, up to kMaxOctaveSpanEntries. */
+namespace engine { struct LevelTrack; }
+
 class EngineCache
 {
 public:
@@ -783,9 +789,12 @@ public:
                        const Alignment& a) noexcept;
     bool findOctaveSpans (uint64_t key, std::vector<OctaveSpan>& out) const noexcept;
     void putOctaveSpans (uint64_t key, const std::vector<OctaveSpan>& spans) noexcept;
+    /** The level of a take per frame (engine/LevelMatch.h), by its analysis' content hash; null when it is not held. */
+    std::shared_ptr<const engine::LevelTrack> findLevel (uint64_t contentHash) const noexcept;
+    void putLevel (uint64_t contentHash, std::shared_ptr<const engine::LevelTrack> level) noexcept;
     void clear() noexcept;
 
-    static constexpr size_t kMaxOctaveSpanEntries = 64;
+    static constexpr size_t kMaxOctaveSpanEntries = 64, kMaxLevelEntries = 64;
 
     struct Stats
     {
@@ -803,6 +812,18 @@ private:
 
 //==============================================================================
 // Convenience: everything for one target.
+
+/** The new audio of one region, for output samples [outStart, outStart + length) of the take's output axis (= the
+    sample index of the published render, JobResult::audio). */
+struct RegionPatch
+{
+    int64_t outStart = 0;
+    std::vector<std::vector<float>> audio;      // numChannels x length (the gain curve applied, as in a full render)
+    int64_t fadeIn = 0, fadeOut = 0;            // raised-cosine crossfade lengths at its ends (0 at the take's edges,
+                                                // and both 0 for a gain-only patch of a plan the renderer copies)
+
+    int64_t length() const noexcept { return audio.empty() ? 0 : (int64_t) audio.front().size(); }
+};
 
 struct Job
 {
@@ -870,6 +891,13 @@ struct Job
     /** Stop after the plan (with its edits): no audio, no curves, no references. For an edited event of the reference track,
         whose plan is what the targets follow (makeReferenceMoves). */
     bool planOnly = false;
+    /** Optional: the final plan of a render of this very take, made with 'refs', whose audio the caller holds. Where the new
+        final plan is the same that audio stays right: only the stretches that differ are rendered (JobResult::patched). When
+        that is not possible or not worth it (refs that do not fit, a stretch longer than maxRegionSeconds, more than
+        kMaxPatchedShare of the take) the whole take is, as without it. For a target that follows an edit of the reference. */
+    const Plan* published = nullptr;
+    double maxRegionSeconds = 10.0;
+    static constexpr double kMaxPatchedShare = 0.6;
 };
 
 struct JobResult
@@ -921,6 +949,11 @@ struct JobResult
         caller keeps with the take for its region jobs (RegionJob::refs) and stores with its edits. */
     RenderRefs refs;
     bool refsFrozen = false;
+    /** Job::published served: 'patches' go into its audio (splicePatch; none: it is right as it is) and 'audio' stays empty.
+        What comes of it is the full render with the same references, bit for bit outside the patches and within -80 dB of the
+        peak inside them (as renderRegion's). */
+    bool patched = false;
+    std::vector<RegionPatch> patches;
 };
 
 /** analyse (both, unless given) -> align -> octave spans of both takes -> plan -> applyEdits -> render -> makeCurves
@@ -1088,18 +1121,6 @@ struct RegionJob
     int numThreads = 1;                         // threads of each sub-take render (the result never depends on it)
     MemoryBudget* memory = nullptr;             // asked (Stage::render) before each sub-take render; null = no limit
     EditWorkspace* workspace = nullptr;         // optional, used by this call only while it runs (Job::workspace)
-};
-
-/** The new audio of one region, for output samples [outStart, outStart + length) of the take's output axis (= the
-    sample index of the published render, JobResult::audio). */
-struct RegionPatch
-{
-    int64_t outStart = 0;
-    std::vector<std::vector<float>> audio;      // numChannels x length (the gain curve applied, as in a full render)
-    int64_t fadeIn = 0, fadeOut = 0;            // raised-cosine crossfade lengths at its ends (0 at the take's edges,
-                                                // and both 0 for a gain-only patch of a plan the renderer copies)
-
-    int64_t length() const noexcept { return audio.empty() ? 0 : (int64_t) audio.front().size(); }
 };
 
 struct RegionResult

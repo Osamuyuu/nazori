@@ -308,12 +308,6 @@ juce::String offHint (const TrackView& t)
     return s;
 }
 
-bool isDoubtful (const EditNote& n) noexcept
-{
-    return n.autoWeight < 0.9 && std::abs (n.autoLeftCents) >= 15.0 && (n.pinned & prop::centre) == 0
-           && ! ((n.pinned & prop::pitchStrength) != 0 && n.pitchStrength <= 0.0);
-}
-
 juce::String octaveText (const TrackView& t, bool shortForm)
 {
     constexpr float kMost = 0.8f, kSome = 0.02f;
@@ -742,6 +736,14 @@ void ShareBar::show (double share, const juce::String& text)
     }
 }
 
+void ShareBar::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (onReset)
+        onReset();
+    else
+        juce::Slider::mouseDoubleClick (e);
+}
+
 std::vector<juce::String> ShareBar::texts() const
 {
     if (other.isNotEmpty())
@@ -816,6 +818,16 @@ TrackRow::TrackRow()
         };
         bar->onDragEnd = [this] { showMix(); };
     }
+    allMix.setDoubleClickReturnValue (false, 1.0);         // (its value is the largest of the three)
+    allMix.onReset = [this]
+    {
+        const auto epoch = view.mix.epoch;
+        view.mix = TrackMix();
+        view.mix.epoch = epoch;
+        if (onMix)
+            onMix (view.mix, ko (u8"트랙 믹스"), nextGesture());
+        showMix();
+    };
     setHint (allMix, ko (u8"믹스 — 이 트랙에만 적용: 100 % = 보정한 소리, 0 % = 원래 소리 (더블클릭 = 100 %, 음정·박자·레벨을 따로 조절하려면 목록을 넓히세요)"));
     setHint (pitchMix, ko (u8"음정 믹스 — 이 트랙에만 적용: 100 % = 음정 강도 그대로, 0 % = 원래 음정 (더블클릭 = 100 %)"));
     setHint (timingMix, ko (u8"박자 믹스 — 이 트랙에만 적용: 100 % = 박자 강도 그대로, 0 % = 원래 박자 (더블클릭 = 100 %)"));

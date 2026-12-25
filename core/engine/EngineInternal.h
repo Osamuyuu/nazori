@@ -98,6 +98,35 @@ void prepareWorkspace (const Plan& plan, const NoteList& notes, EditWorkspace& w
 BridgeRefs bridgeRefsOf (const RenderRefs& refs);
 RenderRefs renderRefsOf (const BridgeRefs& refs, uint64_t targetHash);
 
+//==============================================================================
+// EngineRegion.cpp
+
+/** Two final plans of one take: the stretches where they differ are rendered from the new one as sub-takes with the take's
+    frozen references (DESIGN_edit.md 9.1 steps 3-4, docs/engine.md 15). For renderRegion and correct () with Job::published. */
+struct PatchInput
+{
+    const Take* take = nullptr;
+    const AnalysisData* analysis = nullptr;
+    const RenderContext* context = nullptr;
+    const Plan* before = nullptr;               // what the audio the caller holds was rendered from
+    const Plan* now = nullptr;
+    const RenderRefs* refs = nullptr;
+    double maxRegionSeconds = 10.0;
+    double maxShare = 0.0;                      // more than this share of the take in sub-takes: full (0: no limit)
+    int threads = 1;
+    MemoryBudget* memory = nullptr;
+};
+struct PatchOutput
+{
+    std::vector<RegionPatch> patches;           // sorted, disjoint; empty when the audio does not change
+    bool full = false;                          // the whole take has to be rendered, and why
+    std::string reason;
+    int64_t memoryNeededBytes = 0;              // Status::memoryLimit
+    double msRegions = 0.0, msRender = 0.0;
+};
+/** Never catches (as the others above). */
+Status makePatches (const PatchInput& in, PatchOutput& out, Progress* progress, std::string* error);
+
 /** edit::applyGain on one channel of output samples [outStart, outStart + n) of the take's output axis (nothing when
     the plan has no gain curve). sr: the rate the render ran at (Analysis.sr). */
 void applyGainCurve (double* y, size_t n, double sr, const Plan& plan, int64_t outStart);

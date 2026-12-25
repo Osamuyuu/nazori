@@ -291,8 +291,8 @@ struct EditNote
     // predecessor and the attack as speeds 0.25..4 (100 % = as recorded), 디테일 0..1
     double gainDb = 0.0, formantCents = 0.0, transitionIn = 1.0, attack = 1.0, detail = 0.0;
     std::vector<std::pair<double, double>> timeHandles;     // F6: (take time, output time) inside the note, sorted
-    // how much of the pitch correction the note got by the alignment's confidence there (0..1), and the cents it stays
-    // from the reference's pitch at full strength (EditorView.h isDoubtful)
+    // how much of the pitch correction the note got: 1, or 0 in a phrase under which the reference has too little sound; and
+    // the cents it stays from the reference's pitch at full strength (isDoubtful)
     double autoWeight = 1.0, autoLeftCents = 0.0;
     double levelDb = 0.0;                   // F9: the recording's level of the note against the event's loudest (<= 0)
     // (F6, owner decision 2026-12-23) the attack speeds the composition can meet on this note (the renderer's slope
@@ -485,6 +485,26 @@ struct NoteChange
     uint64_t eventId = 0;                   // the track view (F8): the event of this note (EditView::eventId; 0: the
                                             // event of the command)
 };
+
+/** A note the automatic correction left as it was sung because the reference has little sound there, by enough to hear. */
+inline bool isDoubtful (const EditNote& n) noexcept
+{
+    return n.autoWeight < 0.9 && std::abs (n.autoLeftCents) >= 15.0 && (n.pinned & prop::centre) == 0
+           && ! ((n.pinned & prop::pitchStrength) != 0 && n.pitchStrength <= 0.0);
+}
+
+/** [기준에 맞추기]: the note's own strengths become 100 %. Where the automatic correction left it alone there is nothing for
+    them to act on: such a note gets the reference's pitch as its own. */
+inline void matchReference (NoteChange& ch, const EditNote& n) noexcept
+{
+    ch.set |= prop::pitchStrength | prop::timingStrength;
+    ch.pitchStrength = ch.timingStrength = 1.0;
+    if (isDoubtful (n))
+    {
+        ch.set |= prop::centre;
+        ch.centre = n.autoCentre + n.autoLeftCents;
+    }
+}
 
 /** What the note editor asks the model to do (applyEdit: one undo step; previewEdit: while dragging). */
 struct EditCommand

@@ -26,12 +26,13 @@ the other tracks then follow the changed reference by themselves. It is an ARA 2
    computed (meanwhile the recording; after a change the previous correction until the new one is ready). A bounce or Event
    FX rendering never contains uncorrected audio: what is still missing is computed first.
 5. The bars [음정] [박자] [레벨] on a target's row say how much of the correction this track gets (each multiplies the knob).
+   A double click on a bar goes back to 100 %. In a narrow window one bar [믹스] stands for all three.
 
 A take is corrected however well it matches; the 일치도 on its row is only a hint. A take, or a stretch of it, that was sung an
 octave below or above the reference is recognised and corrected in its own octave. Where the reference has no sound, the
 target stays as it was recorded. The window says so when an event lies further from the reference than the correction may
-move it (how far, and which way to move it), and when a note got less of the correction because the reference has little
-sound there.
+move it (how far, and which way to move it), and when a note was left as it was sung because the reference has little sound
+there.
 
 Loaded as an ordinary insert (Alt-drag), Nazori passes the audio through untouched and shows how to add it as an
 Event FX instead:
@@ -69,8 +70,8 @@ cents, typed or dragged), timing and length, drift, vibrato, the strengths of th
 splitting and merging, volume and mute, formant, transition speed, attack, 디테일 and time handles; many notes at once (음정 맞춤), scales,
 a view of the whole track. The host's play position runs through the view; a click on the time ruler moves it, a double click plays from
 there. Delete takes the chosen notes' edits back, Ctrl+Delete the event's, Ctrl+Shift+Delete the track's.
-The reference's
-notes are edited the same way; every target follows in pitch, timing and level (a reference note that is muted is not followed).
+The reference's notes are edited the same way; every target follows in pitch, timing and level (a reference note that is muted
+is not followed).
 원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
 (`packaging/*/사용법.txt`, Korean).
 

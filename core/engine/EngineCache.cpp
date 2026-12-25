@@ -1,8 +1,10 @@
 // nazori::EngineCache (core/Engine.h): analyses by content hash, alignments by (reference hash, target hash, offset,
 // AlignOptions, reference events: pipeline._alignment_key), octave spans by a key correct () makes (the take's analysis
-// and its context). Small LRU lists under one mutex, bounded by count and by bytes; values are shared (an Analysis
-// shares its data, an alignment is held as shared_ptr and copied out). Analyses restored from an archive are not cached.
+// and its context), levels per frame by content hash. Small LRU lists under one mutex, bounded by count and by bytes; values are
+// shared (an Analysis shares its data, an alignment is held as shared_ptr and copied out). Analyses restored from an archive are
+// not cached.
 #include "AnalysisData.h"
+#include "LevelMatch.h"
 
 #include <algorithm>
 #include <cstring>
@@ -57,11 +59,19 @@ struct EngineCache::Impl
         size_t bytes = 0;
     };
 
+    struct LevelEntry
+    {
+        uint64_t hash = 0;
+        std::shared_ptr<const engine::LevelTrack> level;
+        size_t bytes = 0;
+    };
+
     mutable std::mutex m;
     size_t maxAnalyses = 16, maxAlignments = 32, maxBytes = 0;
     mutable std::list<AnalysisEntry> analyses;                  // front = newest
     mutable std::list<AlignEntry> alignments;
     mutable std::list<OctaveEntry> octaves;
+    mutable std::list<LevelEntry> levels;
     size_t bytes = 0;
     mutable Stats stats;
 
@@ -84,8 +94,12 @@ struct EngineCache::Impl
             popAlignment();
         while (octaves.size() > kMaxOctaveSpanEntries)
             popOctave();
+        while (levels.size() > kMaxLevelEntries)
+            popLevel();
         if (maxBytes == 0)
             return;
+        while (bytes > maxBytes && levels.size() > 2)           // (one of the reference, one of the target)
+            popLevel();
         while (bytes > maxBytes && octaves.size() > 1)
             popOctave();
         while (bytes > maxBytes && alignments.size() > 1)
@@ -97,6 +111,11 @@ struct EngineCache::Impl
     {
         bytes -= octaves.back().bytes;
         octaves.pop_back();
+    }
+    void popLevel() noexcept
+    {
+        bytes -= levels.back().bytes;
+        levels.pop_back();
     }
     void popAnalysis() noexcept
     {
@@ -271,12 +290,47 @@ void EngineCache::putOctaveSpans (uint64_t key, const std::vector<OctaveSpan>& s
     }
 }
 
+std::shared_ptr<const engine::LevelTrack> EngineCache::findLevel (uint64_t contentHash) const noexcept
+{
+    if (contentHash == 0)
+        return nullptr;
+    const std::lock_guard<std::mutex> l (impl->m);
+    for (auto it = impl->levels.begin(); it != impl->levels.end(); ++it)
+        if (it->hash == contentHash)
+        {
+            impl->levels.splice (impl->levels.begin(), impl->levels, it);
+            return impl->levels.front().level;
+        }
+    return nullptr;
+}
+
+void EngineCache::putLevel (uint64_t contentHash, std::shared_ptr<const engine::LevelTrack> level) noexcept
+{
+    if (contentHash == 0 || level == nullptr)
+        return;
+    try
+    {
+        const size_t b = sizeof (engine::LevelTrack) + level->power.capacity() * sizeof (double) + level->peak.capacity() * sizeof (float);
+        const std::lock_guard<std::mutex> l (impl->m);
+        for (const auto& e : impl->levels)
+            if (e.hash == contentHash)
+                return;
+        impl->levels.push_front ({ contentHash, std::move (level), b });
+        impl->bytes += b;
+        impl->trim();
+    }
+    catch (...)
+    {
+    }
+}
+
 void EngineCache::clear() noexcept
 {
     const std::lock_guard<std::mutex> l (impl->m);
     impl->analyses.clear();
     impl->alignments.clear();
     impl->octaves.clear();
+    impl->levels.clear();
     impl->bytes = 0;
 }
 

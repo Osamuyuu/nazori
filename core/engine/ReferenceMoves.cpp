@@ -19,7 +19,7 @@ std::shared_ptr<const ReferenceMoves> makeReferenceMoves (const std::vector<Edit
             || ! (e.plan->step > 0.0) || ! std::isfinite (e.start))
             continue;
         moved = moved || ! e.plan->isIdentity();
-        gains = gains || ! e.plan->gainLin.empty();
+        gains = gains || (e.gain && ! e.plan->gainLin.empty());
     }
     if (! moved)
         return nullptr;
@@ -37,7 +37,7 @@ std::shared_ptr<const ReferenceMoves> makeReferenceMoves (const std::vector<Edit
             continue;
         const Plan& p = *e.plan;
         const size_t N = p.outTime.size();
-        const bool g = p.gainLin.size() == N;
+        const bool g = e.gain && p.gainLin.size() == N;
         const double last = (double) (N - 1) * p.step;
         const auto j0 = (size_t) std::min ((double) n, std::max (0.0, std::ceil (e.start / kStep - 1e-9)));
         for (size_t j = j0; j < n; ++j)

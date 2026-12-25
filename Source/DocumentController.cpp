@@ -101,11 +101,11 @@ namespace
         return edit::encodeBlob (m.edits->stored);
     }
 
-    /** The record's take references (DESIGN_edit.md 9.1 step 7): stored with edits only (an unedited take's next
-        render makes the same references again from the same inputs). */
+    /** The record's take references (DESIGN_edit.md 9.1 step 7): stored with edits only, its own or those of the reference it
+        follows (an unedited take's next render makes the same references again from the same inputs). */
     std::vector<uint8_t> refsBlobFor (const NazoriAudioModification& m)
     {
-        if (m.edits->stored.edits.empty() && m.edits->verbatim.empty())
+        if (m.edits->stored.edits.empty() && m.edits->verbatim.empty() && ! m.shared->followsEdits.load())
             return {};
         std::vector<TakeRefsItem> items;
         for (const auto& [key, refs] : m.shared->allRefs())
@@ -321,7 +321,8 @@ namespace
     /** The key of a take's frozen references (DESIGN_edit.md 9.1 step 7): its non-edit inputs as they are after a
         reload too (the analyses' content hashes, the context audio, the parameters, the offset, where the reference
         plays, held edges; not the shell's per-session source identities), so a reloaded song finds the references it
-        was saved with. */
+        was saved with. The edits are not among them, neither the take's own nor the reference's (Job::referenceMoves): what they
+        do not reach goes on sounding as it did. */
     uint64_t takeRefsKey (const Job& job, const Analysis& target, const Analysis& reference)
     {
         Hash64 h;
@@ -333,9 +334,6 @@ namespace
         if (! job.noReference)
             for (const auto& span : job.referenceExtent.spans)
                 h.add (span.t0).add (span.t1);
-        if (const auto* m = job.noReference ? nullptr : job.referenceMoves.get(); m != nullptr)
-            for (const auto* v : { &m->move, &m->cents, &m->gain })
-                h.add ((uint64_t) v->size()).add (v->data(), v->size() * sizeof (double));
         return h.get();
     }
 
@@ -749,6 +747,7 @@ struct NazoriDocumentController::CorrectSpec
         TakeEdits edits;                                  // take time
         uint64_t targetKey = 0, key = 0;                  // of its analysis; of its plan
         double windowStart = 0.0;                         // where its take's time 0 lies in the reference window (s)
+        bool gain = true;                                 // EditedReference::gain
     };
     struct Copy { double rate = 0.0; int64_t start = 0, len = 0; };
     struct Missing { std::shared_ptr<SourceShared> source; int64_t a = 0, b = 0; };
@@ -794,6 +793,13 @@ struct NazoriDocumentController::CorrectSpec
     bool automaticOnly = false;            // the 자동 compare render (edits = TakeEdits::automaticPart)
     bool enrich = false;                   // a render of the published hash, made again to keep its layers
     bool consolidate = false;              // the full correction of region patches (DESIGN_edit 9.1 step 7)
+    /** The inputs but the edits: the target's own and the reference's (0: no reference). */
+    uint64_t followKey = 0;
+    /** The render that plays while only edits differ from its inputs (the reference was edited, and the target follows): what
+        is the same in both plans stays, the rest is rendered (Job::published); and that render's copies at the playback rates.
+        null: the whole take. */
+    std::shared_ptr<const CorrectedRender> from;
+    std::vector<std::shared_ptr<const RateCopy>> fromCopies;
     /** The audio for these inputs already plays (consolidation, enrich, the automatic render): the job does not
         show itself in the region's state and progress. */
     bool quiet() const noexcept { return enrich || consolidate || automaticOnly; }
@@ -2266,7 +2272,8 @@ namespace
     }
 
     /** CorrectedRender::offBySeconds: the median displacement the alignment asks for, over the sung frames it is sure
-        of, where more than half of them ask for more than the plan may move them. */
+        of, where more than half of them ask for more than the plan may move them. (Not what the reference's own edits add:
+        the plan follows those however far they go.) */
     double beyondReach (const Curves& c, const Params& p)
     {
         if (p.timingAmount <= 0.0)
@@ -2275,10 +2282,11 @@ namespace
         std::vector<float> wanted;
         size_t beyond = 0;
         for (size_t k = 0; k < std::min ({ c.size(), c.displacement.size(), c.confidence.size() }); ++k)
-            if (std::isfinite (c.target[k]) && std::isfinite (c.displacement[k]) && c.confidence[k] >= 0.55f)
+            if (const float d = c.displacement[k] - (k < c.followed.size() ? c.followed[k] : 0.0f);
+                std::isfinite (c.target[k]) && std::isfinite (d) && c.confidence[k] >= 0.55f)
             {
-                wanted.push_back (c.displacement[k]);
-                beyond += std::abs (c.displacement[k]) > reach ? 1 : 0;
+                wanted.push_back (d);
+                beyond += std::abs (d) > reach ? 1 : 0;
             }
         if ((double) wanted.size() * c.step < 0.3 || 2 * beyond <= wanted.size())
             return 0.0;
@@ -2288,14 +2296,15 @@ namespace
     }
 
     /** ui::EditNote::autoWeight / autoLeftCents: what the plan left of a note's pitch correction (the
-        median weight over the points of [t0, t1] with a correction of their own), and how far from the reference's
-        pitch the note stays at full strength. */
+        median weight over the points of [t0, t1] with a correction of their own, or in a phrase that is not corrected
+        because the reference has too little sound there), and how far from the reference's pitch the note stays at full
+        strength. */
     std::pair<double, double> weightOfNote (const AutomaticLayers& L, double t0, double t1)
     {
         std::vector<double> weight, left;
         const auto from = (size_t) std::max (0.0, std::ceil (t0 / L.step)), to = std::min (L.n, (size_t) std::max (0.0, t1 / L.step) + 1);
         for (size_t k = from; k < to; ++k)
-            if (L.ok[k] != 0 && std::isfinite (L.r[k]) && std::isfinite (L.c[k]))
+            if ((L.ok[k] != 0 || L.wp[k] <= 0.0) && std::isfinite (L.r[k]) && std::isfinite (L.c[k]))
             {
                 weight.push_back (L.wp[k]);
                 left.push_back (L.r[k] - L.c[k] - L.slow[k]);
@@ -2664,6 +2673,12 @@ uint64_t NazoriDocumentController::maxMixEpoch() const
     return e;
 }
 
+/** A track's name as the mix blob holds it. */
+static std::string trackName (const juce::ARARegionSequence& s)
+{
+    return utf8 (s.getName()).toStdString().substr (0, kMaxTrackName);
+}
+
 /** A track's mix from its events when it is new here (or was just restored), then its events' from it: an event that comes from
     another track, or was made later, takes the mix of the track it is on. */
 void NazoriDocumentController::propagateMixes (RoleTable& t)
@@ -2690,12 +2705,28 @@ void NazoriDocumentController::propagateMixes (RoleTable& t)
                                 best = m;
             return best;
         };
+        // a track of nothing but shared copies: its own mix, by its name (of two tracks of one name by their places)
+        auto named = [&] (bool restoredOnly)
+        {
+            const NamedTrackMix* found = nullptr;
+            if (mods.empty())
+                for (const auto* m : shared)
+                    if (! restoredOnly || m->mixRestored)
+                        for (const auto& x : m->restoredMixes)
+                            if (x.track == trackName (*s.seq) && (found == nullptr || x.order == (uint32_t) s.order))
+                                found = &x;
+            return found;
+        };
         auto [it, isNew] = trackMixes.try_emplace (s.seq);
         if (isNew)
             it->second.id = ++lastTrackId;
         if (isNew || it->second.mix.epoch == 0)
-            if (const auto* m = latest (! isNew))
+        {
+            if (const auto* x = named (! isNew))
+                it->second.mix = x->mix;
+            else if (const auto* m = latest (! isNew))
                 it->second.mix = m->mix;
+        }
         s.mix = it->second.mix;
         for (auto* m : mods)
             if (m->mix != s.mix)
@@ -2703,10 +2734,14 @@ void NazoriDocumentController::propagateMixes (RoleTable& t)
                 m->mix = s.mix;
                 queueModificationNotify (m);
             }
-        for (const auto* list : { &mods, &shared })
-            for (auto* m : *list)
-                m->mixRestored = false;
     }
+    if (auto* d = getDocument())
+        for (auto* s : d->getAudioSources<NazoriAudioSource>())
+            for (auto* m : s->getAudioModifications<NazoriAudioModification>())
+            {
+                m->mixRestored = false;
+                m->restoredMixes.clear();
+            }
 }
 
 TrackMix NazoriDocumentController::getTrackMix (const juce::ARARegionSequence* seq) const
@@ -3161,6 +3196,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
                 er.ctxA = std::max<int64_t> (0, rt.a - ctx);
                 er.ctxB = std::min<int64_t> (rsrc->getSampleCount(), rt.b + ctx);
                 er.windowStart = (double) (samplePos (ref.startPB, Fr) + (rt.a - rms)) / Fr - spec.refWindowSongStart;
+                er.gain = rr->getAudioModification() != r.getAudioModification();      // (a shared copy: one set of edits)
                 er.targetKey = takeKey (ref.contentId, er.a, er.b, Fr);
                 Hash64 ek;
                 er.key = ek.add (std::string ("reference plan")).add (er.targetKey).add (er.edits.hash()).add (manualParams (p)).get();
@@ -3251,8 +3287,9 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     Hash64 h;
     h.add (std::string ("correct")).add (spec.targetKey).add (spec.referenceKey).add (spec.refSongA).add (spec.start)
      .add ((int64_t) ((spec.holdHead ? 1 : 0) + (spec.holdTail ? 2 : 0))).add (spec.params);
+    spec.followKey = h.get();
     for (const auto& er : spec.editedRefs)
-        h.add (std::string ("edited")).add (er.key).add ((int64_t) std::llround (er.windowStart * 1.0e9));
+        h.add (std::string (er.gain ? "edited" : "edited, its own gain")).add (er.key).add ((int64_t) std::llround (er.windowStart * 1.0e9));
     spec.baseHash = h.get();
     spec.hash = editedHash (spec.baseHash, spec.editsHash);
     Hash64 pl;
@@ -3607,6 +3644,39 @@ namespace
         }
     }
 
+    /** The patches written into copies of the chunks they touch (32,768 samples per channel; splicePatch: 10 ms crossfades at
+        their ends); every other chunk stays shared. changed: the samples they cover are added. false: cancelled. */
+    bool spliceInto (ChunkedAudio& audio, const std::vector<RegionPatch>& patches, const JobTicket& t,
+                     std::vector<std::pair<int64_t, int64_t>>& changed, uint64_t& patchSamples)
+    {
+        constexpr int64_t K = ChunkedAudio::kChunkSamples;
+        std::map<std::pair<int, int64_t>, ChunkedAudio::Chunk*> copied;
+        for (const auto& p : patches)
+        {
+            const int64_t a = std::max<int64_t> (0, p.outStart), b = std::min (audio.length, p.outStart + p.length());
+            if (b <= a)
+                continue;
+            changed.push_back ({ a, b });
+            patchSamples += (uint64_t) (b - a);
+            for (int c = 0; c < audio.numChannels(); ++c)
+                for (int64_t k = a / K; k <= (b - 1) / K; ++k)
+                {
+                    auto& slot = audio.chunks[(size_t) c][(size_t) k];
+                    auto it = copied.find ({ c, k });
+                    if (it == copied.end())
+                    {
+                        auto fresh = std::make_shared<ChunkedAudio::Chunk> (*slot);
+                        it = copied.emplace (std::make_pair (c, k), fresh.get()).first;
+                        slot = std::move (fresh);
+                    }
+                    splicePatch (it->second->data(), k * K, (int64_t) it->second->size(), p, c);
+                }
+            if (t.isCancelled())
+                return false;
+        }
+        return true;
+    }
+
     /** The render converted to (outRate, outStart, outLen). With 'old' (the copy of the render this one was patched
         from, on the same grid) only the blocks whose filter reads a changed input sample are converted again (the
         changed render samples: 'changed', sorted spans [from, to) on the render axis); the other chunks are shared
@@ -3685,7 +3755,7 @@ namespace
 namespace
 {
     /** CorrectedRender::edgePre / edgePost of a render of plan 'pl': the source beyond the take read through the
-        plan's displacement at that edge (output sample o just outside plays input o - d), inside what the job read
+        plan's displacement and gain at that edge (output sample o just outside plays input o - d), inside what the job read
         for the context ([ctxA, ctxB), within the source: the result does not depend on how much else of the source
         happens to be cached); zeros elsewhere. */
     void makeEdges (const SourceCache& tc, int64_t a, int64_t b, int64_t ctxA, int64_t ctxB, double F, int numCh,
@@ -3695,6 +3765,7 @@ namespace
         const double dTail = pl.outTime.empty() ? 0.0 : pl.outTime.back() - (double) (pl.outTime.size() - 1) * pl.step;
         const int64_t dH = std::isfinite (dHead) ? (int64_t) std::llround (dHead * F) : 0;
         const int64_t dT = std::isfinite (dTail) ? (int64_t) std::llround (dTail * F) : 0;
+        const float gH = pl.gainLin.empty() ? 1.0f : (float) pl.gainLin.front(), gT = pl.gainLin.empty() ? 1.0f : (float) pl.gainLin.back();
         constexpr int64_t E = CorrectedRender::kEdgeSamples;
         auto sourceAt = [&] (int c, int64_t k) -> float
         {
@@ -3706,8 +3777,8 @@ namespace
         for (int c = 0; c < numCh; ++c)
             for (int64_t k = 0; k < E; ++k)
             {
-                pre[(size_t) c][(size_t) k] = sourceAt (c, a + (k - E) - dH);
-                post[(size_t) c][(size_t) k] = sourceAt (c, b + k - dT);
+                pre[(size_t) c][(size_t) k] = gH * sourceAt (c, a + (k - E) - dH);
+                post[(size_t) c][(size_t) k] = gT * sourceAt (c, b + k - dT);
             }
     }
 }
@@ -4238,7 +4309,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                     refPlans[i] = std::make_shared<const Plan> (std::move (made.plan));
                     s.doc->editedPlans.put (er.key, refPlans[i]);
                 }
-                refEvents.push_back ({ refPlans[i].get(), er.windowStart });
+                refEvents.push_back ({ refPlans[i].get(), er.windowStart, er.gain });
             }
             job.referenceMoves = makeReferenceMoves (refEvents, (double) refLen / F);
             // the note editor (DESIGN_edit.md 7.8, 9.1): the take's edits, its layers kept while the editor shows it
@@ -4251,6 +4322,9 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             const uint64_t refsKey = takeRefsKey (job, tgtAnalysis, refAnalysis);
             if (s.modification != nullptr)
                 job.refs = s.modification->findRefs (refsKey, tgtAnalysis.contentHash());
+            // it follows an edit of the reference: only what differs from the render that plays is made
+            if (s.from != nullptr && job.refs.fits (tgtAnalysis.contentHash()) && job.refs == s.from->refs)
+                job.published = s.from->plan.get();
             // the composition's scratch memory of the event the editor shows (prepared here, so its region jobs
             // compose warm); never held while publishing (jobMutex): see RegionShared::workspace
             std::unique_lock<std::mutex> wsLock (region.workspaceMutex, std::defer_lock);
@@ -4323,16 +4397,28 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             }
             // an identity plan renders the input unchanged inside the event: play the original (exact at any rate)
             out->identity = result.plan.isIdentity();
+            std::vector<std::pair<int64_t, int64_t>> changed;       // (samples of the patches of a follower)
+            uint64_t patchSamples = 0;
             if (! out->identity)
             {
-                out->audio = ChunkedAudio::fromChannels (result.audio);
+                if (result.patched)
+                {
+                    out->audio = s.from->audio;
+                    if (! spliceInto (out->audio, result.patches, t, changed, patchSamples))
+                    {
+                        t.setOutcome (JobTicket::cancelled);
+                        return;
+                    }
+                }
+                else
+                    out->audio = ChunkedAudio::fromChannels (result.audio);
                 result.audio = {};                  // (the chunks hold it now)
                 // the audio the correction would continue with beyond the take's edges, for the rate conversion
                 makeEdges (*s.target, s.a, s.b, s.ctxA, s.ctxB, F, numCh, result.plan, out->edgePre, out->edgePost);
             }
 
             // the note editor (DESIGN_edit.md 9): what this render was made from, what region jobs need of it
-            out->consolidated = true;
+            out->consolidated = ! result.patched;
             out->baseHash = s.baseHash;
             out->editsHash = s.editsHash;
             out->revision = s.revision;
@@ -4340,6 +4426,15 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             out->automaticOnly = s.automaticOnly;
             out->manualOnly = s.noReference;
             out->refsKey = refsKey;
+            out->refs = result.refs;
+            out->followKey = s.followKey;
+            if (result.patched)
+            {
+                if (out->edgePre != s.from->edgePre)
+                    changed.push_back ({ -CorrectedRender::kEdgeSamples, 0 });
+                if (out->edgePost != s.from->edgePost)
+                    changed.push_back ({ out->audio.length, out->audio.length + CorrectedRender::kEdgeSamples });
+            }
             if (result.plan.layers != nullptr)
             {
                 auto base = std::make_shared<EditBase>();
@@ -4371,7 +4466,13 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                 es->report = std::move (result.editReport);
                 es->edits = s.edits;
                 es->plan = std::move (result.plan);
+                out->plan = std::shared_ptr<const Plan> (es, &es->plan);
                 out->edit = std::move (es);
+            }
+            else if (! out->identity)
+            {
+                result.plan.referenceMoves.reset();
+                out->plan = std::make_shared<const Plan> (std::move (result.plan));
             }
 
             std::vector<std::shared_ptr<RateCopy>> copies;
@@ -4380,7 +4481,12 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                 {
                     if (! (cp.rate > 0.0) || cp.rate == F || cp.len <= 0)
                         continue;
-                    auto c = convert (*out, cp.rate, cp.start, cp.len, t);
+                    const RateCopy* old = nullptr;
+                    if (result.patched)
+                        for (const auto& oc : s.fromCopies)
+                            if (oc->rate == cp.rate && oc->start == cp.start && oc->audio.length == cp.len)
+                                old = oc.get();
+                    auto c = convert (*out, cp.rate, cp.start, cp.len, t, old, old != nullptr ? &changed : nullptr);
                     if (c == nullptr)
                     {
                         t.setOutcome (JobTicket::cancelled);
@@ -4424,7 +4530,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             // NAZORI_TEST_DUMP_JOBS=DIR: the exact inputs of every published correction (the takes, the context, the
             // offset, the reference extent, the parameters, the edits and the frozen references), so a test can run
             // NazoriCli on them and compare (tools/parity/check_engine.py part plugin, tests/check_shell.py)
-            if (! s.ofReference || s.editsHash != 0)
+            if (! result.patched && (! s.ofReference || s.editsHash != 0))
                 dumpJob (job, s.hash, s.a, s.windowSongStart);
            #endif
             // the take's references (DESIGN_edit 9.1 step 7): this render's own when none were stored for these
@@ -4442,9 +4548,18 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             region.state.store ((int) s.doneState());
             // the host re-reads a region whose audio changed: not for a render made again only to keep its layers or
             // for the reference's notes, nor for a drag's preview (DESIGN_edit 5.4: never during a drag)
-            if (! s.enrich && sounds && s.previewSerial == 0)
+            // (nor for a follower's patches: the full correction that comes after them tells it, as with any edit)
+            if (! s.enrich && sounds && s.previewSerial == 0 && ! result.patched)
                 region.notifyHost.store (true);
-            if (s.editsHash != 0)
+            if (result.patched)
+            {
+                region.followPatches.fetch_add (1);
+                region.lastRegionPatchSamples.store (patchSamples);
+                region.lastPatchSpans.clear();
+                for (const auto& p : result.patches)
+                    region.lastPatchSpans.push_back ({ p.outStart, p.outStart + p.length() });
+            }
+            else if (s.editsHash != 0)
                 region.regionFullRenders.fetch_add (1);
             if (const double at = region.editAtMs.load(); at > 0.0)
             {
@@ -4548,7 +4663,6 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeRegionTicket (std::shar
             }
 
             // the new render: the published one with the patches spliced into copies of the chunks they touch
-            // (32,768 samples per channel, 10 ms crossfades at the patch ends: splicePatch); every other chunk shared
             auto out = std::make_shared<CorrectedRender> (*from);
             out->hash = s.hash;
             out->editsHash = s.editsHash;
@@ -4559,35 +4673,12 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeRegionTicket (std::shar
             out->headLostSeconds = std::isfinite (res.plan.headLostSeconds) ? std::max (0.0, res.plan.headLostSeconds) : 0.0;
             out->tailLostSeconds = std::isfinite (res.plan.tailLostSeconds) ? std::max (0.0, res.plan.tailLostSeconds) : 0.0;
             auto& audio = out->audio;
-            constexpr int64_t K = ChunkedAudio::kChunkSamples;
             std::vector<std::pair<int64_t, int64_t>> changed;
-            std::map<std::pair<int, int64_t>, ChunkedAudio::Chunk*> copied;
             uint64_t patchSamples = 0;
-            for (const auto& p : res.patches)
+            if (! spliceInto (audio, res.patches, t, changed, patchSamples))
             {
-                const int64_t a = std::max<int64_t> (0, p.outStart), b = std::min (audio.length, p.outStart + p.length());
-                if (b <= a)
-                    continue;
-                changed.push_back ({ a, b });
-                patchSamples += (uint64_t) (b - a);
-                for (int c = 0; c < audio.numChannels(); ++c)
-                    for (int64_t k = a / K; k <= (b - 1) / K; ++k)
-                    {
-                        auto& slot = audio.chunks[(size_t) c][(size_t) k];
-                        auto it = copied.find ({ c, k });
-                        if (it == copied.end())
-                        {
-                            auto fresh = std::make_shared<ChunkedAudio::Chunk> (*slot);
-                            it = copied.emplace (std::make_pair (c, k), fresh.get()).first;
-                            slot = std::move (fresh);
-                        }
-                        splicePatch (it->second->data(), k * K, (int64_t) it->second->size(), p, c);
-                    }
-                if (t.isCancelled())
-                {
-                    t.setOutcome (JobTicket::cancelled);
-                    return;
-                }
+                t.setOutcome (JobTicket::cancelled);
+                return;
             }
             // the continuation beyond the edges follows the new plan's edge displacement (as a full render makes it);
             // where it changed, the rate copies' edge blocks are converted again too
@@ -4608,6 +4699,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeRegionTicket (std::shar
             es2->report = std::move (res.report);
             es2->edits = s.edits;
             es2->plan = std::move (res.plan);
+            out->plan = std::shared_ptr<const Plan> (es2, &es2->plan);
             out->edit = std::move (es2);
             // the rate copies: only the blocks the patches reach, converted again; the other chunks shared
             std::vector<std::shared_ptr<RateCopy>> copies;
@@ -4909,6 +5001,7 @@ void NazoriDocumentController::scheduleWorkImpl()
     // per modification: the keys of the take references its events' corrections were made with, as long as every one of
     // them has the correction it keeps (else none: ModificationShared::keepRefs waits)
     std::map<ModificationShared*, std::optional<std::vector<uint64_t>>> refsInUse;
+    std::set<ModificationShared*> following;                    // those with an event under an edited reference
 
     for (auto* r : regions)
     {
@@ -4985,6 +5078,8 @@ void NazoriDocumentController::scheduleWorkImpl()
             {
                 wanted = cs->hash;
                 placement = cs->placementKey;
+                if (! cs->editedRefs.empty())
+                    following.insert (cs->modification.get());
                 const JobState doneState = cs->doneState();
                 // an edit changed this region's correction: the time from the edit to its audio is measured (the
                 // test command edit-state; DESIGN_edit 10.2)
@@ -5112,6 +5207,17 @@ void NazoriDocumentController::scheduleWorkImpl()
                     if (sh.correctTicket != nullptr)
                         sh.correctTicket->cancel();
                     addCopies (*cs);
+                    // only the edits differ from what plays (the reference was edited): what they do not reach stays, and the
+                    // full correction follows as after an edit of its own
+                    if (cur != nullptr && cur->plan != nullptr && cs->followKey != 0 && cur->followKey == cs->followKey
+                        && cur->placementKey == cs->placementKey && ! cur->automaticOnly)
+                    {
+                        cs->from = cur;
+                        for (const auto& slot : sh.correctedCopies)
+                            if (auto c = slot.get(); c != nullptr && c->key == correctedCopyKey (cur->hash, c->rate))
+                                cs->fromCopies.push_back (std::move (c));
+                        sh.lastEditMs.store (nowMs);
+                    }
                     sh.correctTicket = makeCorrectTicket (cs);
                     runner.submit (sh.correctTicket);
                     state = JobState::analysing;
@@ -5136,6 +5242,8 @@ void NazoriDocumentController::scheduleWorkImpl()
                         as->automaticOnly = true;
                         as->keepLayers = as->enrich = as->consolidate = false;
                         as->previewSerial = 0;
+                        as->from.reset();
+                        as->fromCopies.clear();
                         addCopies (*as);
                         sh.wantedAutomatic.store (as->hash);
                         auto ac = sh.automatic.get();
@@ -5225,8 +5333,13 @@ void NazoriDocumentController::scheduleWorkImpl()
     }
     editChangeMs = 0.0;         // every region an edit changed is stamped now
     for (const auto& [modification, keys] : refsInUse)
+    {
         if (keys.has_value())
             modification->keepRefs (*keys);
+        const bool follows = following.count (modification) != 0;
+        if (modification->followsEdits.exchange (follows) != follows)
+            modification->archiveChanged.store (true);
+    }
 }
 
 //==============================================================================
@@ -6142,7 +6255,7 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
         if (what == "none" && preview)
             cmd.kind = K::none;
         else if (what == "pitch" || what == "pitchrel" || what == "pitchorig" || what == "time" || what == "drift"
-                 || what == "vibrato" || what == "strength" || what == "reset")
+                 || what == "vibrato" || what == "strength" || what == "match" || what == "reset")
         {
             ui::NoteChange ch;
             if (! noteChange (note, ch))
@@ -6187,6 +6300,13 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
                 ch.set = ui::prop::timingStrength | ui::prop::pitchStrength;
                 ch.timingStrength = t[w + 2].getDoubleValue();
                 ch.pitchStrength = t[w + 3].getDoubleValue();
+            }
+            else if (what == "match")
+            {
+                const auto v = getEditView (r);
+                if (v == nullptr || note >= (int) v->notes.size())
+                    return "error: no note shown";
+                ui::matchReference (ch, v->notes[(size_t) note]);
             }
             else
                 ch.reset = NoteProp::kAll;
@@ -6622,6 +6742,7 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
           << " ghosts=" << (es != nullptr ? (int) es->ghosts.size() : -1)
           << " region_patches=" << (juce::int64) sh.regionPatches.load()
           << " full_renders=" << (juce::int64) sh.regionFullRenders.load()
+          << " follow_patches=" << (juce::int64) sh.followPatches.load() << " render_refs=" << hex (c != nullptr ? c->refs.hash() : 0)
           << " consolidations=" << (juce::int64) sh.consolidations.load()
           << " last_patch_samples=" << (juce::int64) sh.lastRegionPatchSamples.load()
           << " edit_to_patch_ms=" << juce::String (sh.editToPatchMs.load(), 2)
@@ -6693,7 +6814,16 @@ bool NazoriDocumentController::storeImpl (juce::ARAOutputStream& output, const j
         e.state.editsBlob = editsBlobFor (*m);
         e.state.refsBlob = refsBlobFor (*m);
         e.state.scaleBlob = writeNoteGridScale (m->edits->scale);     // (P2 F5) the track's key / scale
-        e.state.mixBlob = writeTrackMix (m->mix);
+        std::vector<NamedTrackMix> tracks;                            // (a shared copy: of each track it is on)
+        if (table != nullptr && table->isShared (m))
+            for (const auto& s : table->seqs)
+                for (auto* r : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
+                    if (isActive (*r) && r->getAudioModification() == m)
+                    {
+                        tracks.push_back ({ trackName (*s.seq), (uint32_t) s.order, getTrackMix (s.seq) });
+                        break;
+                    }
+        e.state.mixBlob = writeTrackMix (m->mix, tracks);
         m->storedBundleHash = withRefs (bundleHash (items), *m);
         m->notifiedBundleHash = m->storedBundleHash;
         entries.push_back (std::move (e));
@@ -6760,10 +6890,14 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
         if (ep != getParams())
             queueModificationNotify (m);           // pasted into a document with other settings: now differs
         // the mix of the track it was on (archives without the field: all of the correction)
-        if (TrackMix mix; readTrackMix (e.state.mixBlob.data(), e.state.mixBlob.size(), mix))
+        std::vector<NamedTrackMix> named;
+        if (TrackMix mix; readTrackMix (e.state.mixBlob.data(), e.state.mixBlob.size(), mix, &named))
         {
             m->mix = mix;
-            m->mixRestored = ! established;     // (pasted into a song that has its own: its track's mix stays)
+            // (a song may come in several archives, one after the other; what was made just now in a song that has its own is
+            // pasted: the mix of the track it is on stays)
+            m->mixRestored = ! established || (fromHere && m->createdInCycle < editCycle);
+            m->restoredMixes = std::move (named);
         }
         // the analyses stored with it: made available to the jobs by the content hash of their takes (validated
         // against the audio then: a take whose audio changed is analysed again); no host notification
@@ -6812,6 +6946,7 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
                     if (RenderRefs rr; RenderRefs::deserialise (it.blob.data(), it.blob.size(), rr) == Status::ok && rr.valid)
                         refs.push_back ({ it.key, std::move (rr) });
             m->shared->setAllRefs (refs);
+            m->shared->followsEdits.store (! refs.empty());     // (scheduleWork finds out; until then nothing has changed)
             m->revisionCounter = std::max (m->revisionCounter, me->stored.revision);
             m->edits = me;
             m->preview = nullptr;

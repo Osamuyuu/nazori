@@ -195,6 +195,8 @@ struct AlignmentInput
     size_t size = 0;                     // N
     const double* confidence = nullptr;  // N values (NaN read as 0, +-inf as the largest finite double: np.nan_to_num)
     size_t confidenceSize = 0;           // must equal size (the Python raises otherwise)
+    const double* pitchConfidence = nullptr;    // N values: what the pitch correction is weighted by instead (C++ only; null:
+                                                // 'confidence')
     double octaveOffsetCents = 0.0;      // octave_offset_cents
     /** debug['rigid_cells'] (one per 1 ms cell); hasRigidCells false = absent (a prior map): the plan then takes the
         target's consonant / breath frames. Used only if it holds at least N - 1 cells (as _grid_rigid). */

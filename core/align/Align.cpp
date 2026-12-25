@@ -57,7 +57,9 @@ namespace
         { "conf_shift", &AlignConfig::confShift }, { "disp_window_s", &AlignConfig::dispWindowS },
         { "support_range_lo", &AlignConfig::supportLo }, { "support_range_hi", &AlignConfig::supportHi },
         { "neighbour_shift_s", &AlignConfig::neighbourShiftS }, { "trusted_conf", &AlignConfig::trustedConf },
-        { "rigid_conf", &AlignConfig::rigidConf }, { "map_weight", &AlignConfig::mapWeight },
+        { "rigid_conf", &AlignConfig::rigidConf }, { "stray_conf", &AlignConfig::strayConf },
+        { "stray_s", &AlignConfig::strayS }, { "stray_max_s", &AlignConfig::strayMaxS },
+        { "stray_gain", &AlignConfig::strayGain }, { "map_weight", &AlignConfig::mapWeight },
         { "map_kappa_min", &AlignConfig::mapKappaMin }, { "map_delta_s", &AlignConfig::mapDeltaS },
         { "map_stiff_silence", &AlignConfig::mapStiffSilence }, { "map_stiff_released", &AlignConfig::mapStiffReleased },
         { "map_release_s", &AlignConfig::mapReleaseS }, { "map_block_weight", &AlignConfig::mapBlockWeight },
@@ -1293,6 +1295,37 @@ namespace
             return vals[0].d + (vals[1].d - vals[0].d) * (tc - vals[0].t) / (vals[1].t - vals[0].t);
         };
 
+        // how far a phrase the match is not sure of may lie from the line of its neighbours: rows = its evidence, at[] = the
+        // reference frame on the line at each of them. The mean cost without the pitch terms (its own intervals would draw a
+        // harmony on one vowel anywhere), on the line at the best of a few small shifts
+        auto strayLimit = [&] (const std::vector<int64_t>& rows, const std::vector<double>& at) {
+            const CostModel cm { &m.pt, &m.pr, makeWeights (cfg, false), m.intervalSt };
+            const int64_t M_ = (int64_t) m.fr.n;
+            double there = 0.0, own = 0.0;
+            bool found = false;
+            for (int64_t shift = -6; shift <= 6; shift += 2)
+            {
+                double onLine = 0.0, onPath = 0.0;
+                int64_t n = 0;
+                for (size_t q = 0; q < rows.size(); ++q)
+                {
+                    const double j = std::floor (at[q] + (double) shift + 0.5);
+                    if (! (j >= 0.0 && j < (double) M_))
+                        continue;
+                    onLine += cm.cost (rows[q], (int64_t) j);
+                    onPath += cm.cost (rows[q], std::clamp<int64_t> (iround (m.column[(size_t) rows[q]]), 0, M_ - 1));
+                    ++n;
+                }
+                if (n >= 5 && (! found || onLine / (double) n < there))
+                {
+                    found = true;
+                    there = onLine / (double) n;
+                    own = onPath / (double) n;
+                }
+            }
+            return found && own > (1.0 - cfg.strayGain) * there ? cfg.strayS : cfg.strayMaxS;
+        };
+
         // evidence rows of the map: a defined position, not silence (the path is free inside silence)
         std::vector<uint8_t> evid ((size_t) N);
         for (size_t i = 0; i < (size_t) N; ++i)
@@ -1303,6 +1336,28 @@ namespace
             // weight W (c) alone (plan.py: W = 0 at or below PlanConfig.conf_lo = rigid_conf)
             p.rigidMove = p.conf <= cfg.rigidConf
                           || std::none_of (evid.begin() + p.a, evid.begin() + p.b, [] (uint8_t e) { return e != 0; });
+            if (! p.rigidMove && p.conf <= cfg.strayConf)
+            {
+                const double d0 = neighbourShift ((double) p.a * hf), d1 = neighbourShift ((double) (p.b - 1) * hf);
+                const double per = p.b - p.a > 1 ? (d1 - d0) / (double) (p.b - 1 - p.a) : 0.0;
+                std::vector<int64_t> rows;
+                std::vector<double> at, off;                 // the frame on the line, the distance from it (s)
+                for (int64_t i = p.a; i < p.b; ++i)
+                    if (evid[(size_t) i])
+                    {
+                        const double line = d0 + per * (double) (i - p.a);
+                        rows.push_back (i);
+                        at.push_back ((double) i + line / hf);
+                        off.push_back (std::abs (m.path[(size_t) i] - line));
+                    }
+                const double limit = strayLimit (rows, at);
+                const auto far = std::count_if (off.begin(), off.end(), [&] (double d) { return d > limit; });
+                p.rigidMove = 2 * (int64_t) far > (int64_t) rows.size();
+                if (! p.rigidMove)
+                    for (size_t q = 0; q < rows.size(); ++q)
+                        if (off[q] > limit)
+                            evid[(size_t) rows[q]] = 0;
+            }
             p.shiftNb = p.rigidMove ? neighbourShift (0.5 * (double) (p.a + p.b - 1) * hf) : 0.0;
         }
         dbg.msConfidence = msSince (t0);

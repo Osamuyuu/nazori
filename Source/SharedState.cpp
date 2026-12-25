@@ -183,6 +183,7 @@ void ModificationShared::setAllRefs (const std::vector<std::pair<uint64_t, Rende
 void ModificationShared::copyRefsFrom (const ModificationShared& o)
 {
     setAllRefs (o.allRefs());
+    followsEdits.store (o.followsEdits.load());
 }
 
 std::shared_ptr<const Plan> EditedPlans::find (uint64_t key)

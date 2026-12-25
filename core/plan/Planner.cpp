@@ -647,7 +647,7 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     {
         c[k] = centsAt (tgt.f0, t[k]);
         r0[k] = centsAt (ref.f0, tau[k]);
-        wp[k] = confWeight (conf[k], cfg.confLo, cfg.confHi);
+        wp[k] = confWeight (al.pitchConfidence != nullptr ? al.pitchConfidence[k] : conf[k], cfg.confLo, cfg.confHi);
         both[k] = (std::isfinite (c[k]) && std::isfinite (r0[k]) && wp[k] > 0.0) ? 1 : 0;
     }
     for (int side = 0; side < 2; ++side)                 // an isolated fragment is no note: not where a take has only one

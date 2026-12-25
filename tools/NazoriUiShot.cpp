@@ -2210,15 +2210,15 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
     model.state.tracks = plainTracks;
     model.state.selectedTrack = 1;
 
-    //------------------------------------------------------------------ notes that got less of the correction (EditNote::autoWeight)
+    //------------------------------------------------------------------ notes that were not corrected (EditNote::autoWeight)
     {
         model.decorate = [] (EditView& v)
         {
-            v.notes[2].autoWeight = 0.4;
+            v.notes[2].autoWeight = 0.0;
             v.notes[2].autoLeftCents = -38.0;
-            v.notes[4].autoWeight = 0.72;
+            v.notes[4].autoWeight = 0.0;
             v.notes[4].autoLeftCents = 21.0;
-            v.notes[1].autoWeight = 0.4;            // nothing to hear
+            v.notes[1].autoWeight = 0.0;            // nothing to hear
             v.notes[1].autoLeftCents = 6.0;
         };
         begin (sampleEvent());
@@ -2230,6 +2230,15 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         png ("note_doubtful");
         checkLayoutNow ("a doubtful note");
         checkSizes ("a doubtful note");
+        const auto shown = canvas.shownEdit()->notes[2];
+        click (insp.matchButton);
+        refresh();
+        const auto matched = model.lastApplied.changes[0];
+        check (ko (u8"[기준에 맞추기] on such a note gives it the reference's pitch, besides the strengths"),
+               matched.index == 2 && matched.set == (prop::pitchStrength | prop::timingStrength | prop::centre) && matched.pitchStrength == 1.0
+                   && std::abs (matched.centre - (shown.autoCentre - 38.0)) < 1.0e-6 && fitsHintBar (view.hintFor (&insp.matchButton)),
+               String (matched.centre) + " | " + view.hintFor (&insp.matchButton));
+        begin (sampleEvent());
         clickNote (1);
         refresh();
         const bool quiet = ! insp.gatedNote.isVisible();
@@ -2240,9 +2249,9 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         insp.pitchValue.onTyped ("+1");             // set by hand: the notice goes
         refresh();
         const bool gone = ! insp.gatedNote.isVisible() && ! canvas.hoverHintAt (canvas.noteBox (2).getCentre()).contains (ko (u8"소리가 적어"));
-        check (ko (u8"a note that got less of the correction says so in the inspector and under the mouse, with what to do; not one with nothing to hear, nor one set by hand"),
-               one == ko (u8"기준 소리 적음: 보정 40 %") && hover.contains (ko (u8"음정 보정을 40 %만")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
-                   && ! plainHover.contains (ko (u8"소리가 적어")) && quiet && more == ko (u8"기준 소리 적은 음 2개: 덜 보정") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
+        check (ko (u8"a note that was not corrected says so in the inspector and under the mouse, with what to do; not one with nothing to hear, nor one set by hand"),
+               one == ko (u8"기준 소리 적음: 보정 안 함") && hover.contains (ko (u8"음정을 그대로 두었습니다")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
+                   && ! plainHover.contains (ko (u8"소리가 적어")) && quiet && more == ko (u8"기준 소리 적은 음 2개: 보정 안 함") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
                one + " | " + more + " | " + hover + " | " + String ((int) quiet) + String ((int) gone));
         model.decorate = nullptr;
     }
@@ -3062,6 +3071,20 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
             r.allMix.onDragEnd();
             refresh();
             const auto back = model.state.tracks[1].mix;
+            // a double-click: 100 % of all three, one step (whatever the largest of them was)
+            const size_t calls = model.mixes.size();
+            auto middle = r.allMix.getLocalBounds().toFloat().getCentre();
+            const Time now = Time::getCurrentTime();
+            const MouseEvent twice (Desktop::getInstance().getMainMouseSource(), middle, ModifierKeys (ModifierKeys::leftButtonModifier),
+                                    MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation,
+                                    MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &r.allMix, &r.allMix, now, middle, now, 2, false);
+            r.allMix.mouseDoubleClick (twice);
+            refresh();
+            const auto reset = model.state.tracks[1].mix;
+            check (ko (u8"a double-click on a narrow row's bar at 100·50·0: 음정, 박자 and 레벨 at 100 %, one step"),
+                   reset.sameMix ({ 1.0, 1.0, 1.0 }) && model.mixes.size() == calls + 1 && r.allMix.texts() == full,
+                   String (reset.pitch, 2) + " " + String (reset.timing, 2) + " " + String (reset.level, 2) + " | " + String ((int) (model.mixes.size() - calls)));
+            model.mixes.pop_back();
             check (ko (u8"a narrow row has one bar (믹스 100 %); with three different shares it names them (100·50·0), a drag to 60 % scales them (60·30·0), "
                        "through 0 and back they are as they were"),
                    one && full == std::vector<String> { ko (u8"믹스"), "100 %" } && apart == std::vector<String> { ko (u8"100·50·0") } && barFits

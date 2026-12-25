@@ -604,6 +604,13 @@ them, with the voiced intervals outside which `renderRegion` cuts:
 `splicePatch` writes a patch over published audio with raised-cosine crossfades. The patchwork is the render that
 `correct ()` makes with the same edits and references: bit for bit outside the patches, within float32 rounding inside.
 
+**`correct ()` by patches (`Job::published`).** A target whose reference was edited gets a new automatic plan, so
+`renderRegion` (which composes on the published one) does not serve it. `correct ()` then makes the plan as always and,
+given the final plan of the render that plays, only the sound that differs: steps 3 to 5 above (`makePatches`, shared by
+both). It renders the whole take where the references do not fit, either plan is the identity, a stretch is longer than
+`maxRegionSeconds` or the patches would cover more than `kMaxPatchedShare` (0.6) of the take. `JobResult::patched` tells
+which; everything else in the result is that of the full render.
+
 ### 15.6 What the editor asks
 
 `describeNotes`, `noteFreeRoom` and `attackRange` read what they answer off the composition that makes the curves.
@@ -684,27 +691,48 @@ NazoriCli notes ref.wav tgt.wav [options] [--edits F] [--dump F] [--key] [--atta
 
 ## 17. What 1.1.0 added
 
-These parts have no twin in the Python reference (its planner and aligner have the same new defaults).
+These parts have no twin in the Python reference (its planner and aligner have the same new defaults), but for the phrases the
+alignment is not sure of, which both have.
 
 - **Every phrase is corrected.** `PlanConfig::confLo / confHi` -1 / 0 and `AlignConfig::rigidConf` -1: the alignment's confidence no
   longer takes anything away, and there is no take-level gate (`gateShare` 0). `Plan::matchedShare`, shown as 일치도, is a hint:
   the share of the sound whose phrases the alignment is sure of (the weight of 1.0.0, 0 at 0.4, 1 at 0.7).
+- **A phrase the alignment is not sure of stays near the phrases beside it** (`AlignConfig::strayConf`, `strayS`, `strayMaxS`,
+  `strayGain`; align.py `stray_*`). A harmony has intervals of its own, and on one vowel nothing but the pitch tells its notes
+  apart: its path went wherever its melody happened to fit the reference's. So for a phrase of confidence 0.4 or less, what
+  lies further than 0.15 s from the line between the trusted phrases on both sides (the prior without any) is no evidence for
+  the map, or further than 0.3 s where the reference is clearly more like it at its own place (the mean cost without the pitch
+  a quarter smaller than on the line); a phrase that lies there for the greater part moves with its neighbours. Measured on
+  216 such phrases of real takes of one line (an aligner of its own as the judge): 44 went to a wrong place away from their
+  neighbours without the rule, 17 with it; of 180 harmony phrases sung in time (thirds, fourths, fifths, sixths above and
+  below) 14 and 0.
 - **Places without reference sound** (`followedConfidence`, EngineReal.cpp). A phrase of the target under which the reference
   has less than a quarter of its sound (as aligned) stays as it was recorded, one with more than half of it is corrected in
-  full, between the two in part; one that the alignment is sure of is corrected in any case. A take with less than 5 % and
-  nothing sure plays its recording (`referenceSilent`).
+  full; between the two its timing and level follow in part, its pitch entirely or not at all (half of a correction would end
+  between two notes). One that the alignment is sure of is corrected in any case. What the reference has 24 to 30 dB below its
+  own singing counts as none: a voice from the singer's headphones, the room (where nothing in the take is sure, measured
+  against the louder of the two takes). What is decided for a phrase holds for half of the gap to its neighbours too. A take
+  with less than 5 % and nothing sure plays its recording (`referenceSilent`).
 - **Octaves stretch by stretch** (`octaveStretches`, PlannerParts.cpp; `PlanOptions::octavePerStretch`). The octave of the take
   is the median distance, as before. Where the take leaves it, a path over the compared points (five states, -2 to +2
   octaves; a change costs 600 cents over 0.15 s, a third of that in a pause) finds the stretches in another octave; one needs
   0.2 s of compared sound per octave. The reference is compared an octave lower or higher there (`Plan::octaveShifts`,
   `octaveBelowShare`, `octaveAboveShare`).
 - **The level match** (`LevelMatch.h`, `Params::levelAmount`). Both takes' K-weighted power per 10 ms frame, the channels added up. The
-  gain is the ratio of the two over about a second of aligned sound, sound frames only, held together by the take's median where there is
-  little of it, smoothed, straight on across pauses; at most 24 dB, at most about 12 dB away from the median. A gain above
-  1 never lifts a sample peak of the recording above -1 dBFS. It is part of the plan (`AutomaticLayers::level`,
-  `Plan::gainLin`) and multiplied with the notes' own gains.
+  gain is the ratio of the two over about a second of aligned sound, held together by the take's median where there is little of
+  it, smoothed, straight on across pauses, back to the median between two values further apart than 0.8 s; at most 24 dB, at
+  most about 12 dB away from the median. A frame counts by how loud it is in both takes (`heardWeight`: in full down to 24 dB
+  below the take's `soundLevel`, not at all from 30 dB on: bleed is not raised to a voice) and by how far its phrase is
+  followed. An event that goes on in another one (a take cut in two) reads the first frames beyond the cut as well, so the gain is
+  the same on both sides. A gain above 1 never lifts a sample peak of the recording above -1 dBFS (a ceiling of its own: the
+  notes beside a loud one keep their gain). It is part of the plan (`AutomaticLayers::level`, `Plan::gainLin`) and multiplied
+  with the notes' own gains.
 - **The reference's own edits** (`ReferenceMoves`, `makeReferenceMoves`, `Job::referenceMoves`). The reference's recording is
   analysed and aligned as it is; what its edits did (displacement, cents, gain per grid point of the reference) is read at
   each place of the target through the alignment and added to the target's correction: the places move by as much, the
   pitch the target is compared with moves too, and so does the level. The analyses and the alignment are not made again. A
-  reference note that is muted is not followed: the level beside it goes on.
+  reference note that is muted is not followed: the level beside it goes on. The sound is made by patches (15.5); each
+  target's job, 0.1 to 0.3 s in a song of one to three minutes, is nearly all its plan. A target that shares its
+  modification, and so its edits, with the reference's event does not follow the gains (`EditedReference::gain`): it plays the
+  same ones itself. `Curves::followed` is the part of the displacement that comes from these edits, which no largest shift
+  limits.

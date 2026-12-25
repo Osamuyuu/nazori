@@ -89,8 +89,10 @@ public:
     void paint (juce::Graphics&) override;
     /** What stands on the bar (one text alone when another text is set). */
     std::vector<juce::String> texts() const;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
 
     const juce::String name;
+    std::function<void()> onReset;      // a double-click, where 100 % is not the bar's own value alone
 
 private:
     juce::String other;
@@ -439,8 +441,6 @@ void strokeCurve (juce::Graphics&, const juce::Path&, float thickness, bool asBa
 bool isFarOff (const TrackView&);
 juce::String offText (const TrackView&, bool shortForm);
 juce::String offHint (const TrackView&);
-/** A note that got less of the automatic pitch correction because the reference has little sound there, by enough to hear. */
-bool isDoubtful (const EditNote&) noexcept;
 /** The error states (error, readError, tooLong, longEvent, memoryLimit, refused). */
 bool isErrorState (TrackState);
 /** What an error state means and what to do about it: tooLong (cut away what is not used), longEvent (split the event;

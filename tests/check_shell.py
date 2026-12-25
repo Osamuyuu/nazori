@@ -150,6 +150,12 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
       The window (2026-12-25):
         H61 the play line, the ruler, the play button     H62 cents, the reset keys
         H63 knobs in the undo history                     H64 the window follows a click on another event
+      1.1.0:
+        H65 the window's size in a VST3 host              H66 each track's own mix
+        H67 edits of the reference, followed              H68 the level, octaves, other lines
+        H69 following by patches                          H70 tracks of nothing but shared copies: their mixes, their gains
+        H71 a whole reference moved by hand: no word about the largest shift
+        H72 a phrase the reference hardly sings under stays as sung, and says so
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
@@ -4509,6 +4515,172 @@ def check_host_levels_octaves(build: Path, work: Path):
     check("H68 a take that sings other notes at the same time is corrected all the same", cur["U1"].get("state") == "ok" and cur["U1"].get("identity") == "0", f"{cur['U1'].get('state')}, {np.round(u, 1)}")
 
 
+def check_host_shared_mix(build: Path, work: Path):
+    print("H70 NazoriAraHost: tracks of nothing but copies of one event: each has its own mix, stored with the song; a gain of a note counts once", flush=True)
+    d = work / "h70"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, r1 = sung_document(d)
+    out, jobs = fresh(d / "out"), fresh(d / "jobs")
+    mixes_of = ["command mix Double", "command mix Triple"]
+    d2 = Region("D2", d / "D1.wav", 1.0, share_of="D1")
+    actions = ["settle", "command mix Double 0.5 1 0.25", "command mix Triple 1 0.2 0", "settle"] + mixes_of \
+        + ["render a offline", "store s1", "reload r1", "settle", "pump 300", "notified n1"] + mixes_of + ["render b offline", "store s2", "reload r2 reverse", "settle"] + mixes_of \
+        + ["render c offline", "store s3"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1]), ("Triple", 2, "-", [d2])], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_DUMP_JOBS=str(jobs)))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    m = [l.split("=> ok ", 1)[1].split(" epoch=")[0] for l in text.splitlines() if l.startswith("CMD mix") and "=> ok " in l]
+    want = ["0.500 1.000 0.250", "1.000 0.200 0.000"]
+    if not check("H70 host ran the script", code == 0 and r.get("ok") == "1" and len(m) == 8, f"exit {code}: {m}: {text[-300:] if code else ''}"):
+        return
+    get = lambda k, p: read_out(out, k, p)
+    st = {k: parse_kv(v).get("hash") for k, v in parse_lines(text, "STORE").items()}
+    told = dict(q.split("=") for q in parse_lines(text, "NOTIFIED").get("n1", "").split(",") if "=" in q)
+    check("H70 two tracks that share their only event: each its own mix, also after the song was opened again (twice, once with the events the other way round), "
+          "the same sound, the identical archive, the host told of no change",
+          m[2:4] == want and m[4:6] == want and m[6:8] == want and all(differing(get(k, "a"), get(k, p)) == "identical" for k in ("D1", "D2") for p in ("b", "c"))
+          and differing(get("D1", "a"), get("D2", "a")) != "identical" and st["s1"] and st["s1"] == st["s2"] == st["s3"] and told.get("modification_data") == "0",
+          f"{m}, {st}, {told}")
+    # a copy of the reference's event as a target: what is changed on its notes is heard once
+    own = d / "own"
+    own.mkdir(exist_ok=True)
+    o2 = fresh(own / "out")
+    l2 = Region("L2", d / "L1.wav", 1.0, share_of="L1")
+    script_spec(own / "spec.txt", o2, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1]), ("Triple", 2, "-", [l2])],
+                ["settle", "render a offline", "command select Lead 0", "settle", "command edit Lead 0 gain 3 -9", "wait-consolidated c1 Lead 0 60000",
+                 "settle", "render b offline"])
+    code, text, r = run_host(build, own / "spec.txt", env=HOOKS)
+    (own / "log.txt").write_text(text, encoding="utf-8")
+    ok = code == 0 and r.get("ok") == "1"
+    by = {k: [level_db(event_audio(o2, x, "b"), 48000, 0.6 * n + 0.1, 0.6 * n + 0.4) - level_db(event_audio(o2, x, "a"), 48000, 0.6 * n + 0.1, 0.6 * n + 0.4) for n in (2, 3, 4)]
+          for k, x in (("reference", rl), ("copy", l2), ("double", r1))} if ok else {}
+    check("H70 a copy of the reference's own event on a target track shares its edits: a note 9 dB softer is 9 dB softer on both, and on the track that follows",
+          ok and all(abs(v[1] + 9.0) < 1.0 and max(abs(v[0]), abs(v[2])) < 1.0 for v in by.values()), f"exit {code}: {({k: [round(q, 1) for q in v] for k, v in by.items()})}")
+
+
+def check_host_unfollowed(build: Path, work: Path):
+    print("H72 NazoriAraHost: a phrase under which the reference sings one note only stays as it was sung, from its first note on, and its note says so", flush=True)
+    d = work / "h72"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    ref, tgt = write_sung_pair(d / "a.wav", d / "b.wav", F, 6.0, 221, 1, 45.0, 0.0)
+    _, other = write_sung_pair(d / "c.wav", d / "d.wav", F, 6.0, 9077, 1, 0.0, 0.0)
+    s = lambda x, a, b: x[rnd(a * F):rnd(b * F)]
+    gap = lambda sec: np.zeros((rnd(sec * F), 1), np.float32)
+    for name, parts in (("L1", (s(ref, 0.0, 2.4), gap(1.2), s(ref, 2.4, 2.9), gap(3.1))), ("D1", (s(tgt, 0.0, 2.4), gap(1.2), s(other, 0.6, 3.6), gap(0.6)))):
+        sf.write(str(d / f"{name}.wav"), np.concatenate(parts), F, subtype="FLOAT")
+    rl, r1 = Region("L1", d / "L1.wav", 1.0), Region("D1", d / "D1.wav", 1.0)
+    out = fresh(d / "out")
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1])],
+                ["settle", "command select Double 0", "settle", "command notes Double 0", "command editview Double 0", "render a offline",
+                 "command edit Double 0 match 4", "settle", "render b offline"])                             # [기준에 맞추기]
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    ev = cmd_replies(text, "editview Double")
+    if not check("H72 host ran the script", code == 0 and r.get("ok") == "1" and len(ev) == 1, f"exit {code}: {text[-300:] if code else ''}"):
+        return
+    w = [tuple(map(float, x.split(":"))) for x in ev[0].get("weights", "").split(",") if x]
+    a = event_audio(out, r1, "a")
+    was, _ = sf.read(str(d / "D1.wav"), dtype="float32", always_2d=True)
+    at = [0.6 * n for n in range(4)] + [3.6 + 0.6 * n for n in range(5)]
+    cents = [heard_cents(a, F, t + 0.05, t + 0.47) - heard_cents(was, F, t + 0.05, t + 0.47) for t in at]
+    check("H72 the phrase both sing is corrected (45 cents sharp), the other one stays as it was sung, its first note too", np.abs(np.array(cents[:4]) + 45.0).max() < 8.0
+          and np.abs(cents[4:]).max() < 1.0, f"{np.round(cents, 1)}")
+    check("H72 the note over the reference's says that it was not corrected, and how far off it is; the notes with nothing under them say nothing",
+          len(w) == 9 and all(x[0] == 1.0 for x in w[:4]) and w[4][0] == 0.0 and abs(w[4][1]) >= 15.0 and all(x == (1.0, 0.0) for x in w[5:]), f"{w}")
+    b = event_audio(out, r1, "b")
+    now = [heard_cents(b, F, t + 0.05, t + 0.47) - heard_cents(was, F, t + 0.05, t + 0.47) for t in at]
+    check("H72 [기준에 맞추기]: the note takes the reference's pitch, the others stay", len(w) == 9 and abs(now[4] - w[4][1]) < 12.0
+          and np.abs(np.array(now[:4]) - np.array(cents[:4])).max() < 3.0 and np.abs(now[5:]).max() < 3.0, f"{np.round(now, 1)}")
+
+
+def check_host_far_edit(build: Path, work: Path):
+    print("H71 NazoriAraHost: a whole reference moved by hand is followed, without a word about the largest shift", flush=True)
+    d = work / "h71"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    ref, tgt, rl, r1 = sung_document(d)
+    out = fresh(d / "out")
+    actions = ["settle", "command select Lead 0", "settle", "command notes Lead 0", "command editview Lead 0", "render a offline"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1])], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    ev = cmd_replies(text, "editview Lead")
+    n = int(ev[0].get("notes", 0)) if ev else 0
+    if not check("H71 host ran the script", code == 0 and r.get("ok") == "1" and n >= 8, f"exit {code}, {n} notes: {text[-300:] if code else ''}"):
+        return
+    # (from the last but one on, each finds its place free; the last one could not go beyond the event's end)
+    moves = [f"command edit Lead 0 time {k} 0.3" for k in reversed(range(n - 1))]
+    script_spec(d / "spec2.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1])],
+                ["command param maxShift 100", "settle", "state s0", "command select Lead 0", "settle"] + moves + ["wait-consolidated c1 Lead 0 60000", "settle", "state s1", "render b offline"])
+    code, text, r = run_host(build, d / "spec2.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    st = parse_lines(text, "STATE")
+    off = {k: re.search(r" off=(\S*)", st.get(k, "")) for k in ("s0", "s1")}
+    said = {k: (v.group(1) if v else None) for k, v in off.items()}
+    a, b = event_audio(out, r1, "a"), event_audio(out, r1, "b")
+    late = [first_sound(b, F, 0.6 * k + 0.2, 0.6 * k + 0.75) - first_sound(a, F, 0.6 * k - 0.1, 0.6 * k + 0.45) for k in (3, 5)] if code == 0 else []
+    check("H71 the notes of the reference 0.3 s later by hand, with a largest shift of 100 ms: the double is 0.3 s later, and nothing says that it is too far off",
+          code == 0 and r.get("ok") == "1" and said["s1"] is not None and all(abs(float(x.split(":")[1])) == 0.0 for x in said["s1"].split(",") if x)
+          and all(abs(v - 0.3) < 0.03 for v in late), f"exit {code}: off {said}, later by {[round(v, 3) for v in late]}")
+
+
+def check_host_follow_patches(build: Path, work: Path):
+    print("H69 NazoriAraHost: after an edit of the reference the targets are rendered again only where it reaches: the full correction's sound", flush=True)
+    d = work / "h69"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    ref, tgt, rl, r1 = sung_document(d, seconds=12.0)
+    write_sung_pair(d / "unused.wav", d / "E1.wav", 44100, 12.0, 221, 1, -30.0, 0.04)              # another rate than the song's
+    r2 = Region("E1", d / "E1.wav", 1.0)
+    regs = {"L1": rl, "D1": r1, "E1": r2}
+    out, jobs = fresh(d / "out"), fresh(d / "jobs")
+    look = lambda p: [f"wait-edit {p}D Double 0 20000", f"wait-edit {p}E Triple 0 20000", f"render {p} rt"]
+    full = lambda p: [f"wait-consolidated {p}D Double 0 60000", f"wait-consolidated {p}E Triple 0 60000", f"render {p} rt"]
+    warm = ["render warm rt", "settle"]             # (the host tells the playback rate with the first pass)
+    actions = ["settle", "command select Lead 0", "settle"] + warm + full("a") \
+        + ["command edit Lead 0 pitchrel 5 200"] + look("p1") + full("c1") \
+        + ["command edit Lead 0 time 9 0.05"] + look("p2") + ["command edit Lead 0 gain 14 -6"] + look("p3") + ["command edit Lead 0 pitchrel 5 -100"] + look("p4") \
+        + full("c4") + ["render o4 offline", "command undo"] + look("p5") + ["store s1", "reload r1", "settle"] + warm + full("c5") \
+        + ["command param pitchAmount 0.8"] + full("k") + ["render ko offline"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1]), ("Triple", 2, "-", [r2])], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_DUMP_JOBS=str(jobs)))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    dn = edit_done(text)
+    steps = ["a", "p1", "c1", "p2", "p3", "p4", "c4", "p5", "c5", "k"]
+    if not check("H69 host ran the script", code == 0 and r.get("ok") == "1" and all(dn.get(s + t, {}).get("ok") == "1" for s in steps for t in "DE"),
+                 f"exit {code}: {[s + t for s in steps for t in 'DE' if dn.get(s + t, {}).get('ok') != '1']}: {text[-300:] if code else ''}"):
+        return
+    get = lambda k, p: read_out(out, k, p)
+    count = {t: [int(dn[s + t]["follow_patches"]) for s in steps] for t in "DE"}
+    refs = {t: len({dn[s + t]["render_refs"] for s in steps[:9]}) for t in "DE"}
+    check("H69 every edit of the reference reaches both targets as patches of the render that plays, with its references, which the song stores; a knob makes the whole take again",
+          all(count[t][:8] == [0, 1, 1, 2, 3, 4, 4, 5] and count[t][8:] == [0, 0] for t in "DE") and all(dn[s + t]["consolidated"] == "0" for s in ("p1", "p2", "p3", "p4") for t in "DE")
+          and refs == {"D": 1, "E": 1}, f"{count}, references {refs}")
+    windows = {}
+    for t, k in zip("DE", ("D1", "E1")):
+        x, was, now = get(k, "c1"), get(k, "a"), get(k, "p1")
+        sr, (_, _, pad) = regs[k].sr, out_range(regs[k], F)
+        spans = [tuple(int(v) for v in s.split("-")) for s in dn["p1" + t].get("patch_spans", "").split(";") if "-" in s]
+        inside = np.zeros(len(now), bool)
+        for a, b in spans:                          # (the song's rate; its filter reaches 100 samples further than the patch)
+            inside[max(0, pad + int(a * F / sr) - (0 if sr == F else 100)):pad + int(np.ceil(b * F / sr)) + (0 if sr == F else 100)] = True
+        changed = np.nonzero((~bits_equal(x, was)).any(axis=1))[0]
+        windows[k] = float(np.count_nonzero(inside)) / F
+        check(f"H69 {k} ({sr} Hz) one note of the reference 200 cents up: bit for bit as before outside the patches, which hold all that changes, within 1e-4 of the peak of the full correction inside",
+              len(spans) >= 1 and len(changed) > 0 and bool(inside[changed].all()) and bool(bits_equal(now[~inside], was[~inside]).all()) and rel_diff(now, x) <= 1e-4 and windows[k] < 4.0,
+              f"{spans}, {windows[k]:.2f} s of {len(now) / F:.2f} s; {np.count_nonzero(~bits_equal(now, x))} samples differ from the full one, by {rel_diff(now, x):.1e} at most")
+    far = {k: rel_diff(get(k, "p4"), get(k, "c4")) for k in ("D1", "E1")}
+    back = {k: rel_diff(get(k, "p5"), get(k, "c5")) for k in ("D1", "E1")}
+    check("H69 three more edits (time, level, pitch), patch on patch, and one undone, the song stored and opened at once: within 1e-4 of the full corrections",
+          max(*far.values(), *back.values()) <= 1e-4, f"{far}, {back}")
+    check("H69 a bounce is the full correction, bit for bit", all(differing(get(k, "c4"), get(k, "o4")) == "identical" and differing(get(k, "k"), get(k, "ko")) == "identical" for k in regs),
+          f"{[(differing(get(k, 'c4'), get(k, 'o4')), differing(get(k, 'k'), get(k, 'ko'))) for k in regs]}")
+    own, _ = job_output(build, jobs, dn["c4D"].get("published", ""), r1, 2)
+    check("H69 ... and NazoriCli's on the job's inputs", own is not None and differing(get("D1", "c4"), own) == "identical", f"{differing(get('D1', 'c4'), own) if own is not None else '-'}")
+    lat = [float(dn[s + t].get("edit_to_patch_ms", -1)) for s in ("p1", "p2", "p3", "p4") for t in "DE"]
+    check("H69 every target's new sound was published (edit of the reference -> patches, plug-in measured)", all(x >= 0 for x in lat), "ms: " + ", ".join(f"{x:.0f}" for x in lat))
+
+
 TIMED = ["check_host_edit_latency", "check_host_first_sound", "check_uishot"]        # these measure times: alone, after the others
 
 
@@ -4627,6 +4799,10 @@ def main():
         ("check_host_track_mix", lambda: check_host_track_mix(build, work)),
         ("check_host_reference_edits", lambda: check_host_reference_edits(build, work)),
         ("check_host_levels_octaves", lambda: check_host_levels_octaves(build, work)),
+        ("check_host_follow_patches", lambda: check_host_follow_patches(build, work)),
+        ("check_host_shared_mix", lambda: check_host_shared_mix(build, work)),
+        ("check_host_far_edit", lambda: check_host_far_edit(build, work)),
+        ("check_host_unfollowed", lambda: check_host_unfollowed(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
