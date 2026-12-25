@@ -15,7 +15,7 @@ on:
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 80
+    timeout-minutes: 170            # (an Intel Mac at GitHub needs about twice as long as an Apple one)
     env:
       PLUGINS: build/Nazori_artefacts/Release
       PYTHONIOENCODING: utf-8
