@@ -149,9 +149,14 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
   - Its state stays `noReference` (`TrackInfo::manualOnly`).
   - Its first edit renders in full (an identity render has no references), its later edits as regions.
 
-- **Reference events** (`CorrectSpec::notesOnly`): while the editor shows an event of the reference track it is analysed
-  alone (as `noReference`, no edits) for its notes and its pitch curve, which the view draws dotted. Nothing of it plays or
-  is stored, and the host is told nothing.
+- **Reference events** (`CorrectSpec::ofReference`): an event of the reference track is analysed alone (as `noReference`) while
+  the editor shows it or when it has edits. Its edits play, are stored with the song and bounced, like a target's; the
+  strengths per note do nothing there.
+  - The targets follow its committed edits, not a drag's previews: `buildCorrectSpec` lists the edited events in the
+    window (`CorrectSpec::EditedRef`, part of the correction's hash), the job makes the plan of each from its take and its
+    edits once for all targets (`EditedPlans`; no render of it is needed) and hands the engine what the plans moved
+    (`makeReferenceMoves`, `Job::referenceMoves`; `docs/engine.md` 17). So a bounce that comes first computes the same.
+  - 자동 keeps the reference's edits: they are part of what the targets follow.
 
 ## 4. Frozen take references (DESIGN_edit 9.1 step 7)
 

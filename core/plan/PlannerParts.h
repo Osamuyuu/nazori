@@ -70,6 +70,15 @@ void slowDifference (const std::vector<double>& r, const std::vector<double>& c,
 // ---- which points count
 /** plan.octave_offset: whole octaves in an interval (cents; finite). */
 double octaveOffset (double intervalC, double borderC) noexcept;
+/** (C++ only) The octave the target sings in, stretch by stretch, on top of K: over the points where both takes have a
+    pitch ('both'), e = r - c after K. foldT / foldR: the change a known octave fold of the target's / reference's track
+    would make at each point (0 = none; empty = no folds known), of which the best counts. A dynamic program over 10 ms
+    points chooses among -2400 .. 2400: |e + s| plus 600 c per octave away from K (so an octave counts from 900 c on, as
+    for K), and a price for every change of octave: that of 0.15 s of a note 600 c off inside a voice, a third of it across
+    a pause of 0.1 s or more. Empty: everywhere K. */
+std::vector<OctaveStretch> octaveStretches (const std::vector<double>& c, const std::vector<double>& r0, double Km,
+                                            const std::vector<double>& foldT, const std::vector<double>& foldR,
+                                            const Mask& both, double stepS);
 /** plan.drop_isolated: true (and the track in out) where isolated voiced fragments were taken out; false = the track as
     it is (out untouched). hopS finite and positive, 1 / hopS finite. */
 bool dropIsolated (const F0Input& f0, std::vector<double>& out);

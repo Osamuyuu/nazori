@@ -232,6 +232,7 @@ struct AutomaticLayers
     std::vector<uint8_t> rigid;                 // Plan.rigid
     std::vector<uint8_t> ok;                    // the points with a correction of their own
     std::vector<uint8_t> voicedT;               // isfinite (c)
+    std::vector<double> level;                  // the automatic level match, linear gain (engine/LevelMatch.h); empty = none
     // ---- per grid step
     std::vector<double> lo, hi;                 // plan.slope_bounds
     std::vector<uint8_t> rigidStep;             // rigid[k] and |tau slope - 1| <= 1e-9 (slope_bounds' rigid steps)

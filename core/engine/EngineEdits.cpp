@@ -170,6 +170,47 @@ Status ghosts (const AnalysisData& reference, const std::vector<OctaveSpan>& ref
     return Status::ok;
 }
 
+void moveGhosts (const Plan& plan, const Alignment& alignment, std::vector<GhostNote>& ghosts)
+{
+    const ReferenceMoves* const moves = plan.referenceMoves.get();
+    if (moves == nullptr && plan.octaveShifts.empty())
+        return;
+    const auto& tau = alignment.tau;
+    for (GhostNote& g : ghosts)
+    {
+        const double a = g.u0 + alignment.offsetSeconds, b = g.u1 + alignment.offsetSeconds;     // reference take time
+        if (! plan.octaveShifts.empty())                 // the octave the target sings that note in
+        {
+            const auto k = std::lower_bound (tau.begin(), tau.end(), 0.5 * (a + b)) - tau.begin();
+            g.centre += plan.referenceOffsetAt ((double) k * alignment.step) - plan.referenceOffsetCents;
+        }
+        if (moves == nullptr)
+            continue;
+        double sum = 0.0;
+        constexpr int kPoints = 16;                      // over the middle half: the edit's ramps lie at the ends
+        for (int i = 0; i < kPoints; ++i)
+            sum += moves->centsAt (a + (b - a) * (0.25 + 0.5 * ((double) i + 0.5) / kPoints));
+        g.centre += sum / kPoints;
+        g.u0 += moves->moveAt (a);
+        g.u1 += moves->moveAt (b);
+    }
+}
+
+namespace
+{
+    /** The automatic level match under the notes' own gains (plan.gainLin: theirs alone, empty = none). */
+    void multiplyLevel (Plan& plan, const AutomaticLayers& L)
+    {
+        if (L.level.size() != plan.outTime.size() || L.level.empty())
+            return;
+        if (plan.gainLin.empty())
+            plan.gainLin = L.level;
+        else
+            for (size_t k = 0; k < plan.gainLin.size(); ++k)
+                plan.gainLin[k] *= L.level[k];
+    }
+}
+
 Status compose (const TakeEdits& edits, const NoteList& notes, Plan& plan, EditReport* report, EditWorkspace* workspace,
                 bool automaticView, std::string* error)
 {
@@ -221,6 +262,7 @@ Status compose (const TakeEdits& edits, const NoteList& notes, Plan& plan, EditR
         plan.gainLin.assign (res->gainLin.begin(), res->gainLin.end());
         plan.formantCents.assign (res->formantCents.begin(), res->formantCents.end());   // (P2) empty = none
     }
+    multiplyLevel (plan, *L);
     // DESIGN_edit.md 7.8 item 4: the edges from the final map, as plan.build_plan computes them after the clamp
     plan.headGapSeconds = res->edges.headGapS;
     plan.headLostSeconds = res->edges.headLostS;
@@ -251,6 +293,7 @@ Status automaticPlan (Plan& plan, std::string* error)
     plan.outTime.swap (u);
     plan.shiftCents.swap (h);
     plan.gainLin.clear();
+    multiplyLevel (plan, *L);
     plan.formantCents.clear();
     plan.headGapSeconds = e.headGapS;
     plan.headLostSeconds = e.headLostS;

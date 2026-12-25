@@ -58,18 +58,22 @@ struct PlanConfig
     // onset hold
     double onsetHoldS = 0.080;           // onset_hold_s (0 = off)
     // confidence weighting and take-level gate
-    double confLo = 0.4;                 // conf_lo: W (c) = 0 at or below it; = align::AlignConfig::rigidConf (the
-                                         //   aligner moves a phrase rigidly at or below it): the two change together
-    double confHi = 0.7;                 // conf_hi
-    double gateShare = 0.15;             // gate_share
+    /** Since 1.1.0 every phrase is corrected in full, however sure the match is (W (c) = 1 for every c >= 0: conf_lo -1,
+        conf_hi 0; no take is left alone for a small matched share: gate_share 0), and the aligner gives every phrase that
+        has any evidence its own path (align::AlignConfig::rigidConf -1). Before, W rose from 0 at 0.4 to 1 at 0.7 and a
+        take below 0.15 kept its original. Measured on 610 pairs of real takes of one line (another take, singer, sex, or
+        the line spoken): where the confidence was 0.1 to 0.4 the phrase's own path was right for 97 % of the sound, the
+        move with its neighbours that replaced it for 21 %; below 0.1 for 59 and 21 %. */
+    double confLo = -1.0;                // conf_lo: W (c) = 0 at or below it
+    double confHi = 0.0;                 // conf_hi
+    double gateShare = 0.0;              // gate_share
     double neighbourFadeS = 1.5;         // neighbour_fade_s: a weak phrase takes its trusted neighbours' shift with an
                                          //   influence that falls to 0 at this distance
     /** reweight_timing (plan.py's module docstring and PlanConfig, Iteration 2b): the confidence weights the timing in
         one place only, this W (c) blend of d_w towards the trusted neighbours' line. The aligner no longer weights:
         tau follows each phrase's own path above AlignConfig::rigidConf (= confLo) and moves the phrase rigidly at or
-        below it, where W (c) = 0, so a weak phrase's own path enters d_w with the share W (c). false = tau as align
-        gives it (rigid at or below confLo, the full path above). confLo and AlignConfig::rigidConf must change
-        together. */
+        below it, where W (c) = 0. false = tau as align gives it. confLo and AlignConfig::rigidConf change together.
+        (With today's confLo every W is 1 and d_w is d.) */
     bool reweightTiming = true;          // reweight_timing
     double kTrustedConf = 0.7;           // k_trusted_conf
     double phraseMergeGapS = 0.15;       // phrase_merge_gap_s
@@ -197,6 +201,29 @@ struct AlignmentInput
     bool hasRigidCells = false;
     const uint8_t* rigidCells = nullptr;
     size_t numRigidCells = 0;
+    /** debug['reference_silent']: the aligner found no sound of the reference within reach (tau is the song time). The
+        plan is then the identity (PlanState::referenceMismatch). C++ only, false = not consulted. */
+    bool referenceSilent = false;
+};
+
+/** The reference as it plays after its own edits (C++ only), at the grid points of the target: point k of the target is
+    matched to the reference's recording at tau[k]; what the reference sings there now sounds moveS[k] seconds later (< 0:
+    earlier) and shiftCents[k] higher. Both arrays of the alignment's size N and finite, or null (not edited).
+    What the takes sang decides everything as before: the octave, the notes that are another line, the octave errors (with
+    the edited pitch where that is the nearer one). The edit then comes on top of the correction, outside the tolerances and
+    limits, so moving a note of the reference by x moves the target's by x. */
+struct RefEditInput
+{
+    const double* moveS = nullptr;
+    const double* shiftCents = nullptr;
+};
+
+/** A stretch of the target that sings in another octave than the rest of it (C++ only): over the grid points [g0, g1) the
+    reference is compared (and drawn) with 'cents' on top of K, a multiple of 1200. */
+struct OctaveStretch
+{
+    int64_t g0 = 0, g1 = 0;
+    double cents = 0.0;
 };
 
 /** One entry of render.octave_spans (): the fields the plan reads. */
@@ -265,6 +292,9 @@ struct PlanDebug
     int64_t nRefExtentSpans = 0;
     PlanState state = PlanState::ok;     // state
     double matchedShare = 0.0;           // matched_share
+    /** C++ only, for the display: how sure the match is, the covered sound's mean of smoothstep ((c_p - 0.4) / 0.3): what
+        matched_share was while the confidence weighted the correction. */
+    double agreement = 0.0;
     double coveredShare = 0.0;           // covered_share
     int64_t nSoundFrames = 0;            // sound frames over all phrases (timing_weights' tot)
     int64_t nCoveredFrames = 0;          // ... on the reference's extent (covered)
@@ -281,6 +311,9 @@ struct PlanDebug
     double K = 0.0;                      // K_cents
     double kOctave = 0.0;                // K_octave_cents
     std::string kSource;                 // K_source
+    /** C++ only: seconds of the compared (voiced in both takes) sound by the octave the target sings it in, against the
+        reference: below, the same, above (K's octave + the stretches'). */
+    double octaveBelowS = 0.0, octaveSameS = 0.0, octaveAboveS = 0.0;
     double transposeOnTopCents = 0.0;    // transpose_on_top_cents: the transposition where it is no key difference
     int64_t nBoth = 0, nTrusted = 0, nOctaveErr = 0, nGrossGated = 0, nValid = 0;
     int64_t nOctaveFoldedTgt = 0, nOctaveFoldedRef = 0;
@@ -326,6 +359,8 @@ struct PlanResult
         rule and onset hold are in both, a transposition on top in the slow one; both 0 when gated.
         shiftCents[k] = composeShift (shiftSlow[k], shiftFast[k], pitchAmount, detail, snap_cents). */
     std::vector<double> shiftSlow, shiftFast;
+    /** PlanOptions::octavePerStretch: the stretches in another octave than the rest (sorted, disjoint; usually none). */
+    std::vector<OctaveStretch> octaveStretches;
     PlanDebug debug;
     /** The automatic layers at unit strength (DESIGN_edit.md 7.2; edit.automatic_layers of this plan): made only with
         PlanOptions::layers, null otherwise. Shared, immutable once returned. */
@@ -369,6 +404,14 @@ struct PlanOptions
         edit.automatic_layers raises (a target without frames; the edge pin of a one-point alignment at s_T = 0). About
         70 bytes per grid point. */
     bool layers = false;
+
+    /** Find the octave stretch by stretch (octaveStretches, PlannerParts.h), not only one for the take: a line sung partly
+        an octave below the reference is corrected in the octave it was sung in. Only with Params::octaveAuto. false: the
+        Python's one K. The plan is the same bit for bit where no stretch is found. */
+    bool octavePerStretch = false;
+
+    /** The reference's own edits (see RefEditInput). */
+    RefEditInput refEdit;
 };
 
 /** plan.build_plan (ref, tgt, alignment, params, tgt_offset_in_ref_s=offset, config=cfg, ref_octave, tgt_octave).

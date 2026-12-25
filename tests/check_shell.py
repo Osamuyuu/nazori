@@ -357,7 +357,7 @@ def bits_equal(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 # NazoriCli on those inputs (with the analyses in the archived form the plug-in uses) gives the expected output, which
 # the plug-in plays bit for bit at the source rate.
 DUMP_PARAM = {"timingAmount": "--timing", "pitchAmount": "--pitch", "detail": "--detail", "maxShift": "--max-shift",
-              "timingTol": "--timing-tol", "pitchTol": "--pitch-tol", "fineTune": "--fine-tune"}
+              "timingTol": "--timing-tol", "pitchTol": "--pitch-tol", "fineTune": "--fine-tune", "levelAmount": "--level"}
 
 
 def cli_for_job(build: Path, jobs: Path, job: str, out_wav: Path):
@@ -407,6 +407,8 @@ def cli_for_job(build: Path, jobs: Path, job: str, out_wav: Path):
         args += ["--edits", jobs / f"{job}_edits.json"]
     if (jobs / f"{job}_refs.nzrr").exists():
         args += ["--refs", jobs / f"{job}_refs.nzrr"]
+    if (jobs / f"{job}_moves.f64").exists():
+        args += ["--ref-moves", jobs / f"{job}_moves.f64"]
     ref = jobs / f"{job}_ref.wav"
     if not ref.exists():
         ref = jobs / f"{job}_tgt.wav"       # a manual-only job (--no-reference): the reference is not read
@@ -514,7 +516,7 @@ def check_cli(build: Path, work: Path):
     ref = write_noise(work / "cli_ref.wav", 44100, 3.0, 1, 1)
     tgt = write_noise(work / "cli_tgt.wav", 48000, 3.5, 2, 2)
     # strength 0 (DESIGN.md 6): the identity plan, the input bit for bit
-    code, out = run([cli, work / "cli_ref.wav", work / "cli_tgt.wav", work / "cli_out.wav", "--timing", "0", "--pitch", "0",
+    code, out = run([cli, work / "cli_ref.wav", work / "cli_tgt.wav", work / "cli_out.wav", "--timing", "0", "--pitch", "0", "--level", "0",
                      "--curves", work / "cli_curves.csv"])
     r = parse_result(out)
     got, sr = sf.read(str(work / "cli_out.wav"), dtype="float32", always_2d=True)
@@ -534,7 +536,7 @@ def check_cli(build: Path, work: Path):
           f"{r.get('engine')}, state {r.get('state')}, identity {r.get('plan_identity')}, share {r.get('matched_share')}, "
           f"{np.count_nonzero(~bits_equal(got, tgt)) if got.shape == tgt.shape else '-'} samples differ from the input")
     code, out = run([cli, work / "cli_ref.wav", work / "cli_tgt.wav", work / "cli_keep.wav", "--keep", "24000", "120000",
-                     "--timing", "0", "--pitch", "0"])
+                     "--timing", "0", "--pitch", "0", "--level", "0"])
     got, _ = sf.read(str(work / "cli_keep.wav"), dtype="float32", always_2d=True)
     ok = code == 0 and bits_equal(got[24000:120000], tgt[24000:120000]).all() and not got[:24000].any() and not got[120000:].any()
     check("C keep range (strength 0): copy inside, silence outside", ok)
@@ -802,7 +804,7 @@ def check_host_rates(build: Path, work: Path, quick: bool):
             # strength 0 (an identity plan from the real engine): the original plays at every rate, so the rate
             # conversion of the original is what this measures (the corrected render's conversion: H7, H10, H19)
             write_spec(d / f"spec_{R}_{F}.txt", out, [("Lead", 0, "-", [ra]), ("Double", 1, "-", [rb])], rate=R,
-                       extra=["rt 1", "double 0", "roundtrip 0", "param timingAmount 0", "param pitchAmount 0"])
+                       extra=["rt 1", "double 0", "roundtrip 0", "param timingAmount 0", "param pitchAmount 0", "param levelAmount 0"])
             code, text, r = run_host(build, d / f"spec_{R}_{F}.txt")
             tag = f"H5 playback {R} / source {F}"
             if not check(f"{tag}: host ran", code == 0 and r.get("ok") == "1", f"exit {code}"):
@@ -1687,7 +1689,7 @@ def write_sung_pair(ref_path: Path, tgt_path: Path, sr: int, dur: float, seed: i
         return x + 0.002 * np.random.default_rng(noise_seed).standard_normal(n)
 
     r = take(0.0, 0.0, 5.4, seed + 1)
-    g = take(late_s, cents, 6.1, seed + 2)
+    g = take(late_s, cents, 6.1, seed + 2) * 10.0 ** (-(3.0 + 3.0 * np.sin(2 * np.pi * 0.17 * t)) / 20.0)
     sf.write(str(ref_path), r.astype(np.float32), sr, subtype="FLOAT")
     data = np.stack([g * (1.0 - 0.2 * c) for c in range(tgt_channels)], 1).astype(np.float32)
     sf.write(str(tgt_path), data, sr, subtype=subtype)
@@ -3488,8 +3490,8 @@ def check_host_window_notes(build: Path, work: Path):
               len(states) == 2 and states[0].get("notes") in ("0", "-1") and len(notes) >= 9 and len(seen) >= 9 and all(seen),
               f"notes at first {states[0].get('notes') if states else '-'}, then {len(notes)}; in view {seen}")
         ev = cmd_replies(text, "editview Lead")
-        check("H48 the reference event shows its own notes, dotted, none to edit", len(states) == 2 and int(states[1].get("ghosts", 0)) >= 8
-              and states[1].get("notes") == "0" and "기준_음을_점선으로만" in states[1].get("banner", ""),
+        check("H48 the reference event shows its own notes, to be edited, none dotted", len(states) == 2 and states[1].get("ghosts") == "0"
+              and int(states[1].get("notes", 0)) >= 8 and states[1].get("mode") == "0" and "여기서_고친_음을" in states[1].get("banner", ""),
               f"{ {k: states[1].get(k) for k in ('ghosts', 'notes', 'mode', 'banner')} if len(states) == 2 else '-'}; {ev[:1]}")
         same = {f"{rid} {p}": differing(read_out(out, rid, p), read_out(out, rid, q)) for rid in ("L1", "D1")
                 for p, q in (("a2", "a"), ("b2", "b"), ("a3", "a"))}
@@ -3753,6 +3755,10 @@ def write_unique_pair(ref_path: Path, tgt_path: Path, dur: float, seed: int, lat
     return x.astype(np.float32)
 
 
+def write_silence(path: Path, dur: float, sr=48000):
+    sf.write(str(path), np.zeros(int(round(sr * dur)), np.float32), sr, subtype="FLOAT")
+
+
 def where_in(x, piece, at: int, reach: int) -> tuple:
     """(sample, match): the place of 'piece' in the recording x, looked for within 'reach' samples of 'at'"""
     w = len(piece)
@@ -3786,13 +3792,13 @@ def check_host_odd_rates(build: Path, work: Path):
 
 
 def check_host_uncorrected_neighbour(build: Path, work: Path):
-    print("H52 NazoriAraHost: a recording cut in two inside a note, 80 ms early; the second event sings something else than the reference and "
+    print("H52 NazoriAraHost: a recording cut in two inside a note, 80 ms early; the reference is silent under the second event, which "
           "plays as recorded: the first one keeps its sound inside", flush=True)
     d = work / "h52"
     d.mkdir(exist_ok=True)
     F, early = 48000, 0.08
     x = write_unique_pair(d / "L1.wav", d / "D1.wav", 9.0, 491, -early)
-    write_unique_pair(d / "L2.wav", d / "unused.wav", 9.0, 77, 0.0, 50, 0.43, 0.3)
+    write_silence(d / "L2.wav", 9.0)
     cut, song = 3.19, 1.0
     r1, r2 = Region("D1", d / "D1.wav", song, 0.0, cut), Region("D2", d / "D1.wav", song + cut, cut, 9.0 - cut, share_of="D1")
     curves = ["command curves Double 0", "command curves Double 1"]
@@ -3815,7 +3821,7 @@ def check_host_uncorrected_neighbour(build: Path, work: Path):
         begin, m2 = where_in(x, a2[lead_in:len(a2) - lead_in, 0][:w], c, rnd(0.12 * F))
         gap = 1000.0 * (begin - (end + w)) / F
         states = [q.get("state") for q in cur]
-        want = ("ok", "1 0") if name == "same" else ("mismatch", "1 1")
+        want = ("ok", "1 0") if name == "same" else ("refsilent", "1 1")
         check(f"H52 {name}: less than 10 ms of the recording are missing at the cut (it was 80 ms), the first event's edge "
               + ("passes its sound on to the second one" if name == "same" else "is held"), m1 > 0.97 and m2 > 0.97 and gap < 10.0
               and states == ["ok", want[0]] * 2 and hold[0] == hold[2] == want[1], f"{gap:.1f} ms missing, states {states}, hold {hold}")
@@ -3946,7 +3952,7 @@ def check_host_bounce_first(build: Path, work: Path):
     d.mkdir(exist_ok=True)
     F, early = 48000, 0.08
     write_unique_pair(d / "L1.wav", d / "D1.wav", 9.0, 491, -early)
-    write_unique_pair(d / "L2.wav", d / "unused.wav", 9.0, 77, 0.0, 50, 0.43, 0.3)
+    write_silence(d / "L2.wav", 9.0)
     cut, song = 3.19, 1.0
     r1, r2 = Region("D1", d / "D1.wav", song, 0.0, cut), Region("D2", d / "D1.wav", song + cut, cut, 9.0 - cut, share_of="D1")
     names = ["render first offline", "settle", "render later offline", "render rt rt", "store s1", "reload r1", "render again offline", "settle", "render last offline"]
@@ -3965,7 +3971,7 @@ def check_host_bounce_first(build: Path, work: Path):
         states = [c.get("state") for c in cur]
         same = [differing(read_out(out, k, p), read_out(out, k, "later")) for p in ("first", "rt", "again", "last") for k in ("D1", "D2")]
         check(f"H58 {name} at {rate} Hz: the first bounce, playback, the first bounce of the song opened again and a last one: bit for bit the settled "
-              "bounce", same == ["identical"] * 8 and (states, hold[0]) == ((["ok", "ok"], "1 0") if name == "same" else (["ok", "mismatch"], "1 1")),
+              "bounce", same == ["identical"] * 8 and (states, hold[0]) == ((["ok", "ok"], "1 0") if name == "same" else (["ok", "refsilent"], "1 1")),
               f"{same}, states {states}, hold {hold}")
 
 
@@ -3979,7 +3985,7 @@ def check_host_saved_references(build: Path, work: Path):
     # known that it is not corrected)
     c0, c1, end, song = 2.59, 17.72, 20.0, 1.0
     write_unique_pair(d / "L1.wav", d / "D1.wav", end, 823, -0.07)
-    write_unique_pair(d / "L2.wav", d / "unused.wav", end, 5523, 0.0, 50, 0.43, 0.3)
+    write_silence(d / "L2.wav", end)
     names = [f"command edit-state Double {k}" for k in range(3)]
     # 'same': the control, all three are corrected; 'copies': the pieces are separate copies, each with a modification of its own
     for name, middle, own in (("same", "L1.wav", False), ("other", "L2.wav", False), ("copies", "L2.wav", True)):
@@ -4049,7 +4055,7 @@ def check_host_saved_references(build: Path, work: Path):
     lead, regs, trims = [], [], []
     for k in range(4):
         a, b = d / f"R{k}.wav", d / f"T{k}.wav"
-        write_unique_pair(a, d / "unused.wav", 11.0, 60 + k, 0.0, 50, 0.43, 0.3)
+        write_silence(a, 11.0)
         write_unique_pair(d / "unused.wav", b, 11.0, 70 + k, 0.0, sr=44100)
         lead.append(Region(f"L{k}", a, 1.0 + 12.0 * k, 0.0, 11.0))
         regs.append(Region(f"D{k + 1}", b, 1.0 + 12.0 * k, 0.0, 11.0))
@@ -4301,6 +4307,208 @@ def check_host_failed_neighbours(build: Path, work: Path):
           and states == ["error"] * 2 and 10 <= jobs[0] <= 24 and jobs[0] == jobs[1], f"exit {code}, states {states}, jobs {jobs}")
 
 
+def heard_cents(x, sr, t0, t1) -> float:
+    """The mean pitch of x (event time) between t0 and t1, in cents above 55 Hz: autocorrelation, 40 ms windows."""
+    y = np.asarray(x[rnd(t0 * sr):rnd(t1 * sr), 0], np.float64)
+    w, out = rnd(0.04 * sr), []
+    lo, hi = sr // 1000, sr // 60
+    for a in range(0, len(y) - w - hi, rnd(0.01 * sr)):
+        p = y[a:a + w]
+        q = y[a:a + w + hi]
+        c = np.array([np.dot(p, q[k:k + w]) for k in range(lo, hi)])
+        e = np.sqrt(np.array([np.dot(q[k:k + w], q[k:k + w]) for k in range(lo, hi)]) * np.dot(p, p)) + 1e-12
+        c = c / e
+        best = c.max()
+        k = next((i for i in range(1, len(c) - 1) if c[i] >= 0.97 * best and c[i] >= c[i - 1] and c[i] >= c[i + 1]), int(c.argmax()))
+        if 0 < k < len(c) - 1:
+            den = c[k - 1] - 2 * c[k] + c[k + 1]
+            k = k + (0.5 * (c[k - 1] - c[k + 1]) / den if den else 0.0)
+        out.append(1200.0 * math.log2(sr / (lo + k) / 55.0))
+    return float(np.mean(out)) if out else math.nan
+
+
+def event_audio(out: Path, r: Region, pas: str, rate=48000):
+    """What the host wrote for this event, without the seconds around it."""
+    x = read_out(out, r.id, pas)
+    rs, re_, p = out_range(r, rate)
+    return x[p:p + re_ - rs]
+
+
+def level_db(x, sr, t0, t1) -> float:
+    y = np.asarray(x[rnd(t0 * sr):rnd(t1 * sr)], np.float64)            # (all channels together, as on a stereo bus)
+    return 10.0 * math.log10(float(np.mean(np.sum(y * y, axis=1))) + 1e-20)
+
+
+def first_sound(x, sr, t0, t1) -> float:
+    """Where between t0 and t1 the sound comes up to half of its loudest there (5 ms windows)."""
+    y = np.abs(np.asarray(x[rnd(t0 * sr):rnd(t1 * sr), 0], np.float64))
+    w = rnd(0.005 * sr)
+    e = np.convolve(y, np.ones(w) / w, "same")
+    return t0 + float(np.argmax(e >= 0.5 * e.max())) / sr
+
+
+def job_param(jobs: Path, job: str, name: str) -> float:
+    for line in (jobs / f"{job}.txt").read_text(encoding="utf-8").splitlines():
+        f = line.split()
+        if f[:2] == ["param", name]:
+            return float(f[2])
+    return math.nan
+
+
+def check_host_track_mix(build: Path, work: Path):
+    print("H66 NazoriAraHost: each target track's own mix of pitch, timing and level: heard, stored, undone, only on its track", flush=True)
+    d = work / "h66"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, r1 = sung_document(d)
+    _, other = write_sung_pair(d / "unused.wav", d / "E1.wav", 48000, 6.0, 221, 1, -30.0, 0.04)
+    r2 = Region("E1", d / "E1.wav", 1.0)
+    out, jobs = fresh(d / "out"), fresh(d / "jobs")
+    both = ["command curves Double", "command curves Triple"]
+    actions = ["settle", "render a offline"] + both + ["command mix Double 0.5 1 0.25", "settle", "render b offline", "render brt rt"] + both \
+        + ["command param pitchAmount 0.6", "settle"] + both + ["render c offline", "store s1", "reload r1", "settle", "pump 300", "notified n1", "render d offline",
+           "store s2", "command mix Double", "command mix Triple", "command mix Double 0 0 0", "settle", "render e offline", "render ert rt",
+           "command undo", "settle", "render f offline", "command mix Double", "command redo", "settle", "render g offline",
+           "command mix Lead 0.1 0.2 0.3", "settle", "render h offline", "command mix Lead",
+           "command mix Double 0.5 1 0.25", "settle", "store s3", "move D1 Triple", "settle", "command curves Triple 0", "command curves Triple 1", "store s4"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1]), ("Triple", 2, "-", [r2])], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_DUMP_JOBS=str(jobs)))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    cur = cmd_replies(text, "curves")
+    mixes = [l.split("=> ok ", 1)[1].split(" epoch=")[0] for l in text.splitlines() if l.startswith("CMD mix") and "=> ok " in l]
+    if not check("H66 host ran the script", code == 0 and r.get("ok") == "1" and len(cur) == 8 and len(mixes) == 8, f"exit {code}: {len(cur)} curves, {mixes}: {text[-300:] if code else ''}"):
+        return
+    get = lambda k, p: read_out(out, k, p)
+    # Double at 50 / 100 / 25 %: the engine with these strengths, bit for bit; Triple as before
+    p = [(job_param(jobs, cur[2]["job"], k)) for k in ("pitchAmount", "timingAmount", "levelAmount")]
+    x, _ = job_output(build, jobs, cur[2]["job"], r1, tgt.shape[1])
+    check("H66 a track at 50 / 100 / 25 % is corrected with these shares of the strengths, bit for bit as NazoriCli does (a bounce and playback)",
+          p == [0.5, 1.0, 0.25] and x is not None and all(differing(get("D1", k), x) == "identical" for k in ("b", "brt")) and differing(get("D1", "a"), x) != "identical", f"{p}")
+    check("H66 ... the other track and the reference do not change", [differing(get(k, "a"), get(k, "b")) for k in ("E1", "L1")] == ["identical"] * 2 and cur[1]["job"] == cur[3]["job"])
+    p = [round(job_param(jobs, cur[k]["job"], "pitchAmount"), 9) for k in (4, 5)]
+    check("H66 음정 강도 at 60 %: 30 % for the track at 50 %, 60 % for the other one", p == [0.3, 0.6], f"{p}")
+    st = {k: parse_kv(v) for k, v in parse_lines(text, "STORE").items()}
+    told = dict(q.split("=") for q in parse_lines(text, "NOTIFIED").get("n1", "").split(",") if "=" in q)
+    check("H66 stored with the song: the same mix and sound after it was opened again, the identical archive, the host told of no change",
+          [differing(get(k, "c"), get(k, "d")) for k in ("D1", "E1")] == ["identical"] * 2 and mixes[1:3] == ["0.500 1.000 0.250", "1.000 1.000 1.000"]
+          and st["s1"].get("hash") and st["s1"].get("hash") == st["s2"].get("hash") and told.get("modification_data") == "0", f"{mixes}, {st['s1'].get('hash')} / {st['s2'].get('hash')}, {told}")
+    orig = expected_same_rate(r1, tgt, 48000)
+    check("H66 a track at 0 %: its recording bit for bit; undo and redo", [differing(get("D1", k), orig) for k in ("e", "ert", "g")] == ["identical"] * 3
+          and differing(get("D1", "f"), get("D1", "c")) == "identical" and mixes[4] == "0.500 1.000 0.250", f"{[differing(get('D1', k), orig) for k in ('e', 'ert', 'g')]}, {mixes}")
+    check("H66 a mix on the reference's track changes nothing while it is the reference", all(differing(get(k, "g"), get(k, "h")) == "identical" for k in ("L1", "D1", "E1"))
+          and mixes[6] == "0.100 0.200 0.300", f"{mixes}")
+    p = sorted(round(job_param(jobs, c["job"], "pitchAmount"), 9) for c in cur[6:8])
+    check("H66 an event moved to another track takes the mix of that track", p == [0.6, 0.6], f"{p}")
+
+
+def check_host_reference_edits(build: Path, work: Path):
+    print("H67 NazoriAraHost: notes of the reference track changed by hand: it plays them, and the targets are corrected to them by themselves", flush=True)
+    d = work / "h67"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    ref, tgt, rl, r1 = sung_document(d)
+    _, other = write_sung_pair(d / "unused.wav", d / "E1.wav", F, 6.0, 221, 1, -30.0, 0.04)
+    r2 = Region("E1", d / "E1.wav", 1.0)
+    regs = {"L1": (rl, 1), "D1": (r1, 2), "E1": (r2, 1)}
+    out, jobs = fresh(d / "out"), fresh(d / "jobs")
+    both = ["command curves Double", "command curves Triple"]
+    actions = ["settle", "render a offline", "store s0", "command select Lead 0", "settle", "command notes Lead 0", "command editview Lead 0", "render a2 rt",
+               "command edit Lead 0 pitchrel 3 200", "wait-edit e1 Lead 0 20000", "render p rt", "wait-consolidated c1 Lead 0 60000", "settle", "state s1"] + both \
+        + ["render b offline", "render brt rt", "store s1", "command compare-mode 1", "settle", "render auto rt", "command compare-mode 0", "render orig rt", "command compare-mode 2",
+           "command select none", "settle", "reload r1", "render c offline", "settle", "pump 300", "notified n1", "render crt rt", "store s2", "command select Lead 0", "settle",
+           "command edit Lead 0 time 5 0.06", "wait-consolidated c2 Lead 0 60000", "command edit Lead 0 gain 6 -9", "wait-consolidated c3 Lead 0 60000", "settle"] + both \
+        + ["render t offline", "command undo", "command undo", "wait-consolidated c4 Lead 0 60000", "settle", "render u offline",
+           "command edit Lead 0 reset 3", "wait-consolidated c5 Lead 0 60000", "settle", "render v offline", "command select none", "settle", "state s3", "store s3"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1]), ("Triple", 2, "-", [r2])], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_DUMP_JOBS=str(jobs)))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    cur, dn, ev = cmd_replies(text, "curves"), edit_done(text), cmd_replies(text, "editview Lead")
+    if not check("H67 host ran the script", code == 0 and r.get("ok") == "1" and len(cur) == 4 and len(dn) == 6 and all(x.get("ok") == "1" for x in dn.values()),
+                 f"exit {code}: {len(cur)} curves, {dn.keys()}: {text[-300:] if code else ''}"):
+        return
+    get = lambda k, p: read_out(out, k, p)
+    st = {k: parse_state(v) for k, v in parse_lines(text, "STATE").items()}
+    check("H67 the reference's event shows its notes, to be edited; showing them changes no sample", len(ev) == 1 and int(ev[0].get("notes", 0)) >= 8 and ev[0].get("mode") == "0"
+          and ev[0].get("ghosts") == "0" and all(differing(get(k, "a"), get(k, "a2")) == "identical" for k in regs), f"{ev[:1]}")
+    # note 3 (1.8 .. 2.3 s) two semitones up, in the reference and in both targets
+    own, _ = job_output(build, jobs, dn["c1"].get("published", ""), rl, 1)
+    check("H67 the edited reference = NazoriCli with the edit, bit for bit, in a bounce and in playback", own is not None and all(differing(get("L1", p), own) == "identical" for p in ("b", "brt"))
+          and rel_diff(get("L1", "p"), own) <= 1e-4 and differing(get("L1", "a"), own) != "identical", f"{differing(get('L1', 'b'), own) if own is not None else '-'}")
+    same = []
+    for c, k in zip(cur[:2], ("D1", "E1")):
+        x, rr = job_output(build, jobs, c.get("job", ""), regs[k][0], regs[k][1])
+        same += [x is not None and (jobs / f"{c.get('job')}_moves.f64").exists() and all(differing(get(k, p), x) == "identical" for p in ("b", "brt"))]
+    check("H67 the targets follow without being told to: their corrections are NazoriCli's with the reference's moves, bit for bit", same == [True, True], f"{same}")
+    au = {(k, p): event_audio(out, regs[k][0], p) for k in regs for p in ("a", "b", "t")}
+    hear = {(k, p, n): heard_cents(au[k, p], F, 0.6 * n + 0.05, 0.6 * n + 0.47) for k in regs for p in ("a", "b") for n in (2, 3, 4)}
+    up = {k: hear[k, "b", 3] - hear[k, "a", 3] for k in regs}
+    off = {k: max(abs(hear[k, "b", n] - hear["L1", "b", n]) for n in (2, 3, 4)) for k in ("D1", "E1")}
+    still = max(abs(hear[k, "b", n] - hear[k, "a", n]) for k in regs for n in (2, 4))
+    check("H67 a note of the reference moved up by 200 cents: heard there and in both targets, which sing the reference's pitch; the notes beside it stay",
+          all(abs(v - 200.0) < 8.0 for v in up.values()) and all(v < 12.0 for v in off.values()) and still < 5.0,
+          f"up {({k: round(v, 1) for k, v in up.items()})}, off the reference {({k: round(v, 1) for k, v in off.items()})}, the others moved {still:.1f}")
+    # later by 60 ms (note 5), 9 dB softer (note 6)
+    late = {k: first_sound(au[k, "t"], F, 2.94, 3.4) - first_sound(au[k, "a"], F, 2.94, 3.4) for k in regs}
+    soft = {k: level_db(au[k, "t"], F, 3.72, 4.0) - level_db(au[k, "a"], F, 3.72, 4.0) for k in regs}
+    check("H67 a note of the reference 60 ms later and one 9 dB softer: the targets' too", all(abs(v - 0.06) < 0.012 for v in late.values()) and all(abs(v + 9.0) < 1.0 for v in soft.values()),
+          f"later by {({k: round(1000 * v, 1) for k, v in late.items()})} ms, louder by {({k: round(v, 1) for k, v in soft.items()})} dB")
+    check("H67 원본 plays every recording; 자동 keeps what was changed on the reference",
+          differing(get("L1", "orig"), expected_same_rate(rl, ref, F)) == differing(get("D1", "orig"), expected_same_rate(r1, tgt, F)) == "identical"
+          and all(differing(get(k, "auto"), get(k, "b")) == "identical" for k in regs), f"{[differing(get(k, 'auto'), get(k, 'b')) for k in regs]}")
+    ar = {k: parse_kv(v) for k, v in parse_lines(text, "STORE").items()}
+    told = dict(q.split("=") for q in parse_lines(text, "NOTIFIED").get("n1", "").split(",") if "=" in q)
+    check("H67 the song opened again: the same sound in a bounce at once and in playback, the identical archive, the host told of no change",
+          all(differing(get(k, "b"), get(k, p)) == "identical" for k in regs for p in ("c", "crt")) and ar["s1"].get("hash") == ar["s2"].get("hash") and told.get("modification_data") == "0",
+          f"{[differing(get(k, 'b'), get(k, p)) for k in regs for p in ('c', 'crt')]}, {ar['s1'].get('hash')} / {ar['s2'].get('hash')}, {told}")
+    check("H67 undone and reset: everything as before the edits, bit for bit", all(differing(get(k, "u"), get(k, "b")) == "identical" and differing(get(k, "v"), get(k, "a")) == "identical" for k in regs),
+          f"{[(differing(get(k, 'u'), get(k, 'b')), differing(get(k, 'v'), get(k, 'a'))) for k in regs]}")
+    e = {k: dict(q.split(":") for q in re.search(r" edited=(\S*)", parse_lines(text, "STATE")[k]).group(1).split(",")) for k in ("s1", "s3")}
+    check("H67 the track rows are told the number of edited notes, the targets' notes count as automatic", e["s1"] == {"Lead": "1", "Double": "0", "Triple": "0"} and e["s3"]["Lead"] == "0", f"{e}")
+    waits = [float(dn[k].get("waited_ms", -1)) for k in ("c1", "c2", "c3")]
+    print(f"     the reference's own final render after {waits} ms", flush=True)
+
+
+def check_host_levels_octaves(build: Path, work: Path):
+    print("H68 NazoriAraHost: the level follows the reference; a voice an octave lower is corrected in its octave; a voice that sings something else is corrected too", flush=True)
+    d = work / "h68"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    ref, tgt, rl, r1 = sung_document(d)
+    sf.write(str(d / "S1.wav"), ref, F, subtype="FLOAT")                                           # the reference's own recording
+    write_sung_pair(d / "unused.wav", d / "O1.wav", F, 6.0, 221, 1, 25.0, 0.05, lowest=45)        # an octave below
+    low, _ = sf.read(str(d / "O1.wav"), dtype="float32", always_2d=True)
+    half = tgt[:, :1].copy()                                                                       # ... in its second half alone
+    c = rnd(2.98 * F)
+    half[c:] = low[c:len(half)]
+    sf.write(str(d / "H1.wav"), half, F, subtype="FLOAT")
+    write_sung_pair(d / "unused2.wav", d / "U1.wav", F, 6.0, 9077, 1, 0.0, 0.0)                    # other notes
+    regs = {k: Region(k, d / f"{k}.wav", 1.0) for k in ("S1", "O1", "H1", "U1")}
+    regs["D1"] = r1
+    names = {"D1": "Double", "S1": "Same", "O1": "Octave", "H1": "Half", "U1": "Unlike"}
+    out = fresh(d / "out")
+    actions = ["settle", "state s1"] + [f"command curves {n}" for n in names.values()] + ["render a offline", "render art rt", "command param levelAmount 0", "settle", "render b offline"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl])] + [(n, i + 1, "-", [regs[k]]) for i, (k, n) in enumerate(names.items())], actions)
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    cur = dict(zip(names, cmd_replies(text, "curves")))
+    if not check("H68 host ran the script", code == 0 and r.get("ok") == "1" and len(cur) == 5, f"exit {code}: {text[-300:] if code else ''}"):
+        return
+    au = {(k, p): event_audio(out, regs.get(k, rl), p) for k in ("L1", *names) for p in ("a", "b")}
+    check("H68 the reference's own recording as a target: not one sample changes, with the level match on", differing(au["S1", "a"], ref) == "identical", differing(au["S1", "a"], ref))
+    notes = range(9)
+    diff = lambda p: np.array([level_db(au["D1", p], F, 0.6 * n + 0.12, 0.6 * n + 0.45) - level_db(au["L1", "a"], F, 0.6 * n + 0.12, 0.6 * n + 0.45) for n in notes])
+    on, was = diff("a"), diff("b")
+    check("H68 a double 0 to 6 dB softer than the reference, up and down: note by note within 1.5 dB of it with the level match, as recorded without",
+          np.abs(on).max() < 1.5 and np.abs(np.median(on)) < 0.6 and np.ptp(was) > 4.0, f"on {np.round(on, 1)}, off {np.round(was, 1)}")
+    q = {x.split(":")[0]: x.split(":")[1:] for x in re.search(r" octaves=(\S*)", parse_lines(text, "STATE")["s1"]).group(1).split(",")}
+    cents = lambda k: np.array([heard_cents(au[k, "a"], F, 0.6 * n + 0.05, 0.6 * n + 0.47) - heard_cents(au["L1", "a"], F, 0.6 * n + 0.05, 0.6 * n + 0.47) for n in notes])
+    o, h = cents("O1"), cents("H1")
+    check("H68 the whole take an octave below: said so, and in tune with the reference an octave below it", q["Octave"][0] == "1.000" and np.abs(o + 1200.0).max() < 12.0, f"{q['Octave']}, {np.round(o, 1)}")
+    check("H68 only its second half an octave below: each half in tune in its own octave", 0.35 < float(q["Half"][0]) < 0.65 and np.abs(h[:4]).max() < 12.0 and np.abs(h[5:] + 1200.0).max() < 12.0,
+          f"{q['Half']}, {np.round(h, 1)}")
+    u = cents("U1")
+    check("H68 a take that sings other notes at the same time is corrected all the same", cur["U1"].get("state") == "ok" and cur["U1"].get("identity") == "0", f"{cur['U1'].get('state')}, {np.round(u, 1)}")
+
+
 TIMED = ["check_host_edit_latency", "check_host_first_sound", "check_uishot"]        # these measure times: alone, after the others
 
 
@@ -4416,6 +4624,9 @@ def main():
         ("check_host_cents_and_reset", lambda: check_host_cents_and_reset(build, work)),
         ("check_host_knob_history", lambda: check_host_knob_history(build, work)),
         ("check_host_window_follows", lambda: check_host_window_follows(build, work)),
+        ("check_host_track_mix", lambda: check_host_track_mix(build, work)),
+        ("check_host_reference_edits", lambda: check_host_reference_edits(build, work)),
+        ("check_host_levels_octaves", lambda: check_host_levels_octaves(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),

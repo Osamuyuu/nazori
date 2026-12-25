@@ -41,6 +41,7 @@ public:
 private:
     // EditorActions
     void setTrackRole (int trackIndex, nazori::Role) override;
+    void setTrackMix (int trackIndex, const nazori::TrackMix&, const juce::String& what, int gesture) override;
     void setParams (const nazori::Params&) override;
     void changeParams (const nazori::Params&, const juce::String& what, int gesture) override;
     void setCompare (bool) override;

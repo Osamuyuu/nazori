@@ -69,6 +69,12 @@ struct TrackView
     // a target whose events have no reference under them, corrected by hand only (state noReference; DESIGN_edit 3.5):
     // the row says "기준 없음 · 수동 편집만"
     bool manualOnly = false;
+    // a target's own share of the strengths (its row's 음정 / 박자 / 레벨), and the gain the level match gave its finished
+    // events (their mean, dB)
+    TrackMix mix;
+    float levelDb = 0.0f;
+    // how much of what its finished events sing lies an octave (or more) under / over the reference (NaN: not known)
+    float octaveBelowShare = std::numeric_limits<float>::quiet_NaN(), octaveAboveShare = std::numeric_limits<float>::quiet_NaN();
 };
 
 //==============================================================================
@@ -418,8 +424,6 @@ enum class EditMode : uint8_t
     editable = 0,       // the notes can be edited
     analysing,          // the event is analysed: no notes yet (분석이 끝나면 편집할 수 있습니다)
     readOnly,           // its edits come from a newer Nazori (DESIGN_edit 5.4): shown, not editable
-    reference,          // an event of the reference track: its notes are shown as ghosts, never edited (decision 2);
-                        // none yet while ghostsPending (progress), none at all: EditView::message says why
     unavailable         // the event cannot be analysed (an error state of its track; EditView::message says why)
 };
 
@@ -435,16 +439,16 @@ struct EditView
     EditMode mode = EditMode::editable;
     TakeState takeState = TakeState::ok;    // not ok: the automatic layer is gated (identity), manual edits still apply (3.4)
     bool noReference = false;               // a target without a reference under it: manual edits only, no ghosts (3.5)
+    bool ofReference = false;               // an event of the reference track: manual edits only, which the targets follow
     bool shared = false;                    // its audio modification is shared by a copy: edits apply to both (decision 3)
     bool applyFailed = false;               // the last region / full render of an edit failed: the previous audio plays
     bool editsUnreadable = false;           // the stored edits could not be read and are ignored (5.4)
     bool automaticPending = false;          // compare 자동: its render is being made (8.6)
-    bool ghostsPending = false;             // reference: its notes are being looked for
     bool pending = false;                   // the newest committed edits are still being rendered: the notes are those before
-    float progress = 0.0f;                  // analysing, ghostsPending: 0..1
+    float progress = 0.0f;                  // analysing: 0..1
     float headLostSeconds = 0.0f, tailLostSeconds = 0.0f;   // content moved past the event's edges (7.8)
     float offBySeconds = 0.0f, reachSeconds = 0.25f;        // as TrackView's, of this event
-    juce::String message;                   // unavailable, or a reference without notes: why; analysing: what it waits for
+    juce::String message;                   // unavailable: why; analysing: what it waits for
     std::vector<EditNote> notes;            // sorted by u0, not overlapping
     std::vector<EditGhost> ghosts;          // sorted by u0
     std::vector<EditArea> protectedAreas;   // sorted, disjoint
@@ -648,6 +652,8 @@ class EditorActions
 public:
     virtual ~EditorActions() = default;
     virtual void setTrackRole (int trackIndex, Role role) = 0;   // Role::reference or Role::target
+    /** A track's own share of the strengths, as a step of the history ('what', 'gesture': as changeParams). */
+    virtual void setTrackMix (int /*trackIndex*/, const TrackMix&, const juce::String& /*what*/, int /*gesture*/) {}
     virtual void setParams (const Params&) = 0;
     /** setParams as a step of Nazori's own history (undo): 'what' names it; the values of one drag of a knob (the same
         'gesture', not 0) are one step. */

@@ -217,6 +217,7 @@ Params Params::clamped() const noexcept
     p.pitchTolCents = clampOr (pitchTolCents, 0.0, kMaxPitchTolCents, d.pitchTolCents);
     p.flexibility = (flexibility == Flexibility::narrow || flexibility == Flexibility::wide) ? flexibility : Flexibility::normal;
     p.fineCents = clampOr (fineCents, -kMaxFineCents, kMaxFineCents, d.fineCents);
+    p.levelAmount = clampOr (levelAmount, 0.0, 1.0, d.levelAmount);
     return p;
 }
 
@@ -237,7 +238,7 @@ bool Params::operator== (const Params& o) const noexcept
     return timingAmount == o.timingAmount && pitchAmount == o.pitchAmount && link == o.link && detail == o.detail
         && octave == o.octave && transpose == o.transpose && matchMode == o.matchMode && maxShiftMs == o.maxShiftMs
         && timingTolMs == o.timingTolMs && pitchTolCents == o.pitchTolCents && flexibility == o.flexibility
-        && protect == o.protect && fineCents == o.fineCents;
+        && protect == o.protect && fineCents == o.fineCents && levelAmount == o.levelAmount;
 }
 
 double getParam (const Params& p, ParamId id) noexcept
@@ -257,6 +258,7 @@ double getParam (const Params& p, ParamId id) noexcept
         case ParamId::flexibility:  return (double) (int) p.flexibility;
         case ParamId::protect:      return p.protect ? 1.0 : 0.0;
         case ParamId::fineTune:     return p.fineCents;
+        case ParamId::levelAmount:  return p.levelAmount;
     }
     return 0.0;
 }
@@ -281,6 +283,7 @@ void setParam (Params& p, ParamId id, double v) noexcept
         case ParamId::flexibility:  p.flexibility = (Flexibility) asInt (0, 2); break;
         case ParamId::protect:      p.protect = v >= 0.5; break;
         case ParamId::fineTune:     p.fineCents = v; break;
+        case ParamId::levelAmount:  p.levelAmount = v; break;
     }
 }
 
@@ -301,8 +304,54 @@ const char* paramName (ParamId id) noexcept
         case ParamId::flexibility:  return "flexibility";
         case ParamId::protect:      return "protect";
         case ParamId::fineTune:     return "fineTune";
+        case ParamId::levelAmount:  return "levelAmount";
     }
     return "unknown";
+}
+
+//==============================================================================
+namespace
+{
+    double gridValue (const std::vector<double>& v, double step, double at, double none) noexcept
+    {
+        if (v.empty() || ! (step > 0.0))
+            return none;
+        const double pos = at / step;
+        if (! (pos > 0.0))
+            return v.front();
+        if (pos >= (double) (v.size() - 1))
+            return v.back();
+        const auto i = (size_t) pos;
+        const double w = pos - (double) i;
+        return v[i] == v[i + 1] ? v[i] : v[i] * (1.0 - w) + v[i + 1] * w;
+    }
+}
+
+double ReferenceMoves::moveAt (double tau) const noexcept { return gridValue (move, step, tau, 0.0); }
+double ReferenceMoves::centsAt (double tau) const noexcept { return gridValue (cents, step, tau, 0.0); }
+double ReferenceMoves::gainAt (double tau) const noexcept { return gridValue (gain, step, tau, 1.0); }
+
+const char* ReferenceMoves::check() const noexcept
+{
+    if (! (step > 0.0) || ! std::isfinite (step))
+        return "the reference's edits: no time step";
+    if (cents.size() != move.size() || (! gain.empty() && gain.size() != move.size()))
+        return "the reference's edits: arrays of different lengths";
+    for (size_t j = 0; j < move.size(); ++j)
+        if (! std::isfinite (move[j]) || ! std::isfinite (cents[j]) || (j > 0 && ! (move[j] - move[j - 1] > -step)))
+            return "the reference's edits: a value that is not finite or a time map that runs backwards";
+    for (const double g : gain)
+        if (! (g >= 0.0 && g < std::numeric_limits<double>::infinity()))
+            return "the reference's edits: a gain that is not finite or below 0";
+    return nullptr;
+}
+
+double Plan::referenceOffsetAt (double t) const noexcept
+{
+    for (const auto& o : octaveShifts)
+        if (t < o.t1)
+            return t >= o.t0 ? referenceOffsetCents + o.cents : referenceOffsetCents;
+    return referenceOffsetCents;
 }
 
 //==============================================================================

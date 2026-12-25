@@ -496,7 +496,7 @@ size_t AutomaticLayers::memoryBytes() const noexcept
 {
     auto d = [] (const std::vector<double>& v) { return v.capacity() * sizeof (double); };
     auto b = [] (const auto& v) { return v.capacity() * sizeof (v[0]); };
-    return d (gFull) + d (slow) + d (fast) + d (wp) + d (c) + d (r) + b (rigid) + b (ok) + b (voicedT)
+    return d (level) + d (gFull) + d (slow) + d (fast) + d (wp) + d (c) + d (r) + b (rigid) + b (ok) + b (voicedT)
          + d (lo) + d (hi) + b (rigidStep) + b (stepClass) + d (energy) + b (classes) + sizeof (AutomaticLayers);
 }
 
@@ -510,6 +510,8 @@ bool AutomaticLayers::consistent() const noexcept
         if (v->size() != n)
             return false;
     if (lo.size() != m || hi.size() != m || rigidStep.size() != m || stepClass.size() != m)
+        return false;
+    if (! level.empty() && level.size() != n)
         return false;
     if (energy.size() != classes.size())
         return false;

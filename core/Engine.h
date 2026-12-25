@@ -69,7 +69,7 @@ const char* toString (Status) noexcept;
 enum class TakeState : uint8_t
 {
     ok = 0,                     // 'ok': corrected (as far as the strengths say)
-    referenceMismatch = 1,      // 'reference does not match': weighted matched share < kGateShare
+    referenceMismatch = 1,      // 'reference does not match': matched share < PlanConfig::gateShare (0 by default: never)
     referenceNotCovering = 2,   // 'reference does not cover the target': none of its sound on the reference's extent
     targetSilent = 3,           // 'target is silent': no sound at all
     targetTooShort = 4,         // 'target too short to match': referenceMismatch, shorter than kMinMatchSeconds, sound
@@ -86,7 +86,6 @@ enum class TakeState : uint8_t
 };
 const char* toString (TakeState) noexcept;      // the Python's strings ("reference does not match" ...)
 
-constexpr double kGateShare = 0.15;             // plan.PlanConfig.gate_share (DESIGN.md 5)
 constexpr double kMinMatchSeconds = 0.5;        // pipeline.MIN_MATCH_S
 constexpr double kNoisyBelowFloor = 0.25;       // pipeline.NOISY_BELOW_FLOOR (= align's noise warning threshold)
 
@@ -200,6 +199,8 @@ struct Params
     Flexibility flexibility = Flexibility::normal;
     bool protect = true;                // protect       자음·숨 보호
     double fineCents = 0.0;             // fineTune      미세 조율      -100..100 cents, on top of everything else
+    double levelAmount = 1.0;           // levelAmount   레벨 맞춤      0..1          how far the target's loudness follows the
+                                        //                              reference's (core/engine/LevelMatch.h)
 
     static constexpr double kMinMaxShiftMs = 20.0, kMaxMaxShiftMs = 500.0;
     static constexpr double kMaxTimingTolMs = 100.0, kMaxPitchTolCents = 50.0;
@@ -221,13 +222,13 @@ struct Params
 enum class ParamId : uint16_t
 {
     timingAmount = 1, pitchAmount = 2, link = 3, detail = 4, octave = 5, transpose = 6, matchMode = 7,
-    maxShift = 8, timingTol = 9, pitchTol = 10, flexibility = 11, protect = 12, fineTune = 13
+    maxShift = 8, timingTol = 9, pitchTol = 10, flexibility = 11, protect = 12, fineTune = 13, levelAmount = 14
 };
 
 constexpr ParamId kAllParamIds[] = { ParamId::timingAmount, ParamId::pitchAmount, ParamId::link, ParamId::detail,
                                      ParamId::octave, ParamId::transpose, ParamId::matchMode, ParamId::maxShift,
                                      ParamId::timingTol, ParamId::pitchTol, ParamId::flexibility, ParamId::protect,
-                                     ParamId::fineTune };
+                                     ParamId::fineTune, ParamId::levelAmount };
 
 /** The parameter as a double (enums and bools as their numeric value; maxShift / timingTol in ms). */
 double getParam (const Params&, ParamId) noexcept;
@@ -433,6 +434,44 @@ using edit::AttackRange;
 using edit::KeyCandidate;
 using edit::KeySuggestion;
 
+/** The reference as it plays after its own correction (the notes of the reference track edited by hand): what the targets are
+    matched to. On a grid of reference take time tau_j = j * step (0, step, ...): where the recording's sound at tau_j plays
+    now (tau_j + move[j]), how much higher it sounds (cents[j]) and how loud (gain[j], linear). The analysis and the
+    alignment stay those of the recording: a target's note keeps its partner when that note is edited. */
+struct ReferenceMoves
+{
+    double step = 0.001;
+    std::vector<double> move, cents;        // one length, finite
+    std::vector<double> gain;               // the same length, finite, >= 0; empty = 1 everywhere
+
+    bool empty() const noexcept { return move.empty(); }
+    /** Linear between the grid points, the first / last value outside. */
+    double moveAt (double tau) const noexcept;
+    double centsAt (double tau) const noexcept;
+    double gainAt (double tau) const noexcept;
+    /** Why this cannot be used (sizes, a value that is not finite, a time map that runs backwards), or nullptr. */
+    const char* check() const noexcept;
+    size_t memoryBytes() const noexcept { return (move.capacity() + cents.capacity() + gain.capacity()) * sizeof (double); }
+};
+
+struct Plan;
+/** One event of the reference track with its final plan (correct () of the event with Job::noReference and its edits). */
+struct EditedReference
+{
+    const Plan* plan = nullptr;
+    double start = 0.0;                     // where the event's take begins, seconds of the reference take
+};
+/** Their plans as one curve over the reference take of this length (a later event wins where two overlap); null when none of
+    them changes anything. */
+std::shared_ptr<const ReferenceMoves> makeReferenceMoves (const std::vector<EditedReference>& events, double seconds);
+
+/** Over [t0, t1) of target time the target sings in another octave than the rest of the take: 'cents' (a multiple of 1200) is
+    added to Plan::referenceOffsetCents there. */
+struct OctaveShift
+{
+    double t0 = 0.0, t1 = 0.0, cents = 0.0;
+};
+
 /** What render() does to the target, on a step-second grid of target input time (common.Plan, made by
     plan.build_plan). outTime[k]: where the target content at input time k*step is placed in the output (strictly
     increasing). shiftCents[k]: pitch shift applied there (0 = none; float64, as the planner computes it and the
@@ -448,13 +487,26 @@ struct Plan
         transpose, on the tracks before the octave folds (the aligner's octave offset when fewer than 20 points are
         trusted; octave 'keep': transpose only). makeCurves draws the reference with it. */
     double referenceOffsetCents = 0.0;
+    /** The stretches of the target sung in another octave than the rest (sorted, disjoint; usually none). */
+    std::vector<OctaveShift> octaveShifts;
+    /** referenceOffsetCents and the octave of the stretch t lies in. */
+    double referenceOffsetAt (double t) const noexcept;
+    /** The share (0..1) of the compared voiced sound the target sings an octave or more below / above the reference; NaN =
+        not computed. */
+    double octaveBelowShare = std::numeric_limits<double>::quiet_NaN();
+    double octaveAboveShare = std::numeric_limits<double>::quiet_NaN();
+    /** The reference's own edits this plan follows (Job::referenceMoves; null = none): the curves and the ghosts show them. */
+    std::shared_ptr<const ReferenceMoves> referenceMoves;
+    /** The automatic level match: the take's median gain in dB (0 = none). The curve itself is in gainLin and the layers. */
+    double levelDb = 0.0;
 
     // ---- take-level results (plan.build_plan's debug)
     /** state (plan.build_plan: ok, referenceMismatch, referenceNotCovering or targetSilent). Not ok: the plan is the
         identity (outTime = t, no shift). */
     TakeState state = TakeState::ok;
-    /** debug['matched_share']: sum over the phrases of W(confidence) x covered sound / covered sound, 0..1 (the gate
-        compares it with kGateShare); NaN = not computed (an empty Plan). */
+    /** How sure the match is, 0..1: the covered sound's mean of smoothstep ((phrase confidence - 0.4) / 0.3)
+        (PlanDebug::agreement; plan.py's matched_share while the confidence weighted the correction). For the display alone:
+        since 1.1.0 every phrase is corrected in full whatever it says. NaN = not computed (an empty Plan). */
     double matchedShare = std::numeric_limits<double>::quiet_NaN();
     /** debug['covered_share']: the share of the target's sound frames that lie on the reference's extent (the
         ReferenceExtent plan () was given; the reference take's own extent when it is empty); 0 for a take without
@@ -480,8 +532,8 @@ struct Plan
         otherwise (plan () never makes them); applyEdits keeps them in the final plan. Shared, read only; about 70 bytes
         per grid point (21 MB for 5 minutes). */
     std::shared_ptr<const AutomaticLayers> layers;
-    /** The notes' gain and mute edits per grid point, linear (1 = unchanged, 0 = muted; empty = none, the default):
-        edit::EditResult::gainLin. render () multiplies output sample q with it at the content's input time
+    /** The gain per grid point, linear (1 = unchanged, 0 = muted; empty = none): the automatic level match
+        (AutomaticLayers::level, Params::levelAmount) times the notes' gain and mute edits, edit::EditResult::gainLin. render () multiplies output sample q with it at the content's input time
         u^-1 (q / sr) (edit::applyGain, DESIGN_edit.md 7.7: no render change). Linear, not dB (a muted note is -inf dB). */
     std::vector<double> gainLin;
     /** (P2 F2) The notes' formant shift per grid point, cents (0 = none; EMPTY = no formant edit, the default):
@@ -767,6 +819,9 @@ struct Job
     /** Where the reference has material, in target time (pipeline.correct's ref_events, see ReferenceExtent; empty = the
         reference take is one event): passed to align () and plan (). */
     ReferenceExtent referenceExtent;
+    /** The reference's own edits (null = none): 'reference' is the recording, this what the notes of the reference track
+        were moved by. The target follows them. */
+    std::shared_ptr<const ReferenceMoves> referenceMoves;
     /** pipeline.correct's hold_edges: the sound may not leave the take at its start / end. Where the time map would move
         content past such an edge, it starts (ends) exactly there and catches up inside the take
         (Plan::headHeldSeconds). For every edge beyond which no other corrected event goes on with the same recording. */
@@ -812,6 +867,9 @@ struct Job
         layers, correct () prepares it for this take (edit::prepareWorkspace, ~15 ms per 5 minutes), so the region
         jobs that get it next (RegionJob::workspace) compose warm. Null: a temporary one. */
     EditWorkspace* workspace = nullptr;
+    /** Stop after the plan (with its edits): no audio, no curves, no references. For an edited event of the reference track,
+        whose plan is what the targets follow (makeReferenceMoves). */
+    bool planOnly = false;
 };
 
 struct JobResult

@@ -61,6 +61,10 @@ public:
     uint32_t previewSerial = 0;                            // the preview's EditCommand::serial
     uint64_t revisionCounter = 0;                          // edits->stored.revision of the newest change
     bool editsNotified = false;                            // the unreadable-edits notice was shown (once)
+    // the mix of the track it is on, as the song stores it (a track's mix lives on each of its modifications; the track's,
+    // NazoriDocumentController::trackMixes, decides). Message thread
+    TrackMix mix;
+    bool mixRestored = false;                              // it came from an archive just now
     /** The edits the jobs render: the preview while a drag runs, else the committed ones. */
     const ModificationEdits& effectiveEdits() const noexcept { return preview != nullptr ? *preview : *edits; }
 };
@@ -88,7 +92,8 @@ struct TrackInfo
     bool sharedEvents = false;          // an event of this track shares its audio modification with a track whose
                                         // role differs (Ctrl-drag copies in Studio One): one stored role for both
     int numRegions = 0;
-    JobState state = JobState::idle;    // the least finished state over the track's target regions
+    JobState state = JobState::idle;    // the least finished state over the track's target regions; the reference's: a problem
+                                        // of reading its audio, or of an event with edits
     float progress = 0.0f;              // mean over the track's target regions, 0..1
     // the engine's take-level results of the track's finished target events (JobResult::state, Plan::matchedShare)
     int doneRegions = 0;                // target events whose correction for the current inputs is finished
@@ -114,6 +119,10 @@ struct TrackInfo
     // events are corrected by hand only (state noReference: the row says "기준 없음 · 수동 편집만")
     int editedNotes = 0;
     bool manualOnly = false;
+    TrackMix mix;                       // the track's own share of the strengths
+    float levelDb = 0.0f;               // the level match's gain of the finished events (sound-weighted mean, dB)
+    // Plan::octaveBelowShare / octaveAboveShare of the finished events (weighted by their sound; NaN: not known)
+    float octaveBelowShare = std::numeric_limits<float>::quiet_NaN(), octaveAboveShare = std::numeric_limits<float>::quiet_NaN();
 };
 
 /** Where the host plays: told by the renderers with every real-time block (audio threads; Studio One goes on calling them
@@ -212,6 +221,11 @@ public:
     /** The corrected render the editor draws for this track: of 'preferred' when it is an active event of the track
         (the event selected in the host; only compared, never dereferenced, so a deleted one is harmless), else of
         the first of its events with a current render (nullptr if none yet). */
+    /** A track's own share of the pitch, timing and level correction (TrackMix: 0 .. 1 of the document's strengths). One undo
+        step per change; the steps of one drag (the same gesture, not 0) are one. */
+    TrackMix getTrackMix (const juce::ARARegionSequence*) const;
+    void setTrackMix (juce::ARARegionSequence*, const TrackMix&, const juce::String& label = {}, int gesture = 0);
+
     std::shared_ptr<const CorrectedRender> getDisplayRender (juce::ARARegionSequence*,
                                                              const juce::ARAPlaybackRegion* preferred = nullptr);
     void addClient (DocumentClient*);
@@ -415,6 +429,8 @@ private:
     std::shared_ptr<const RoleTable> currentRoles() const;
     bool isEstablished() const;
     uint64_t maxRoleEpoch() const;
+    void propagateMixes (RoleTable&);
+    uint64_t maxMixEpoch() const;
 
     std::shared_ptr<DocShared> doc = std::make_shared<DocShared>();
     EditGate editGate;
@@ -448,6 +464,11 @@ private:
     mutable std::mutex rolesMutex;
     std::shared_ptr<const RoleTable> roles;  // the resolved roles (bounce threads read it under rolesMutex)
     const juce::ARARegionSequence* lastReference = nullptr;   // message thread: breaks ties between claims
+    /** Every track's mix while the document is open (ARA keeps nothing per track, and names no track the same after a reload:
+        its modifications store it). The id names the track in the edit history. Message thread. */
+    struct TrackMixEntry { uint64_t id = 0; TrackMix mix; };
+    std::map<const juce::ARARegionSequence*, TrackMixEntry> trackMixes;
+    uint64_t lastTrackId = 0;
 
     std::atomic<double> lastNonRealtimeMs { -1.0e12 };       // bounce tracking (noteRenderBlockStart / End)
     std::atomic<int> nonRealtimeBlocks { 0 };
@@ -470,6 +491,9 @@ private:
         std::vector<Change> changes;
         // or the settings the user changed (changeParams), before and after; undo sets those that differ, no others
         std::shared_ptr<const std::pair<Params, Params>> params;
+        // or a track's mix (setTrackMix; TrackMixEntry::id)
+        uint64_t mixTrack = 0;
+        TrackMix mixBefore, mixAfter;
         int gesture = 0;
         size_t bytes = 0;
     };

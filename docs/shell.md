@@ -88,13 +88,17 @@ document the plug-in was written from; it is not part of this repository.)
   click on a track whose only event is shared with another still makes it the reference. After resolving, the
   unshared events of a track with a chosen role store that role (moved events take their new track's role, new events
   inherit it; the host is told).
+- **A track's mix** (`TrackMix`, core/Archive.h): the shares of the three strengths a track takes, from the bars on its row.
+  Like the role it is stored on every modification of the track (blob "NZMX", with an epoch: the latest choice wins, an event
+  moved onto the track takes the track's), and `buildCorrectSpec` multiplies it into the event's parameters
+  (`TrackMix::applyTo`). A change is a step of the edit history; one drag of a bar is one step.
 - **Host communication**: a 30 Hz message-thread timer sends `notifyContentChanged` for regions with new renders
   (samples affected; also when head/tail change), for modifications whose stored state the plug-in changed (role
   edits, inherited roles, parameters, pasted states that now differ), and the merged analysis progress of each source
   (`notifyAnalysisProgressStarted/Updated/Completed`, balanced, ascending).
 - **Persistence**: `doStoreObjectsToStream` writes one record per modification the filter names, with the analyses
   of its target events (the event's take and the reference window it was aligned to; about 1.7 KB per second of
-  target, 507 KiB for a 5-minute take; none for reference events; while an event is still being worked on, the
+  target, 507 KiB for a 5-minute take; none for reference events without edits; while an event is still being worked on, the
   analyses the song had); `doRestoreObjectsFromStream` maps archived IDs through the filter, sends no notifications,
   makes the analyses available by the content hash of their takes (a job validates them against the audio it read:
   changed audio is analysed again), and refuses corrupt or newer data (everything keeps its defaults). New analyses

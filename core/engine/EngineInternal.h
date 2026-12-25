@@ -74,8 +74,12 @@ Status segment (const AnalysisData& d, const std::vector<OctaveSpan>& spans, con
 Status ghosts (const AnalysisData& reference, const std::vector<OctaveSpan>& referenceSpans, double offsetSeconds,
                double kCents, std::vector<GhostNote>& out, std::string* error);
 
-/** The composition of the edits onto a plan with layers (edit::applyEdits): outTime, shiftCents, gainLin and the four
-    edge fields of 'plan' replaced; report (null = not wanted) set. Empty edits: nothing changes (the report is reset).
+/** The ghosts as the plan compares them: moved by the reference's own edits (Plan::referenceMoves) and into the octave the
+    target sings that stretch in (Plan::octaveShifts). */
+void moveGhosts (const Plan& plan, const Alignment& alignment, std::vector<GhostNote>& ghosts);
+
+/** The composition of the edits onto a plan with layers (edit::applyEdits): outTime, shiftCents, gainLin (the notes' gains
+    times the layers' level match) and the four edge fields of 'plan' replaced; report (null = not wanted) set. Empty edits: nothing changes (the report is reset).
     automaticView: the plan's outTime / shiftCents are the automatic plan (as the planner made them), so u^A / shift^A
     are copied from them where the strengths are the knobs (edit::AutomaticPlanView; the same values bit for bit).
     invalidArgument without layers, with layers of another grid, or edits that do not pass edit::checkEdits. */
@@ -83,7 +87,7 @@ Status compose (const TakeEdits& edits, const NoteList& notes, Plan& plan, EditR
                 bool automaticView, std::string* error);
 
 /** The plan's arrays set to its layers' automatic plan (the knobs' strengths, no pins: edit.automatic_map /
-    automatic_shift), no gain curve, the edge fields from that map: what plan () made, for a region job whose edits
+    automatic_shift), the gain curve of the level match alone, the edge fields from that map: what plan () made, for a region job whose edits
     became empty. invalidArgument without consistent layers. */
 Status automaticPlan (Plan& plan, std::string* error);
 

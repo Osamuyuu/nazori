@@ -69,8 +69,10 @@ Hash64& Hash64::add (const Params& p) noexcept
 {
     const Params c = p.clamped();
     for (auto id : kAllParamIds)
-        // (the link switch is UI behaviour, it changes no audio; the fine tuning, added later, counts only when it is set)
-        if (id != ParamId::link && ! (id == ParamId::fineTune && c.fineCents == 0.0))
+        // (the link switch is UI behaviour, it changes no audio; the fine tuning and the level match, added later, count
+        // only when they are not at their defaults)
+        if (id != ParamId::link && ! (id == ParamId::fineTune && c.fineCents == 0.0)
+            && ! (id == ParamId::levelAmount && c.levelAmount == 1.0))
             add (getParam (c, id));
     return *this;
 }
@@ -202,6 +204,11 @@ namespace
         w.u32 ((uint32_t) scaleSize);
         if (scaleSize > 0)
             w.raw (e.state.scaleBlob.data(), scaleSize);
+        // the track's own share of the correction
+        const size_t mixSize = e.state.mixBlob.size() > kMaxIdBytes ? 0 : e.state.mixBlob.size();
+        w.u32 ((uint32_t) mixSize);
+        if (mixSize > 0)
+            w.raw (e.state.mixBlob.data(), mixSize);
         return std::move (w.bytes);
     }
 
@@ -246,6 +253,11 @@ namespace
             if (r.remaining() >= 4 && ! r.blob (e.state.scaleBlob, kMaxIdBytes))
             {
                 error = "record: scale";
+                return false;
+            }
+            if (r.remaining() >= 4 && ! r.blob (e.state.mixBlob, kMaxIdBytes))
+            {
+                error = "record: track mix";
                 return false;
             }
         }
@@ -410,6 +422,56 @@ bool readNoteGridScale (const uint8_t* data, size_t size, NoteGridScale& out) no
     if (version != 1 || s.type > 11 || s.key > 11 || ! std::isfinite (s.tuningCents) || std::abs (s.tuningCents) > 50.0)
         return false;
     out = s;
+    return true;
+}
+
+TrackMix TrackMix::clamped() const noexcept
+{
+    auto share = [] (double x) { return std::isfinite (x) ? std::min (1.0, std::max (0.0, x)) : 1.0; };
+    return { share (pitch), share (timing), share (level), epoch };
+}
+
+Params TrackMix::applyTo (Params p) const noexcept
+{
+    const TrackMix m = clamped();
+    p.pitchAmount *= m.pitch;
+    p.timingAmount *= m.timing;
+    p.levelAmount *= m.level;
+    return p;
+}
+
+std::vector<uint8_t> writeTrackMix (const TrackMix& m)
+{
+    if (m.epoch == 0 && m.isFull())
+        return {};
+    Writer w;
+    w.raw ("NZMX", 4);
+    w.u32 (1);
+    w.f64 (m.pitch);
+    w.f64 (m.timing);
+    w.f64 (m.level);
+    w.u64 (m.epoch);
+    return std::move (w.bytes);
+}
+
+bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out) noexcept
+{
+    out = TrackMix();
+    if (size == 0)
+        return true;
+    if (data == nullptr || size != 40 || std::memcmp (data, "NZMX", 4) != 0)
+        return false;
+    Reader r (data + 4, size - 4);
+    uint32_t version = 0;
+    TrackMix m;
+    r.u32 (version);
+    r.f64 (m.pitch);
+    r.f64 (m.timing);
+    r.f64 (m.level);
+    r.u64 (m.epoch);
+    if (version != 1 || m != m.clamped())           // (a share that is not a number differs from itself)
+        return false;
+    out = m;
     return true;
 }
 

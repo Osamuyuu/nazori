@@ -4,11 +4,16 @@ name: verify-mac-install
 # plug-ins in place, no quarantine flag (so Gatekeeper will not block them), signatures valid, auval passes.
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'the machine: macos-15-intel, macos-26 (Apple Silicon)'
+        type: string
+        default: macos-15-intel
   workflow_call:   # from build.yml, right after it has published a release
 
 jobs:
   install:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

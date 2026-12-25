@@ -31,6 +31,7 @@
 //                               9.1 step 7): a take references bundle (below), empty = none
 //     u32  scaleSize + bytes    (optional, the note editor P2, DESIGN_edit.md 2.3 F5) the key / scale of the note grid of
 //                               the modification's track (NoteGridScale, below), empty = none set
+//     u32  mixSize + bytes      (optional, 1.1) the track's own share of the correction (TrackMix, below), empty = all of it
 //
 // Parsing is strictly bounds-checked. Corrupt, truncated or future-version data yields no entries (= defaults) and a
 // reason, never a crash and never a partially applied archive.
@@ -103,6 +104,29 @@ std::vector<uint8_t> writeNoteGridScale (const NoteGridScale&);
 /** Strictly bounds-checked; an empty input is "never set" (true). False (out default) on any problem. */
 bool readNoteGridScale (const uint8_t* data, size_t size, NoteGridScale& out) noexcept;
 
+/** How much of each automatic correction a track takes: shares (0 .. 1) of the document's strengths. A track's mix lives on
+    every modification of the track, as its role does. Blob: "NZMX" | u32 version 1 | f64 pitch | f64 timing | f64 level |
+    u64 epoch (40 bytes). */
+struct TrackMix
+{
+    double pitch = 1.0, timing = 1.0, level = 1.0;
+    uint64_t epoch = 0;                 // when it was set (larger = later); 0 = never
+
+    bool sameMix (const TrackMix& o) const noexcept { return pitch == o.pitch && timing == o.timing && level == o.level; }
+    bool isFull() const noexcept { return sameMix (TrackMix()); }
+    /** Every share inside 0 .. 1; one that is not finite is 1. */
+    TrackMix clamped() const noexcept;
+    /** The document's parameters as this track takes them. */
+    Params applyTo (Params) const noexcept;
+    bool operator== (const TrackMix& o) const noexcept { return sameMix (o) && epoch == o.epoch; }
+    bool operator!= (const TrackMix& o) const noexcept { return ! operator== (o); }
+};
+
+/** The mix blob (empty when never set: epoch 0 and every share 1). */
+std::vector<uint8_t> writeTrackMix (const TrackMix&);
+/** Strictly bounds-checked; an empty input is "never set" (true). False (out default) on any problem. */
+bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out) noexcept;
+
 struct ModificationState
 {
     Role role = Role::automatic;
@@ -114,12 +138,13 @@ struct ModificationState
     std::vector<uint8_t> editsBlob;     // the manual edits (see the top of this file); empty = none
     std::vector<uint8_t> refsBlob;      // the take references bundle; empty = none
     std::vector<uint8_t> scaleBlob;     // (P2) the track's key / scale (writeNoteGridScale); empty = none
+    std::vector<uint8_t> mixBlob;       // the track's own share of the correction (writeTrackMix); empty = all of it
 
     bool operator== (const ModificationState& o) const noexcept
     {
         return role == o.role && params == o.params && referenceSourceId == o.referenceSourceId && analysisBlob == o.analysisBlob
             && roleEpoch == o.roleEpoch && documentId == o.documentId && editsBlob == o.editsBlob && refsBlob == o.refsBlob
-            && scaleBlob == o.scaleBlob;
+            && scaleBlob == o.scaleBlob && mixBlob == o.mixBlob;
     }
 };
 

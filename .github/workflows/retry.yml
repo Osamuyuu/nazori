@@ -1,0 +1,44 @@
+name: retry
+
+# GitHub has too few Macs for its free machines at times: a Mac job that gets none within 15 minutes is cancelled ("The job was not
+# acquired by Runner of type hosted even after multiple attempts"). This starts the lost jobs of a build again, up to 45 times
+# (about a day and a half). A build that failed for any other reason, or was cancelled by hand, stays as it is.
+on:
+  workflow_run:
+    workflows: [ build ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+
+jobs:
+  again:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 45 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+      TRY: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Only jobs that never got a machine are missing?
+        id: look
+        run: |
+          gh api "$RUN/jobs?per_page=100" > jobs.json
+          python3 - <<'PY'
+          import json, os
+          jobs = json.load(open("jobs.json"))["jobs"]
+          for j in jobs: print(j["name"], j["conclusion"], len(j["steps"]), "steps")
+          bad = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+          lost = [j for j in bad if j["conclusion"] == "cancelled" and not j["steps"]]
+          published = any(j["name"] == "release" and j["conclusion"] == "success" for j in jobs)
+          again = bool(lost) and len(lost) == len(bad) and not (published and any(not j["name"].startswith("verify") for j in lost))
+          print("start again:", again)
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"again={str(again).lower()}\n")
+          PY
+
+      - name: Start them again
+        if: steps.look.outputs.again == 'true'
+        run: |
+          if [ "$TRY" -ge 12 ]; then sleep 1200; fi
+          gh api -X POST "$RUN/rerun-failed-jobs"

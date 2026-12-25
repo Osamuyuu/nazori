@@ -705,6 +705,94 @@ double octaveOffset (double intervalC, double borderC) noexcept
     return intervalC >= 0.0 ? 1200.0 * n : 0.0 - 1200.0 * n;
 }
 
+std::vector<OctaveStretch> octaveStretches (const std::vector<double>& c, const std::vector<double>& r0, double Km,
+                                            const std::vector<double>& foldT, const std::vector<double>& foldR,
+                                            const Mask& both, double stepS)
+{
+    constexpr int kStates = 5, kHome = 2;                                // -2400, -1200, 0, 1200, 2400
+    constexpr double kAwayC = 600.0, kChangeC = 600.0, kChangeS = 0.150, kPauseS = 0.100, kPauseShare = 1.0 / 3.0;
+    constexpr double kLeastS = 0.200;                                    // compared sound a stretch needs, per octave away
+    std::vector<OctaveStretch> out;
+    const int64_t n = (int64_t) both.size(), dec = std::max<int64_t> (1, iround (0.010 / stepS));
+    const bool folds = ! foldT.empty() || ! foldR.empty();
+    // most takes sing in one octave: nothing to do where no point is nearer to another one
+    bool any = false;
+    std::vector<int64_t> at;
+    for (int64_t k = 0; k < n; k += dec)
+        if (both[(size_t) k])
+        {
+            at.push_back (k);
+            any = any || std::fabs (r0[(size_t) k] + Km - c[(size_t) k]) > kAwayC;
+        }
+    if (! any)
+        return out;
+    const size_t m = at.size();
+    const double change = kChangeC * kChangeS / ((double) dec * stepS);  // in points of 10 ms
+    std::vector<int8_t> from (m * (size_t) kStates);
+    double cost[kStates], next[kStates];
+    for (size_t i = 0; i < m; ++i)
+    {
+        const auto k = (size_t) at[i];
+        const double e0 = r0[k] + Km - c[k];
+        const double ft = foldT.empty() ? 0.0 : foldT[k], fr = foldR.empty() ? 0.0 : foldR[k];
+        double price = change;
+        if (i > 0)
+        {
+            const double gap = (double) (at[i] - at[i - 1] - dec) * stepS;
+            price *= 1.0 - (1.0 - kPauseShare) * pyMin (pyMax (gap / kPauseS, 0.0), 1.0);
+        }
+        int best = 0;
+        for (int s = 1; s < kStates; ++s)
+            if (i > 0 && cost[s] < cost[best])
+                best = s;
+        for (int s = 0; s < kStates; ++s)
+        {
+            const double add = 1200.0 * (double) (s - kHome);
+            double off = std::fabs (e0 + add);
+            if (folds)
+                for (const double f : { -ft, fr, fr - ft })
+                    off = pyMin (off, std::fabs (e0 + add + f));
+            const double here = off + kAwayC * (double) std::abs (s - kHome);
+            if (i == 0)
+            {
+                next[s] = here;
+                from[(size_t) s] = (int8_t) s;
+                continue;
+            }
+            const bool stay = cost[s] <= cost[best] + price;
+            next[s] = here + (stay ? cost[s] : cost[best] + price);
+            from[i * (size_t) kStates + (size_t) s] = (int8_t) (stay ? s : best);
+        }
+        std::copy (next, next + kStates, cost);
+    }
+    int s = kHome;
+    for (int q = 0; q < kStates; ++q)
+        if (cost[q] < cost[s])
+            s = q;
+    std::vector<int8_t> path (m);
+    for (size_t i = m; i-- > 0;)
+    {
+        path[i] = (int8_t) s;
+        s = from[i * (size_t) kStates + (size_t) s];
+    }
+    for (size_t i = 0; i < m;)                                           // the borders halfway between two points
+    {
+        size_t j = i;
+        while (j < m && path[j] == path[i])
+            ++j;
+        if (path[i] != kHome && (double) (j - i) * (double) dec * stepS >= kLeastS * (double) std::abs (path[i] - kHome))
+        {
+            OctaveStretch o;
+            o.g0 = i == 0 ? 0 : (at[i - 1] + at[i]) / 2 + 1;
+            o.g1 = j == m ? n : (at[j - 1] + at[j]) / 2 + 1;
+            o.cents = 1200.0 * (double) (path[i] - kHome);
+            out.push_back (o);
+        }
+        i = j;
+    }
+    return out;
+}
+
 // mirrors plan.drop_isolated (lengths in frames, as doubles: the Python's integers have no limit)
 bool dropIsolated (const F0Input& f0, std::vector<double>& out)
 {

@@ -411,8 +411,6 @@ juce::String editBanner (const EditView& e)
                    + ko (u8" — 분석이 끝나면 편집할 수 있습니다");
         case EditMode::unavailable:
             return e.message.isNotEmpty() ? e.message : ko (u8"이 이벤트는 편집할 수 없습니다");
-        case EditMode::reference:
-            return ko (u8"기준 트랙은 편집하지 않습니다 — 기준 음을 점선으로만 보여 줍니다");
         case EditMode::readOnly:
             return ko (u8"읽기 전용 — 새 버전의 Nazori에서 만든 편집입니다");
         case EditMode::editable:
@@ -450,6 +448,8 @@ juce::String editBanner (const EditView& e)
         t.tailLostSeconds = e.tailLostSeconds;
         return lostText (t, false) + ko (u8" — 이벤트 밖으로 밀린 소리는 재생되지 않습니다");
     }
+    if (e.ofReference)
+        return ko (u8"기준 트랙 — 여기서 고친 음을 다른 트랙이 따라갑니다");
     return {};
 }
 
@@ -461,7 +461,6 @@ juce::String editBannerHint (const EditView& e)
             return e.message.isNotEmpty() ? e.message + ko (u8" — Studio One이 이 이벤트의 오디오를 넘겨주면 분석을 시작합니다")
                                           : ko (u8"분석 중 — 음을 찾는 중입니다. 끝나면 음이 나오고 도구를 쓸 수 있습니다");
         case EditMode::unavailable: return editBanner (e);
-        case EditMode::reference:   return ko (u8"기준 트랙 — 다른 트랙이 따라가는 기준이라 바꾸지 않습니다. 보정 대상 트랙의 이벤트를 고르세요");
         case EditMode::readOnly:    return ko (u8"읽기 전용 — 더 새 버전에서 만든 편집이라 이 버전은 그대로 두고 저장합니다. 새 버전으로 열면 편집됩니다");
         case EditMode::editable:    break;
     }
@@ -482,6 +481,8 @@ juce::String editBannerHint (const EditView& e)
     TrackView t;
     t.headLostSeconds = e.headLostSeconds;
     t.tailLostSeconds = e.tailLostSeconds;
+    if (e.ofReference && ! hasLostContent (t))
+        return ko (u8"기준 트랙 — 음높이·박자·크기를 고치면 보정 대상 트랙이 바뀐 음에 맞춰 자동으로 다시 보정됩니다. 고치지 않은 음은 녹음 그대로 재생됩니다");
     return lostHint (t);
 }
 
@@ -719,7 +720,6 @@ juce::String NoteEditorView::refusal() const
         case EditMode::editable:    return {};
         case EditMode::analysing:   return ko (u8"분석이 끝나면 편집할 수 있습니다");
         case EditMode::readOnly:    return ko (u8"읽기 전용 — 새 버전의 Nazori에서 만든 편집이라 바꿀 수 없습니다");
-        case EditMode::reference:   return ko (u8"기준 트랙은 편집하지 않습니다 — 보정 대상 트랙의 이벤트를 고르세요");
         case EditMode::unavailable: return base->message.isNotEmpty() ? base->message : ko (u8"이 이벤트는 편집할 수 없습니다");
     }
     return {};
@@ -3348,7 +3348,7 @@ juce::String NoteEditorView::hoverHintAt (juce::Point<float> p) const
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" — 음소거됨 (재생되지 않음). 볼륨 도구로 두 번 클릭하면 다시 들립니다");
             if (isDoubtful (n))
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
-                       + ko (u8") — 기준과 맞는지 확실하지 않아 음정 보정을 ") + juce::String (juce::roundToInt (100.0 * n.autoWeight))
+                       + ko (u8") — 이 구절에는 기준 트랙의 소리가 적어 음정 보정을 ") + juce::String (juce::roundToInt (100.0 * n.autoWeight))
                        + ko (u8" %만 했습니다. 맞는 음이면 [기준에 맞추기]");
             return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
                    + ko (u8") — 진한 선: 보정된 음높이, 회색 선: 녹음 그대로, 빗금: 자음·숨 (음높이를 바꾸지 않음)");
@@ -3558,11 +3558,8 @@ void NoteEditorView::paint (juce::Graphics& g)
         empty = ko (u8"분석이 끝나면 음이 나옵니다");
     else if (e->mode == EditMode::unavailable)
         empty = ko (u8"편집할 음이 없습니다");
-    else if (e->mode != EditMode::reference && e->notes.empty())
+    else if (e->notes.empty())
         empty = ko (u8"이 이벤트에서 찾은 음이 없습니다");
-    else if (e->mode == EditMode::reference && e->ghosts.empty())
-        empty = e->ghostsPending ? ko (u8"기준 음을 찾는 중 ") + progressText (e->progress)
-                : e->message.isNotEmpty() ? e->message : ko (u8"기준 이벤트에서 찾은 음이 없습니다");
     if (empty.isNotEmpty())
     {
         const auto f = uiFont (15.0f);
@@ -4604,8 +4601,6 @@ void NoteInspector::refreshValues()
         empty = ko (u8"편집할 이벤트가 없습니다");
     else if (e->mode == EditMode::analysing)
         empty = ko (u8"분석 중입니다");
-    else if (e->mode == EditMode::reference)
-        empty = ko (u8"기준 트랙은 편집 안 함");
     else if (e->mode == EditMode::unavailable)
         empty = ko (u8"편집할 수 없습니다");
     else if (e->notes.empty())
@@ -4626,8 +4621,8 @@ void NoteInspector::refreshValues()
         comp->setVisible (have && page == 1);
     resetButton.setVisible (have);
     resetMenuButton.setVisible (have);
-    const bool gated = e != nullptr && (e->takeState != TakeState::ok || e->noReference);
-    // ... and notes that got less of it, the alignment being unsure there
+    const bool gated = e != nullptr && (e->takeState != TakeState::ok || e->noReference || e->ofReference);
+    // ... and notes that got less of it, the reference having little sound there
     int doubtful = 0;
     double least = 1.0;
     if (have && ! gated)
@@ -4640,17 +4635,20 @@ void NoteInspector::refreshValues()
     gatedNote.setVisible (have && (gated || doubtful > 0) && page == 0);
     if (doubtful > 0)
     {
-        gatedNote.setText (doubtful == 1 ? ko (u8"불확실: 자동 보정 ") + juce::String (juce::roundToInt (100.0 * least)) + ko (u8" %만")
-                                         : ko (u8"불확실한 음 ") + juce::String (doubtful) + ko (u8"개: 덜 보정함"),
+        gatedNote.setText (doubtful == 1 ? ko (u8"기준 소리 적음: 보정 ") + juce::String (juce::roundToInt (100.0 * least)) + ko (u8" %")
+                                         : ko (u8"기준 소리 적은 음 ") + juce::String (doubtful) + ko (u8"개: 덜 보정"),
                            juce::dontSendNotification);
-        setHint (gatedNote, ko (u8"불확실한 음 — 기준과 맞는지 확실하지 않아 음정 보정을 덜 했습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
+        setHint (gatedNote, ko (u8"기준 소리 적음 — 이 구절에는 기준 트랙의 소리가 절반도 없어 음정 보정을 덜 했습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
     }
     if (gated)
     {
         // per-note strengths act on the automatic layer: with none (DESIGN_edit 3.4, 3.5) they change nothing
-        gatedNote.setText (e->noReference ? ko (u8"기준 없음: 강도 효과 없음") : ko (u8"자동 보정 꺼짐: 강도 효과 없음"),
+        gatedNote.setText (e->ofReference ? ko (u8"기준 트랙: 강도 효과 없음")
+                           : e->noReference ? ko (u8"기준 없음: 강도 효과 없음") : ko (u8"자동 보정 꺼짐: 강도 효과 없음"),
                            juce::dontSendNotification);
-        setHint (gatedNote, e->noReference
+        setHint (gatedNote, e->ofReference
+                                ? ko (u8"기준 트랙 — 따라갈 기준이 없어 음마다의 강도는 소리를 바꾸지 않습니다. 음높이·박자·길이와 고급의 값은 적용됩니다")
+                            : e->noReference
                                 ? ko (u8"기준 없음 — 이 이벤트 밑에 기준이 없어 자동 보정이 없으므로 음마다의 강도는 소리를 바꾸지 않습니다")
                                 : ko (u8"자동 보정이 꺼진 이벤트 — 기준과 맞지 않아 자동 보정이 없으므로 음마다의 강도는 소리를 바꾸지 않습니다"));
     }
@@ -5640,6 +5638,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
     v->length = end;
     v->mode = anyEditable ? EditMode::editable : events.front()->mode;
     v->message = events.front()->message;           // (shown with no note in the whole track)
+    v->ofReference = events.front()->ofReference;
     v->progress = 1.0f;
     auto& cv = v->curves;
     cv.start = 0.0;
@@ -5661,11 +5660,6 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
         {
             v->offBySeconds = e->offBySeconds;      // (the banner is about the shown event)
             v->reachSeconds = e->reachSeconds;
-        }
-        if (e->ghostsPending)
-        {
-            v->ghostsPending = true;
-            v->progress = juce::jmin (v->progress, e->progress);
         }
         v->previewSerial = juce::jmax (v->previewSerial, e->previewSerial);
         for (int i = 0; i < (int) e->notes.size(); ++i)
@@ -6384,7 +6378,8 @@ void ScaleChooser::refreshFromModel()
     juce::String text;
     if (e != nullptr && e->suggesting)
         text = ko (u8"기준 음에서 찾는 중…");
-    const bool canAsk = e != nullptr && ! e->noReference && ! e->ghosts.empty();
+    // (the reference's own notes: its key is what is asked for)
+    const bool canAsk = e != nullptr && ! e->noReference && (e->ofReference ? ! e->notes.empty() : ! e->ghosts.empty());
     suggestButton.setEnabled (canAsk && ! (e != nullptr && e->suggesting));
     if (! canAsk && text.isEmpty())
         text = ko (u8"기준 음이 없어 찾을 수 없습니다");

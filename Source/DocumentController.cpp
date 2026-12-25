@@ -299,6 +299,25 @@ namespace
         return h.add (std::string ("edited")).add (baseHash).add (editsHash).get();
     }
 
+    /** The key of a take's analysis (AnalysisCache): the same with a reference, without one, and as an event of the reference. */
+    uint64_t takeKey (uint64_t contentId, int64_t a, int64_t b, double F)
+    {
+        Hash64 h;
+        return h.add (std::string ("target")).add (std::string (activeEngine().version())).add (contentId).add (a).add (b).add (F).get();
+    }
+
+    /** The parameters of an event that is corrected by hand only: the strengths of the automatic correction change nothing
+        there, so moving them makes nothing again (nor every target that follows an edited event of the reference). */
+    Params manualParams (Params p) noexcept
+    {
+        const Params d;
+        p.timingAmount = d.timingAmount;
+        p.pitchAmount = d.pitchAmount;
+        p.levelAmount = d.levelAmount;
+        p.link = d.link;
+        return p;
+    }
+
     /** The key of a take's frozen references (DESIGN_edit.md 9.1 step 7): its non-edit inputs as they are after a
         reload too (the analyses' content hashes, the context audio, the parameters, the offset, where the reference
         plays, held edges; not the shell's per-session source identities), so a reloaded song finds the references it
@@ -314,6 +333,9 @@ namespace
         if (! job.noReference)
             for (const auto& span : job.referenceExtent.spans)
                 h.add (span.t0).add (span.t1);
+        if (const auto* m = job.noReference ? nullptr : job.referenceMoves.get(); m != nullptr)
+            for (const auto* v : { &m->move, &m->cents, &m->gain })
+                h.add ((uint64_t) v->size()).add (v->data(), v->size() * sizeof (double));
         return h.get();
     }
 
@@ -631,6 +653,7 @@ NazoriAudioModification::NazoriAudioModification (juce::ARAAudioSource* source, 
         // "Separate Shared Copies" / "New Clip Version": the clone starts with the same edits and take references
         // (DESIGN_edit.md 3.2); from here on each has its own
         edits = toClone->edits;
+        mix = toClone->mix;
         revisionCounter = toClone->revisionCounter;
         shared->copyRefsFrom (*toClone->shared);
     }
@@ -665,6 +688,7 @@ struct NazoriDocumentController::RoleTable
         Votes ref, tgt;
         uint64_t claimEpoch = 0;
         bool sharedEvents = false;              // shares a modification with a track of the other role
+        TrackMix mix;                           // the track's own share of the correction (propagateMixes)
     };
     std::vector<Seq> seqs;                              // sequences with active regions, by order index
     std::map<const void*, int> modTracks;               // modification -> number of tracks it plays on
@@ -677,6 +701,11 @@ struct NazoriDocumentController::RoleTable
             if (x.seq == s)
                 return x.resolved;
         return Role::target;
+    }
+    TrackMix mixOf (const juce::ARARegionSequence* s) const noexcept
+    {
+        const auto* x = find (s);
+        return x != nullptr ? x->mix : TrackMix();
     }
     const Seq* find (const juce::ARARegionSequence* s) const noexcept
     {
@@ -709,6 +738,18 @@ struct NazoriDocumentController::CorrectSpec
         double startPB = 0.0, durPB = 0.0, startMod = 0.0;
         int64_t needA = 0, needB = 0;                     // source samples the window needs
     };
+    /** An event of the reference track whose notes were changed by hand: the target follows them (Job::referenceMoves). The
+        plan comes from its own take and the committed edits, so it needs no render of that event. */
+    struct EditedRef
+    {
+        std::shared_ptr<SourceShared> source;
+        std::shared_ptr<const SourceCache> cache;
+        double F = 0.0;
+        int64_t a = 0, b = 0, ctxA = 0, ctxB = 0;         // its take and what is read of the source (as below)
+        TakeEdits edits;                                  // take time
+        uint64_t targetKey = 0, key = 0;                  // of its analysis; of its plan
+        double windowStart = 0.0;                         // where its take's time 0 lies in the reference window (s)
+    };
     struct Copy { double rate = 0.0; int64_t start = 0, len = 0; };
     struct Missing { std::shared_ptr<SourceShared> source; int64_t a = 0, b = 0; };
 
@@ -731,7 +772,8 @@ struct NazoriDocumentController::CorrectSpec
     // where reference events play inside the window, in target time (Job::referenceExtent: the alignment compares and the
     // gate counts sound only there; the window itself is silent elsewhere)
     ReferenceExtent referenceExtent;
-    Params params;
+    std::vector<EditedRef> editedRefs;     // in song order
+    Params params;                         // the document's, as the track takes them (TrackMix)
     uint64_t hash = 0, placementKey = 0;
     uint64_t referenceKey = 0, targetKey = 0;   // the two takes (AnalysisCache keys)
     std::vector<Copy> copies;              // playback rates converted in the same job
@@ -747,8 +789,8 @@ struct NazoriDocumentController::CorrectSpec
     uint32_t previewSerial = 0;            // a drag's preview (0: the committed edits)
     bool keepLayers = false;               // the event is shown in the note editor (Job::keepLayers)
     bool noReference = false;              // a target without a reference: manual edits only (Job::noReference)
-    bool notesOnly = false;                // an event of the REFERENCE track the note editor shows: analysed alone for
-                                           // its notes (noReference too); no edits, nothing of it plays or is stored
+    bool ofReference = false;              // an event of the REFERENCE track: analysed alone too, for its notes (the note
+                                           // editor shows it) and its edits, which play and which the targets follow
     bool automaticOnly = false;            // the 자동 compare render (edits = TakeEdits::automaticPart)
     bool enrich = false;                   // a render of the published hash, made again to keep its layers
     bool consolidate = false;              // the full correction of region patches (DESIGN_edit 9.1 step 7)
@@ -758,7 +800,7 @@ struct NazoriDocumentController::CorrectSpec
     /** The region's state once this correction is published. */
     JobState doneState() const noexcept
     {
-        return notesOnly ? JobState::idle : noReference ? JobState::noReference : JobState::done;
+        return ofReference ? JobState::idle : noReference ? JobState::noReference : JobState::done;
     }
 };
 
@@ -1074,6 +1116,7 @@ void NazoriDocumentController::willDestroyRegionSequence (juce::ARARegionSequenc
     if (lastReference == seq)
         lastReference = nullptr;
     windowMemory.lastEventOfTrack.erase (seq);
+    trackMixes.erase (seq);
 }
 
 void NazoriDocumentController::didDeactivateAudioSourceForUndoHistory (juce::ARAAudioSource* source, bool deactivate)
@@ -1241,8 +1284,13 @@ void NazoriDocumentController::applyRoleTable (const RoleTable& t)
                 if (! wanted)
                     manual = shownInEditor (*r) || regionHasEdits (*r);
             }
+            else
+                manual = regionHasEdits (*r);   // the reference plays its own edits, and its recording without any
             auto& sh = *r->shared;
-            sh.correctionWanted.store (wanted || manual);
+            // (an event whose last edit was taken back while no editor shows it gets no render: the host hears of it here)
+            if (sh.correctionWanted.exchange (wanted || manual) && ! (wanted || manual))
+                if (const auto c = sh.corrected.get(); c != nullptr && ! c->identity)
+                    sh.notifyHost.store (true);
             const double ht = wanted ? p.maxShiftSeconds() : 0.0;
             if (sh.headTail.exchange (ht) != ht)
                 sh.notifyHost.store (true);     // the host asks for head / tail again on a region content change
@@ -1849,8 +1897,8 @@ ui::EditAnswer NazoriDocumentController::applyEditImpl (const juce::ARAPlaybackR
     using A = ui::EditAnswer;
     auto* r = findRegion (which);
     auto table = currentRoles();
-    if (r == nullptr || cmd.kind == K::none || table == nullptr || table->roleOf (r->getRegionSequence()) != Role::target)
-        return A::refused;                      // (the reference track is never edited: decision 2)
+    if (r == nullptr || cmd.kind == K::none || table == nullptr || table->find (r->getRegionSequence()) == nullptr)
+        return A::refused;
     // the track view (F8): an event of r's track named by its eventId (0: r itself)
     auto eventOf = [r] (uint64_t id) -> NazoriPlaybackRegion*
     {
@@ -2128,6 +2176,27 @@ bool NazoriDocumentController::stepHistory (bool undoing)
         step.gesture = 0;                       // (a drag that goes on now is a step of its own)
         any = true;
     }
+    if (step.mixTrack != 0)
+    {
+        const auto it = std::find_if (trackMixes.begin(), trackMixes.end(),
+                                      [&step] (const auto& x) { return x.second.id == step.mixTrack; });
+        if (it != trackMixes.end())
+        {
+            TrackMix mix = undoing ? step.mixBefore : step.mixAfter;
+            mix.epoch = maxMixEpoch() + 1;      // (the latest choice)
+            it->second.mix = mix;
+            for (auto* r : it->first->getPlaybackRegions<NazoriPlaybackRegion>())
+                if (auto* m = r->getAudioModification<NazoriAudioModification>(); isActive (*r) && m->mix != mix)
+                {
+                    m->mix = mix;
+                    queueModificationNotify (m);
+                }
+            any = true;
+        }
+        else
+            ++skippedUndoChanges;               // the track is gone
+        step.gesture = 0;
+    }
     to.push_back (std::move (step));
     scheduleWork();
     return any;
@@ -2218,7 +2287,7 @@ namespace
         return std::abs (median) > reach ? median : 0.0;
     }
 
-    /** ui::EditNote::autoWeight / autoLeftCents: what the alignment's confidence left of a note's pitch correction (the
+    /** ui::EditNote::autoWeight / autoLeftCents: what the plan left of a note's pitch correction (the
         median weight over the points of [t0, t1] with a correction of their own), and how far from the reference's
         pitch the note stays at full strength. */
     std::pair<double, double> weightOfNote (const AutomaticLayers& L, double t0, double t1)
@@ -2383,38 +2452,18 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
     v->lead = span.s0 - span.origin;
     v->songStart -= v->lead;
     v->length += v->lead;
-    if (table->roleOf (seq) == Role::reference)
-    {
-        // never edited (decision 2): its own notes and pitch, drawn as a target's view draws its reference
-        // (CorrectSpec::notesOnly: made while the editor shows the event)
-        v->mode = ui::EditMode::reference;
-        if (es != nullptr && c->hash == wanted)
-        {
-            for (const auto& n : es->notes.notes)
-                v->ghosts.push_back ({ outputTimeAt (es->plan, n.t0), outputTimeAt (es->plan, n.t1), n.centre });
-            outputCurves (c->curves, v->length, true, v->curves);
-            v->curves.reference = v->curves.original;
-            for (auto* a : { &v->curves.original, &v->curves.corrected })
-                std::fill (a->begin(), a->end(), std::numeric_limits<float>::quiet_NaN());
-        }
-        else if (wanted != 0)
-        {
-            v->message = noNotesText (state, true, sh);
-            v->ghostsPending = v->message.isEmpty();
-        }
-        return finish();
-    }
+    v->ofReference = table->roleOf (seq) == Role::reference;
     if (es == nullptr)
     {
-        v->message = noNotesText (state, false, sh);
+        v->message = noNotesText (state, v->ofReference, sh);
         v->mode = v->message.isEmpty() || state == JobState::waiting ? ui::EditMode::analysing     // (or its render is
                                                                      : ui::EditMode::unavailable;  // made again with its layers)
-        v->noReference = v->message.isEmpty() && (! sh.correctionWanted.load() || state == JobState::noReference);
+        v->noReference = ! v->ofReference && v->message.isEmpty() && (! sh.correctionWanted.load() || state == JobState::noReference);
         return finish();
     }
     v->mode = mod->edits->readOnly ? ui::EditMode::readOnly : ui::EditMode::editable;
-    v->takeState = c->state;
-    v->noReference = c->manualOnly;
+    v->takeState = c->manualOnly && c->state == TakeState::referenceNotCovering ? TakeState::ok : c->state;
+    v->noReference = c->manualOnly && ! v->ofReference;
     v->headLostSeconds = (float) c->headLostSeconds;
     v->tailLostSeconds = (float) c->tailLostSeconds;
     v->offBySeconds = (float) c->offBySeconds;
@@ -2603,6 +2652,113 @@ bool NazoriDocumentController::getNoteRoom (const juce::ARAPlaybackRegion* which
 //==============================================================================
 // the note editor, P2 (DESIGN_edit.md 2.3 F1-F9)
 
+uint64_t NazoriDocumentController::maxMixEpoch() const
+{
+    uint64_t e = 0;
+    for (const auto& [seq, x] : trackMixes)
+        e = std::max (e, x.mix.epoch);
+    if (auto* d = const_cast<NazoriDocumentController*> (this)->getDocument())
+        for (auto* s : d->getAudioSources<NazoriAudioSource>())
+            for (auto* m : s->getAudioModifications<NazoriAudioModification>())
+                e = std::max (e, m->mix.epoch);
+    return e;
+}
+
+/** A track's mix from its events when it is new here (or was just restored), then its events' from it: an event that comes from
+    another track, or was made later, takes the mix of the track it is on. */
+void NazoriDocumentController::propagateMixes (RoleTable& t)
+{
+    for (auto& s : t.seqs)
+    {
+        std::vector<NazoriAudioModification*> mods, shared;     // (a copy that is on another track too decides only where no other can)
+        for (auto* r : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*r))
+            {
+                auto* m = r->getAudioModification<NazoriAudioModification>();
+                auto& list = t.isShared (m) ? shared : mods;
+                if (std::find (list.begin(), list.end(), m) == list.end())
+                    list.push_back (m);
+            }
+        auto latest = [&] (bool restoredOnly)
+        {
+            const NazoriAudioModification* best = nullptr;
+            for (const auto* list : { &mods, &shared })
+                for (const auto* m : *list)
+                    if (best == nullptr || m->mix.epoch > best->mix.epoch)
+                        if (! restoredOnly || (m->mixRestored && m->mix.epoch > 0))
+                            if (list == &mods || mods.empty())
+                                best = m;
+            return best;
+        };
+        auto [it, isNew] = trackMixes.try_emplace (s.seq);
+        if (isNew)
+            it->second.id = ++lastTrackId;
+        if (isNew || it->second.mix.epoch == 0)
+            if (const auto* m = latest (! isNew))
+                it->second.mix = m->mix;
+        s.mix = it->second.mix;
+        for (auto* m : mods)
+            if (m->mix != s.mix)
+            {
+                m->mix = s.mix;
+                queueModificationNotify (m);
+            }
+        for (const auto* list : { &mods, &shared })
+            for (auto* m : *list)
+                m->mixRestored = false;
+    }
+}
+
+TrackMix NazoriDocumentController::getTrackMix (const juce::ARARegionSequence* seq) const
+{
+    const auto it = trackMixes.find (seq);
+    return it != trackMixes.end() ? it->second.mix : TrackMix();
+}
+
+void NazoriDocumentController::setTrackMix (juce::ARARegionSequence* seq, const TrackMix& wanted, const juce::String& label, int gesture)
+{
+    const auto it = trackMixes.find (seq);
+    if (it == trackMixes.end())
+        return;                                 // a track that no longer exists, or has no events
+    const TrackMix before = it->second.mix;
+    TrackMix after = wanted.clamped();
+    if (after.sameMix (before))
+        return;
+    after.epoch = maxMixEpoch() + 1;
+    it->second.mix = after;
+    // (scheduleWork gives it to the track's own events; the ones shared with another track store it here)
+    for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
+        if (auto* m = r->getAudioModification<NazoriAudioModification>(); isActive (*r) && m->mix != after)
+        {
+            m->mix = after;
+            queueModificationNotify (m);
+        }
+    if (gesture != 0 && redoSteps.empty() && ! undoSteps.empty() && undoSteps.back().mixTrack == it->second.id
+        && undoSteps.back().gesture == gesture)
+    {
+        // the same drag goes on; back where it began it was no step
+        auto& s = undoSteps.back();
+        if (s.mixBefore.sameMix (after))
+        {
+            historyBytes -= std::min (historyBytes, s.bytes);
+            undoSteps.pop_back();
+        }
+        else
+            s.mixAfter = after;
+    }
+    else
+    {
+        EditStep step;
+        step.label = label.isNotEmpty() ? label : juce::String::fromUTF8 ("트랙 믹스");
+        step.mixTrack = it->second.id;
+        step.mixBefore = before;
+        step.mixAfter = after;
+        step.gesture = gesture;
+        pushHistory (std::move (step));
+    }
+    scheduleWork();
+}
+
 uint64_t NazoriDocumentController::maxScaleEpoch() const
 {
     uint64_t e = 0;
@@ -2652,8 +2808,8 @@ ui::EditAnswer NazoriDocumentController::setScaleOfTrack (NazoriPlaybackRegion& 
 {
     auto table = currentRoles();
     auto* seq = r.getRegionSequence();
-    if (table == nullptr || seq == nullptr || table->roleOf (seq) != Role::target)
-        return ui::EditAnswer::refused;         // (the reference track is never edited: decision 2)
+    if (table == nullptr || seq == nullptr || table->find (seq) == nullptr)
+        return ui::EditAnswer::refused;
     const NoteGridScale stored = toStoredScale (scale, maxScaleEpoch() + 1);
     std::vector<NazoriAudioModification*> mods;
     bool differs = false;
@@ -2851,7 +3007,8 @@ void NazoriDocumentController::queueModificationNotify (NazoriAudioModification*
 std::vector<AnalysisItem> NazoriDocumentController::archiveItemsFor (const NazoriAudioModification& m) const
 {
     // per target event the analyses of its current takes (the render made from them; the parameters change none),
-    // without duplicates; reference events store nothing (their windows are stored with the targets that use them)
+    // without duplicates; an event of the reference stores its own only when it has edits (its windows are stored with the
+    // targets that use them)
     std::vector<AnalysisItem> items;
     std::set<std::pair<int, uint64_t>> seen;
     // in the undo history (its renders are dropped): what it had when it was restored, if anything
@@ -2923,7 +3080,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     spec = CorrectSpec();
     auto* src = r.getAudioModification()->getAudioSource<NazoriAudioSource>();
     auto* mod = r.getAudioModification<NazoriAudioModification>();
-    const Params p = getParams();
+    const Params p = t.mixOf (r.getRegionSequence()).applyTo (getParams());
     const double F = src->getSampleRate();
     const int64_t total = src->getSampleCount();
     const double startPB = r.getStartInPlaybackTime(), durPB = r.getDurationInPlaybackTime();
@@ -2948,8 +3105,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     spec.windowSongStart = (double) spec.songA / F;
     spec.eventSongStart = (double) (spec.songA + (spec.start - spec.a)) / F;
     spec.keepLayers = shownInEditor (r);
-    spec.notesOnly = t.roleOf (r.getRegionSequence()) != Role::target;
-    if (! spec.notesOnly)
+    spec.ofReference = t.roleOf (r.getRegionSequence()) != Role::target;
     {
         // the note editor (DESIGN_edit.md 5.2): the modification's edits over the take, in take time (read through
         // ModificationShared: a bounce thread builds specs too)
@@ -2960,7 +3116,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
         spec.previewSerial = eff.previewSerial;
         spec.modification = mod->shared;
     }
-    if (spec.notesOnly || t.reference == nullptr)
+    if (spec.ofReference || t.reference == nullptr)
         return buildManualSpec (r, spec, attachCaches);
     // the reference window: the take +- margin in song time, at the target's rate (zeros where no reference plays)
     spec.refSongA = spec.songA - margin;
@@ -2988,8 +3144,35 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
         regionSamples (*rr, rms, rme);
         ref.needA = std::max<int64_t> (0, rms - pad);
         ref.needB = std::min<int64_t> (rsrc->getSampleCount(), rme + pad);
+        // its own edits (committed ones: a drag there is followed when it ends). Notes that are only split or joined move nothing
+        const auto edited = rr->getAudioModification<NazoriAudioModification>()->shared->committed();
+        if (const double Fr = rsrc->getSampleRate(); ! edited->stored.edits.empty() && Fr > 0.0)
+        {
+            const auto rt = takeSamplesOf (*rr, Fr, rsrc->getSampleCount());
+            CorrectSpec::EditedRef er;
+            er.edits = takeEditsOf (edited->stored.edits, spanOf (rt, Fr));
+            if (! rt.empty() && ! (er.edits.automaticPart() == er.edits))
+            {
+                const auto ctx = (int64_t) std::ceil (kContextSeconds * Fr);
+                er.source = rsrc->shared;
+                er.F = Fr;
+                er.a = rt.a;
+                er.b = rt.b;
+                er.ctxA = std::max<int64_t> (0, rt.a - ctx);
+                er.ctxB = std::min<int64_t> (rsrc->getSampleCount(), rt.b + ctx);
+                er.windowStart = (double) (samplePos (ref.startPB, Fr) + (rt.a - rms)) / Fr - spec.refWindowSongStart;
+                er.targetKey = takeKey (ref.contentId, er.a, er.b, Fr);
+                Hash64 ek;
+                er.key = ek.add (std::string ("reference plan")).add (er.targetKey).add (er.edits.hash()).add (manualParams (p)).get();
+                spec.editedRefs.push_back (std::move (er));
+            }
+        }
         spec.refs.push_back (std::move (ref));
     }
+    std::sort (spec.editedRefs.begin(), spec.editedRefs.end(), [] (const auto& x, const auto& y)
+    {
+        return x.windowStart != y.windowStart ? x.windowStart < y.windowStart : x.key < y.key;
+    });
     if (spec.refs.empty())
         return buildManualSpec (r, spec, attachCaches);
 
@@ -3002,9 +3185,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
 
     const std::string version (activeEngine().version());
     const uint64_t contentT = src->shared->contentId();
-    Hash64 tg;
-    tg.add (std::string ("target")).add (version).add (contentT).add (spec.a).add (spec.b).add (F);
-    spec.targetKey = tg.get();
+    spec.targetKey = takeKey (contentT, spec.a, spec.b, F);
     Hash64 rf;
     // the audio of the window: what plays where IN it (as makeCorrectTicket renders it), not where the window lies in the
     // song, so events moved together keep their analysis
@@ -3070,6 +3251,8 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     Hash64 h;
     h.add (std::string ("correct")).add (spec.targetKey).add (spec.referenceKey).add (spec.refSongA).add (spec.start)
      .add ((int64_t) ((spec.holdHead ? 1 : 0) + (spec.holdTail ? 2 : 0))).add (spec.params);
+    for (const auto& er : spec.editedRefs)
+        h.add (std::string ("edited")).add (er.key).add ((int64_t) std::llround (er.windowStart * 1.0e9));
     spec.baseHash = h.get();
     spec.hash = editedHash (spec.baseHash, spec.editsHash);
     Hash64 pl;
@@ -3095,24 +3278,27 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     spec.target = need (spec.source, spec.ctxA, spec.ctxB);
     for (auto& ref : spec.refs)
         ref.cache = need (ref.source, ref.needA, ref.needB);
+    for (auto& er : spec.editedRefs)
+        er.cache = need (er.source, er.ctxA, er.ctxB);
     return spec.missing.empty() ? Built::ok : Built::waitingAudio;
 }
 
 NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (NazoriPlaybackRegion& r, CorrectSpec& spec,
                                                                            bool attachCaches)
 {
-    // DESIGN_edit.md 3.5, 7.9: a target with no reference under it is analysed alone when its edits need rendering or
-    // the note editor shows it; its automatic layer is the identity, every manual edit applies. An event of the
-    // reference track (notesOnly) the same way, without edits: the note editor shows its notes
+    // DESIGN_edit.md 3.5, 7.9: a target with no reference under it, and an event of the reference track, is analysed alone
+    // when its edits need rendering or the note editor shows it; its automatic layer is the identity, every manual edit
+    // applies
     if (spec.edits.empty() && ! spec.keepLayers)
         return Built::noReference;
     auto* src = r.getAudioModification()->getAudioSource<NazoriAudioSource>();
-    const Params p = getParams();
+    const Params p = manualParams (getParams());
     const double F = spec.F;
     int64_t ms = 0, me = 0;
     regionSamples (r, ms, me);
     spec.noReference = true;
     spec.refs.clear();
+    spec.editedRefs.clear();
     spec.referenceExtent = {};
     spec.refSongA = spec.refLen = 0;
     spec.refWindowSongStart = spec.offsetSeconds = 0.0;
@@ -3120,11 +3306,8 @@ NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (Nazor
     spec.region = r.shared;
     spec.source = src->shared;
     spec.params = p;
-    const std::string version (activeEngine().version());
     const uint64_t contentT = src->shared->contentId();
-    Hash64 tg;      // the same take key as with a reference: the analysis of the take is shared
-    tg.add (std::string ("target")).add (version).add (contentT).add (spec.a).add (spec.b).add (F);
-    spec.targetKey = tg.get();
+    spec.targetKey = takeKey (contentT, spec.a, spec.b, F);     // (as with a reference: the analysis of the take is shared)
     spec.referenceKey = 0;
     Hash64 h;
     h.add (std::string ("manual")).add (spec.targetKey).add (spec.start).add (spec.params);
@@ -3327,6 +3510,16 @@ namespace
             txt << "refs_hash " << juce::String::toHexString ((juce::int64) job.refs.hash()).paddedLeft ('0', 16) << "\n";
             if (! job.edits.empty())
                 d.getChildFile (base + "_edits.json").replaceWithText (juce::String (edit::toJson (job.edits)));
+            if (const auto* m = job.referenceMoves.get(); m != nullptr && ! m->empty())
+            {
+                // step, number of points, move, cents, (0 or that many) gain: float64, for NazoriCli --ref-moves
+                std::vector<double> v { m->step, (double) m->move.size() };
+                v.insert (v.end(), m->move.begin(), m->move.end());
+                v.insert (v.end(), m->cents.begin(), m->cents.end());
+                v.push_back ((double) m->gain.size());
+                v.insert (v.end(), m->gain.begin(), m->gain.end());
+                d.getChildFile (base + "_moves.f64").replaceWithData (v.data(), v.size() * sizeof (double));
+            }
             if (job.refs.valid)
             {
                 const auto blob = job.refs.serialise();
@@ -3769,11 +3962,24 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             // take with its context as long as the reference window, plus the reference rendered below); a bounce
             // thread counts but does not wait
             MemoryGate::Hold memory;
-            if ((! s.noReference && ! s.doc->analyses.contains (s.referenceKey)) || ! s.doc->analyses.contains (s.targetKey))
+            // the edited events of the reference this job has to analyse itself (one that is too long to be corrected plays its
+            // recording: the target follows that)
+            std::vector<const CorrectSpec::EditedRef*> editedRefs;
+            int64_t longestRef = 0;
+            for (const auto& er : s.editedRefs)
+                if (er.cache != nullptr && (double) (er.b - er.a) <= (double) MemoryGate::instance().eventLimit()
+                                                                      / correctionBytesPerSample (er.cache->numChannels(), 0))
+                {
+                    editedRefs.push_back (&er);
+                    if (! s.doc->analyses.contains (er.targetKey))
+                        longestRef = std::max (longestRef, er.ctxB - er.ctxA);
+                }
+            if ((! s.noReference && ! s.doc->analyses.contains (s.referenceKey)) || ! s.doc->analyses.contains (s.targetKey)
+                || longestRef > 0)
             {
                 // an analysis larger than one job may take is refused like the engine's own steps (memoryLimit): the
                 // event is too long for this machine, its render would not fit either
-                const size_t estimate = (size_t) (s.ctxB - s.ctxA) * (48 + 4 * (size_t) refCh);
+                const size_t estimate = (size_t) std::max (s.ctxB - s.ctxA, longestRef) * (48 + 4 * (size_t) refCh);
                 if (! MemoryGate::instance().acquireWithinLimit (estimate, ! onBounceThread, [&t] { return t.isCancelled(); },
                                                                  memory))
                 {
@@ -3945,6 +4151,45 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                     return;
                 }
             }
+            // the edited events of the reference: their plans, each made once for every target under it (editedPlans); here the
+            // analyses for those that are still to be made
+            std::vector<std::shared_ptr<const Plan>> refPlans (editedRefs.size());
+            std::vector<Analysis> refOwn (editedRefs.size());
+            auto takeOf = [] (const CorrectSpec::EditedRef& er, std::vector<const float*>& tk, std::vector<const float*>& pre,
+                              std::vector<const float*>& post, Job& j)
+            {
+                const auto& held = *er.cache;
+                for (const auto& ch : held.channels)
+                {
+                    tk.push_back (ch.data() + (er.a - held.start));
+                    pre.push_back (ch.data() + (er.ctxA - held.start));
+                    post.push_back (ch.data() + (er.b - held.start));
+                }
+                j.target = { tk.data(), held.numChannels(), er.b - er.a, er.F };
+                j.context.pre = { pre.data(), held.numChannels(), er.a - er.ctxA, er.F };
+                j.context.post = { post.data(), held.numChannels(), er.ctxB - er.b, er.F };
+                j.analyseContext = true;
+            };
+            for (size_t i = 0; i < editedRefs.size(); ++i)
+            {
+                const auto& er = *editedRefs[i];
+                if ((refPlans[i] = s.doc->editedPlans.find (er.key)) != nullptr)
+                    continue;
+                std::vector<const float*> tk, pre, post;
+                Job own;
+                takeOf (er, tk, pre, post, own);
+                const Status as = obtain (er.targetKey, own.target, &own.context, { er.source->uid }, 0.8, 0.8, refOwn[i]);
+                if (as == Status::cancelled || t.isCancelled())
+                {
+                    t.setOutcome (JobTicket::cancelled);
+                    return;
+                }
+                if (as != Status::ok)
+                {
+                    failWith (as);
+                    return;
+                }
+            }
             job.referenceAnalysis = s.noReference ? nullptr : &refAnalysis;
             job.targetAnalysis = &tgtAnalysis;
             // the analyses are done (what is kept is small): their hold goes back before the engine asks the gate
@@ -3956,6 +4201,46 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             job.renderIdentity = false;            // an identity plan plays the original: no copy of the target
             EngineBudget budget (! onBounceThread, [&t] { return t.isCancelled(); });
             job.memory = &budget;                  // the render's memory through the process-wide gate
+            std::vector<EditedReference> refEvents;
+            for (size_t i = 0; i < editedRefs.size(); ++i)
+            {
+                const auto& er = *editedRefs[i];
+                if (refPlans[i] == nullptr)
+                {
+                    std::vector<const float*> tk, pre, post;
+                    Job own;
+                    takeOf (er, tk, pre, post, own);
+                    own.params = manualParams (s.params);
+                    own.edits = er.edits;
+                    own.noReference = own.planOnly = true;
+                    own.targetAnalysis = &refOwn[i];
+                    own.cache = &s.doc->engineCache;
+                    own.memory = &budget;
+                    LaneProgress quiet (t);
+                    JobResult made;
+                    const Status ps = activeEngine().correct (own, made, &quiet);
+                    if (ps == Status::cancelled || t.isCancelled())
+                    {
+                        t.setOutcome (JobTicket::cancelled);
+                        return;
+                    }
+                    if (ps == Status::memoryLimit)
+                    {
+                        memoryLimit (made.memoryNeededBytes);
+                        return;
+                    }
+                    if (ps != Status::ok)
+                    {
+                        failWith (ps);
+                        return;
+                    }
+                    made.plan.layers.reset();
+                    refPlans[i] = std::make_shared<const Plan> (std::move (made.plan));
+                    s.doc->editedPlans.put (er.key, refPlans[i]);
+                }
+                refEvents.push_back ({ refPlans[i].get(), er.windowStart });
+            }
+            job.referenceMoves = makeReferenceMoves (refEvents, (double) refLen / F);
             // the note editor (DESIGN_edit.md 7.8, 9.1): the take's edits, its layers kept while the editor shows it
             // (the region jobs of later edits compose from them), a target without a reference analysed alone
             job.edits = s.edits;
@@ -4013,6 +4298,9 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             out->matchedShare = result.plan.matchedShare;
             out->coveredShare = result.plan.coveredShare;
             out->soundSeconds = result.plan.soundSeconds;
+            out->octaveBelowShare = result.plan.octaveBelowShare;
+            out->octaveAboveShare = result.plan.octaveAboveShare;
+            out->levelDb = result.plan.levelDb;
             out->headLostSeconds = std::isfinite (result.plan.headLostSeconds) ? std::max (0.0, result.plan.headLostSeconds) : 0.0;
             out->tailLostSeconds = std::isfinite (result.plan.tailLostSeconds) ? std::max (0.0, result.plan.tailLostSeconds) : 0.0;
             out->offBySeconds = result.state == TakeState::ok ? beyondReach (out->curves, s.params) : 0.0;
@@ -4136,7 +4424,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             // NAZORI_TEST_DUMP_JOBS=DIR: the exact inputs of every published correction (the takes, the context, the
             // offset, the reference extent, the parameters, the edits and the frozen references), so a test can run
             // NazoriCli on them and compare (tools/parity/check_engine.py part plugin, tests/check_shell.py)
-            if (! s.notesOnly)
+            if (! s.ofReference || s.editsHash != 0)
                 dumpJob (job, s.hash, s.a, s.windowSongStart);
            #endif
             // the take's references (DESIGN_edit 9.1 step 7): this render's own when none were stored for these
@@ -4144,6 +4432,9 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             if (s.modification != nullptr && ! result.refsFrozen && result.refs.valid)
                 s.modification->putRefs (refsKey, result.refs);
             const bool identity = out->identity;
+            const auto before = region.corrected.get();
+            // (an event of the reference that is only looked at plays its recording before and after)
+            const bool sounds = ! s.ofReference || ! identity || (before != nullptr && ! before->identity);
             region.publishCorrected (std::move (out), s.doc->rcu);
             for (auto& c : copies)
                 region.publishCopy (true, std::move (c), s.doc->rcu);
@@ -4151,7 +4442,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             region.state.store ((int) s.doneState());
             // the host re-reads a region whose audio changed: not for a render made again only to keep its layers or
             // for the reference's notes, nor for a drag's preview (DESIGN_edit 5.4: never during a drag)
-            if (! s.enrich && ! s.notesOnly && s.previewSerial == 0)
+            if (! s.enrich && sounds && s.previewSerial == 0)
                 region.notifyHost.store (true);
             if (s.editsHash != 0)
                 region.regionFullRenders.fetch_add (1);
@@ -4601,6 +4892,7 @@ void NazoriDocumentController::scheduleWorkImpl()
     auto table = resolveRoles();
     applyRoleTable (*table);
     propagateScales (*table);           // (P2 F5) a track's key / scale reaches its new events
+    propagateMixes (*table);            // ... and so does its mix, which the table then knows
     {
         const std::lock_guard<std::mutex> l (rolesMutex);
         roles = table;
@@ -4680,9 +4972,9 @@ void NazoriDocumentController::scheduleWorkImpl()
                 if (slot.get() != nullptr)
                     slot.publish (nullptr, doc->rcu);
         };
-        const bool isTarget = table->roleOf (r->getRegionSequence()) == Role::target;
-        // an event of the reference track the note editor shows is analysed too, for its notes (they are shown, never
-        // edited); correctionWanted stays off: the reference always plays as it is
+        const bool isTarget = table->roleOf (r->getRegionSequence()) == Role::target;     // (else: the reference)
+        // an event of the reference track the note editor shows is analysed too, for its notes; correctionWanted stays off
+        // until one of them is edited: it plays its recording
         if (sh.correctionWanted.load() || (! isTarget && shownInEditor (*r) && ! activeEngine().isStub))
         {
             auto cs = std::make_shared<CorrectSpec>();
@@ -4722,7 +5014,7 @@ void NazoriDocumentController::scheduleWorkImpl()
                 if (cur != nullptr && cur->hash == wanted)
                 {
                     state = doneState;
-                    if (kept.has_value() && isTarget && ! cs->edgesOpen)
+                    if (kept.has_value() && (isTarget || cs->editsHash != 0) && ! cs->edgesOpen)
                     {
                         inUse = kept;
                         inUse->push_back (cur->refsKey);
@@ -4829,7 +5121,8 @@ void NazoriDocumentController::scheduleWorkImpl()
 
                 // the 자동 compare render (DESIGN_edit 8.6): made while compare mode 1 is on, for the events of the
                 // note editor's track whose edits pin something (else the final render is the automatic one)
-                if (getCompareMode() == 1 && editorTrack != nullptr && r->getRegionSequence() == editorTrack
+                // Not for the reference: what was changed there is what the automatic correction follows, so 자동 has it too
+                if (getCompareMode() == 1 && isTarget && editorTrack != nullptr && r->getRegionSequence() == editorTrack
                     && built == Built::ok)
                 {
                     auto autoEdits = cs->edits.automaticPart();
@@ -4881,6 +5174,8 @@ void NazoriDocumentController::scheduleWorkImpl()
         }
         else if (isTarget)
             state = JobState::noReference;
+        if (! isTarget && wanted == 0 && ! r->getAudioModification<NazoriAudioModification>()->edits->empty())
+            inUse = kept;               // (an unedited event of the reference beside an edited one of the same recording needs none)
 
         // the automatic render: kept (cached) while the editor shows this track, dropped otherwise
         if (! automaticWanted && (editorTrack == nullptr || r->getRegionSequence() != editorTrack || wanted == 0))
@@ -5359,26 +5654,32 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
         float progressSum = 0.0f;
         int worst = -1;
         double shareSum = 0.0, shareWeight = 0.0, coveredSum = 0.0, coveredWeight = 0.0;
+        double levelSum = 0.0, belowSum = 0.0, aboveSum = 0.0, levelWeight = 0.0, octaveWeight = 0.0;
+        ti.mix = getTrackMix (s.seq);
         for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
         {
             if (! isActive (*r))
                 continue;
             ++ti.numRegions;
             const auto st = (JobState) r->shared->state.load();
+            const bool corrected = r->shared->correctionWanted.load();
+            // the note editor: notes of this event with manual edits (bound edits of its current render)
+            if (const auto c = corrected ? r->shared->corrected.get() : nullptr; c != nullptr && c->edit != nullptr && c->editsHash != 0)
+                ti.editedNotes += c->edit->report.bound;
             if (s.resolved != Role::target)
             {
-                // a reference shows only the problems of reading its audio
-                if (st == JobState::readError || st == JobState::tooLong)
-                    worst = (int) st;
-                continue;
+                // a reference shows the problems of reading its audio, and why an event of it plays without its edits
+                if (st != JobState::readError && st != JobState::tooLong
+                    && ! (corrected && (st == JobState::longEvent || st == JobState::memoryLimit || st == JobState::refused || st == JobState::error)))
+                    continue;
             }
-            if (st == JobState::noReference)
-                ++ti.uncoveredRegions;          // (shown beside the state of the others)
-            ++targets;
-            // the note editor: notes of this event with manual edits (bound edits of its current render)
-            if (const auto c = r->shared->corrected.get(); c != nullptr && c->edit != nullptr && c->editsHash != 0)
-                ti.editedNotes += c->edit->report.bound;
-            progressSum += st == JobState::done || st == JobState::noReference ? 1.0f : r->shared->progress.load();
+            else
+            {
+                if (st == JobState::noReference)
+                    ++ti.uncoveredRegions;          // (shown beside the state of the others)
+                ++targets;
+                progressSum += st == JobState::done || st == JobState::noReference ? 1.0f : r->shared->progress.load();
+            }
             if (st != JobState::noReference && (worst < 0 || rank (st) < rank ((JobState) worst)))
                 worst = (int) st;
             if (st == JobState::memoryLimit)
@@ -5420,6 +5721,14 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
                     // content moved past an edge of a corrected event (a gated one plays its original: nothing lost)
                     if (c->state == TakeState::ok)
                     {
+                        levelSum += w * c->levelDb;
+                        levelWeight += w;
+                        if (std::isfinite (c->octaveBelowShare) && std::isfinite (c->octaveAboveShare))
+                        {
+                            belowSum += w * c->octaveBelowShare;
+                            aboveSum += w * c->octaveAboveShare;
+                            octaveWeight += w;
+                        }
                         ti.headLostSeconds = std::max (ti.headLostSeconds, (float) c->headLostSeconds);
                         ti.tailLostSeconds = std::max (ti.tailLostSeconds, (float) c->tailLostSeconds);
                         if (c->offBySeconds != 0.0)
@@ -5437,6 +5746,13 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
             ti.matchedShare = (float) (shareSum / shareWeight);
         if (coveredWeight > 0.0)
             ti.coveredShare = (float) (coveredSum / coveredWeight);
+        if (levelWeight > 0.0)
+            ti.levelDb = (float) (levelSum / levelWeight);
+        if (octaveWeight > 0.0)
+        {
+            ti.octaveBelowShare = (float) (belowSum / octaveWeight);
+            ti.octaveAboveShare = (float) (aboveSum / octaveWeight);
+        }
         out.push_back (ti);
     }
     return out;
@@ -5491,6 +5807,19 @@ juce::String NazoriDocumentController::testCommand (const juce::String& command)
             {
                 setTrackRole (seq, r);
                 return "ok";
+            }
+        return "error: no track " + t[1];
+    }
+    if (t[0] == "mix" && t.size() >= 2)              // mix TRACK [PITCH TIMING LEVEL]
+    {
+        for (auto* seq : d->getRegionSequences())
+            if (utf8 (seq->getName()) == t[1])
+            {
+                if (t.size() >= 5)
+                    setTrackMix (seq, { t[2].getDoubleValue(), t[3].getDoubleValue(), t[4].getDoubleValue() });
+                const auto m = getTrackMix (seq);
+                return "ok " + juce::String (m.pitch, 3) + " " + juce::String (m.timing, 3) + " " + juce::String (m.level, 3)
+                       + " epoch=" + juce::String ((juce::int64) m.epoch);
             }
         return "error: no track " + t[1];
     }
@@ -5618,6 +5947,15 @@ juce::String NazoriDocumentController::testCommand (const juce::String& command)
         for (const auto& ti : tracks)
             if (ti.resolved == Role::target)
                 s << ti.name << ":" << ti.uncoveredRegions << ",";
+        s = s.trimCharactersAtEnd (",");
+        s << " octaves=";                           // name:below:above:level (the shares sung an octave away; the level match's mean, dB)
+        for (const auto& ti : tracks)
+            if (ti.resolved == Role::target)
+                s << ti.name << ":" << num (ti.octaveBelowShare) << ":" << num (ti.octaveAboveShare) << ":" << num (ti.levelDb) << ",";
+        s = s.trimCharactersAtEnd (",");
+        s << " edited=";                            // name:notes with manual edits
+        for (const auto& ti : tracks)
+            s << ti.name << ":" << ti.editedNotes << ",";
         s = s.trimCharactersAtEnd (",");
         size_t bytes = 0;
         int jobs = 0;                               // jobs begun since the song was opened (tests: they come to an end)
@@ -6355,6 +6693,7 @@ bool NazoriDocumentController::storeImpl (juce::ARAOutputStream& output, const j
         e.state.editsBlob = editsBlobFor (*m);
         e.state.refsBlob = refsBlobFor (*m);
         e.state.scaleBlob = writeNoteGridScale (m->edits->scale);     // (P2 F5) the track's key / scale
+        e.state.mixBlob = writeTrackMix (m->mix);
         m->storedBundleHash = withRefs (bundleHash (items), *m);
         m->notifiedBundleHash = m->storedBundleHash;
         entries.push_back (std::move (e));
@@ -6387,7 +6726,7 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
     // created in this edit cycle is being loaded: it takes the archive's settings and identity.
     // (a host may also create the objects in one edit cycle and restore them in a later one: a document that nobody
     // chose anything in and that was never stored has nothing of its own to keep, so it is being loaded too)
-    const bool established = isEstablished() && (paramsChosen || storedOnce || maxRoleEpoch() > 0);
+    const bool established = isEstablished() && (paramsChosen || storedOnce || maxRoleEpoch() > 0 || maxMixEpoch() > 0);
     if (! established && ! documentIdAdopted)
         for (const auto& e : res.entries)
             if (e.state.documentId != 0)
@@ -6420,6 +6759,12 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
         m->storedParamsHash = paramsHash (ep);
         if (ep != getParams())
             queueModificationNotify (m);           // pasted into a document with other settings: now differs
+        // the mix of the track it was on (archives without the field: all of the correction)
+        if (TrackMix mix; readTrackMix (e.state.mixBlob.data(), e.state.mixBlob.size(), mix))
+        {
+            m->mix = mix;
+            m->mixRestored = ! established;     // (pasted into a song that has its own: its track's mix stays)
+        }
         // the analyses stored with it: made available to the jobs by the content hash of their takes (validated
         // against the audio then: a take whose audio changed is analysed again); no host notification
         {

@@ -464,13 +464,20 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         state = PlanState::targetSilent;
     else if (nCov == 0)
         state = PlanState::referenceNotCovering;
-    else if (share < cfg.gateShare)
+    else if (share < cfg.gateShare || al.referenceSilent)
         state = PlanState::referenceMismatch;
     else
         state = PlanState::ok;
     const bool gated = state != PlanState::ok;
     dbg.state = state;
     dbg.matchedShare = share;
+    if (nCov > 0)
+    {
+        double sure = 0.0;
+        for (const auto& p : phr)
+            sure += confWeight (p.conf, 0.4, 0.7) * (double) p.coveredFrames;
+        dbg.agreement = sure / (double) nCov;
+    }
     dbg.coveredShare = nSound ? (double) nCov / (double) nSound : 0.0;
     dbg.nSoundFrames = nSound;
     dbg.nCoveredFrames = nCov;
@@ -515,6 +522,12 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         release (dRig);
         release (Wg);
     }
+    // the reference's own edits in time: where the reference moved, the target goes with it (RefEditInput)
+    const double* const refMove = gated ? nullptr : options.refEdit.moveS;
+    const double* const refShift = options.refEdit.shiftCents;
+    if (refMove != nullptr)
+        for (size_t k = 0; k < N; ++k)
+            g[k] += refMove[k];
     std::string rsrc;
     Mask rigid;
     if (P.protect)
@@ -551,6 +564,16 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         P.slopeLimits (vLo, vHi);
         slopeBounds (tau.data(), N, rigid, classes, nFrames, fhop, step, vLo, vHi, cfg.monotoneMinSlope,
                      cfg.edgeMaxSlope, loB, hiB);
+        if (refMove != nullptr)                          // a stretch the reference was given is one the target may take
+            for (size_t k = 0; k < loB.size(); ++k)
+            {
+                const double sTau = (tau[k + 1] - tau[k]) / step;
+                if (rigid[k] && std::fabs (sTau - 1.0) <= 1e-9)
+                    continue;                            // consonants keep their length
+                const double s = sTau + (refMove[k + 1] - refMove[k]) / step;
+                loB[k] = pyMax (cfg.monotoneMinSlope, pyMin (loB[k], s));
+                hiB[k] = pyMin (cfg.edgeMaxSlope, pyMax (hiB[k], s));
+            }
     }
     FullDisplacement full;
     if (moved && ! fullDisplacement (gFull, t, loB, hiB, classes, nFrames, fhop, step, cfg, options.holdHead,
@@ -708,12 +731,58 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     Mask useT (N, 0), useR (N, 0);
     const bool haveT = tgtOctave != nullptr && ! tgtOctave->empty();
     const bool haveR = refOctave != nullptr && ! refOctave->empty();
-    if (cfg.octaveFold && (haveT || haveR))
+    const bool foldable = cfg.octaveFold && (haveT || haveR);
+    std::vector<double> cc, rc;
+    if (foldable)
     {
         const std::vector<OctaveSpan> kNone;
-        std::vector<double> cc = c, rc = r0;
+        cc = c;
+        rc = r0;
         foldOctaveSpans (cc, t, haveT ? *tgtOctave : kNone);
         foldOctaveSpans (rc, tau, haveR ? *refOctave : kNone);
+    }
+    // the octave stretch by stretch: the reference is compared an octave lower / higher there, like with another K
+    std::vector<OctaveStretch>& stretches = out.octaveStretches;
+    if (options.octavePerStretch && P.octaveAuto && ! gated)
+    {
+        std::vector<double> foldT, foldR;
+        if (foldable)
+        {
+            foldT.resize (N);
+            foldR.resize (N);
+            for (size_t k = 0; k < N; ++k)
+            {
+                foldT[k] = std::isfinite (c[k]) ? cc[k] - c[k] : 0.0;
+                foldR[k] = std::isfinite (r0[k]) ? rc[k] - r0[k] : 0.0;
+            }
+        }
+        stretches = octaveStretches (c, r0, Km, foldT, foldR, both, step);
+        for (const auto& o : stretches)
+            for (int64_t k = o.g0; k < o.g1; ++k)
+            {
+                r0[(size_t) k] = r0[(size_t) k] + o.cents;
+                if (foldable)
+                    rc[(size_t) k] = rc[(size_t) k] + o.cents;
+            }
+    }
+    {
+        size_t q = 0;
+        int64_t nBelow = 0, nSame = 0, nAbove = 0;
+        for (size_t k = 0; k < N; ++k)
+        {
+            while (q < stretches.size() && (int64_t) k >= stretches[q].g1)
+                ++q;
+            if (! both[k])
+                continue;
+            const double o = kOct + (q < stretches.size() && (int64_t) k >= stretches[q].g0 ? stretches[q].cents : 0.0);
+            ++(o < -600.0 ? nBelow : o > 600.0 ? nAbove : nSame);
+        }
+        dbg.octaveBelowS = (double) nBelow * step;
+        dbg.octaveSameS = (double) nSame * step;
+        dbg.octaveAboveS = (double) nAbove * step;
+    }
+    if (foldable)
+    {
         for (size_t k = 0; k < N; ++k)
         {
             const double ft = std::isfinite (c[k]) ? cc[k] - c[k] : 0.0;     // candidate change of c
@@ -743,6 +812,8 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
             }
         }
     }
+    release (cc);
+    release (rc);
     std::vector<double> r (N), e (N), rRef;
     if (keep || layers)
         rRef.resize (N);
@@ -754,6 +825,25 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
             rRef[k] = r0[k] + K;                         // debug['r_ref']: with a transposition on top, too
     }
     release (r0);
+    // the reference's own edits in pitch: rSung and rEdit are what it sang and what it sings now; r (and e) become the one
+    // nearer to the target, by which the steps below decide what is an octave error or another line
+    std::vector<double> rSung, rEdit;
+    if (refShift != nullptr)
+    {
+        rSung = r;
+        rEdit.resize (N);
+        for (size_t k = 0; k < N; ++k)
+        {
+            rEdit[k] = r[k] + refShift[k];
+            if (! rRef.empty())
+                rRef[k] = rRef[k] + refShift[k];
+            if (both[k] && std::fabs (rEdit[k] - c[k]) < std::fabs (e[k]))
+            {
+                r[k] = rEdit[k];
+                e[k] = r[k] - c[k];
+            }
+        }
+    }
     if (cancelled())
         return fail ("cancelled");
     Mask octErr = octaveErrFlags (e, both, iround (cfg.octaveErrWindowS / step),
@@ -845,10 +935,25 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     int64_t nHold = 0;
     if (! gated)
     {
-        std::vector<double> x (N);
+        std::vector<double> x (N), dsEdit;
+        if (refShift != nullptr)                         // ds: of what the reference sang; dsEdit: of what it sings now
+        {
+            Mask unused;
+            slowDifference (rEdit, c, valid, voicedT, maxPs, cfg, dsEdit, unused);
+            slowDifference (rSung, c, valid, voicedT, maxPs, cfg, ds, unused);
+            for (size_t k = 0; k < N; ++k)
+                e[k] = both[k] ? rEdit[k] - c[k] : 0.0;
+        }
         for (size_t k = 0; k < N; ++k)
             x[k] = ok[k] ? ds[k] : 0.0;
         deadzoneKnee (x.data(), N, P.pitchToleranceCents, cfg.tolKnee, x.data());
+        if (refShift != nullptr)
+            for (size_t k = 0; k < N; ++k)
+                if (ok[k])
+                {
+                    x[k] = x[k] + (dsEdit[k] - ds[k]);
+                    ds[k] = dsEdit[k];
+                }
         for (size_t k = 0; k < N; ++k)
             x[k] = wp[k] * x[k];
         other = otherNotes (ok, far, voicedT, step);

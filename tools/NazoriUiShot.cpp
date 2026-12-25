@@ -55,7 +55,7 @@ struct FakeEvent
     double length = 6.0, songStart = 12.0;
     double pitchAmount = 0.7, timingAmount = 0.8;
     TakeState takeState = TakeState::ok;
-    bool noReference = false;
+    bool noReference = false, ofReference = false;
     EditMode mode = EditMode::editable;
 
     static constexpr double kMinLen = 0.67, kMaxLen = 1.5;   // the planner's bounds for unedited voiced notes (보통)
@@ -195,13 +195,15 @@ struct FakeEvent
         e->mode = mode;
         e->takeState = takeState;
         e->noReference = noReference;
-        e->ghosts = noReference ? std::vector<EditGhost>() : ghosts;
+        e->ofReference = ofReference;
+        const bool alone = noReference || ofReference;
+        e->ghosts = alone ? std::vector<EditGhost>() : ghosts;
         e->protectedAreas = areas;
         e->orphans = orphans;
         e->scale = scale;
         const size_t n = rec.size();
         e->notes.resize (n);
-        const bool automatic = takeState == TakeState::ok && ! noReference;
+        const bool automatic = takeState == TakeState::ok && ! alone;
         for (size_t i = 0; i < n; ++i)
         {
             const auto& r = rec[i];
@@ -217,7 +219,7 @@ struct FakeEvent
             const bool off = ! automatic || inArea (i) || r.ghost < 0;
             const double ps = off ? 0.0 : (p.set & prop::pitchStrength) ? p.ps : pitchAmount;
             const double ts = off ? 0.0 : (p.set & prop::timingStrength) ? p.ts : timingAmount;
-            const auto* g = r.ghost >= 0 && ! noReference ? &ghosts[(size_t) r.ghost] : nullptr;
+            const auto* g = r.ghost >= 0 && ! alone ? &ghosts[(size_t) r.ghost] : nullptr;
             en.autoCentre = r.centre + ps * ((g != nullptr ? g->centre : (double) r.centre) - r.centre);
             en.autoU0 = r.t0 + ts * ((g != nullptr ? g->u0 : r.t0) - r.t0);
             en.autoU1 = r.t1 + ts * ((g != nullptr ? g->u1 : r.t1) - r.t1);
@@ -345,7 +347,7 @@ struct FakeEvent
             const auto& p = pins[i];
             const double driftF = (p.set & prop::drift) ? p.drift / 100.0 : en.driftStartPct / 100.0;
             const double vibF = (p.set & prop::vibrato) ? p.vibrato / 100.0 : 1.0;
-            const auto* g = rec[i].ghost >= 0 && ! noReference ? &ghosts[(size_t) rec[i].ghost] : nullptr;
+            const auto* g = rec[i].ghost >= 0 && ! alone ? &ghosts[(size_t) rec[i].ghost] : nullptr;
             // the output -> take mapping inside the note: linear, through its time handles (F6)
             std::vector<std::pair<double, double>> warp { { en.u0, en.t0 } };
             for (const auto& h : en.timeHandles)
@@ -507,6 +509,13 @@ struct FakeModel : EditorActions
         state.hasReference = false;
         for (const auto& t : state.tracks)
             state.hasReference = state.hasReference || t.role == Role::reference;
+    }
+    struct MixCall { int track; TrackMix mix; String what; int gesture; };
+    std::vector<MixCall> mixes;
+    void setTrackMix (int i, const TrackMix& m, const String& what, int gesture) override
+    {
+        mixes.push_back ({ i, m, what, gesture });
+        state.tracks[(size_t) i].mix = m;
     }
     void setParams (const Params& p) override { ++paramCalls; state.params = p; }
     void changeParams (const Params& p, const String& what, int gesture) override { setParams (p); changes.push_back ({ what, gesture }); }
@@ -1071,6 +1080,17 @@ static StringArray layoutProblems (Component& view, const std::vector<std::pair<
             const auto font = b->getLookAndFeel().getTextButtonFont (*b, b->getHeight());
             if (GlyphArrangement::getStringWidth (font, b->getButtonText()) > (float) b->getWidth() - 6.0f)
                 problems.add ("button \"" + b->getButtonText() + "\" does not fit");
+            ++checkedTexts;
+        }
+        else if (auto* bar = dynamic_cast<ShareBar*> (c); bar != nullptr && bar->isVisible())
+        {
+            float w = 0.0f;                     // (its name at the left, its value at the right, a little between them)
+            for (const auto& t : bar->texts())
+                w += GlyphArrangement::getStringWidth (uiFont (15.0f), t) + (w > 0.0f ? 6.0f : 0.0f);
+            if (w > (float) bar->getWidth() - 12.0f)
+                problems.add ("bar \"" + bar->texts().front() + "\" does not fit (" + String (w, 0) + " > " + String (bar->getWidth() - 12) + ")");
+            if (bar->getHeight() < 18)
+                problems.add ("bar \"" + bar->texts().front() + "\" is " + String (bar->getHeight()) + " px high");
             ++checkedTexts;
         }
     }
@@ -2093,8 +2113,8 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         { "note_far_off", nullptr, [] (EditView& v) { v.offBySeconds = -1.02f; v.headLostSeconds = 0.12f; }, u8"기준보다 1.02초 늦음 — 이벤트를 그만큼 앞으로 옮기세요", true,
           [] (ViewState& s) { s.tracks[1].offBySeconds = -1.02f; s.tracks[1].offRegions = 2; s.tracks[1].headLostSeconds = 0.12f; } },
         { "note_readonly", [] (FakeEvent& e) { e.mode = EditMode::readOnly; }, nullptr, u8"읽기 전용", false },
-        { "note_reference", [] (FakeEvent& e) { e.mode = EditMode::reference; e.rec.clear(); e.pins.clear(); }, nullptr,
-          u8"기준 트랙은 편집하지 않습니다", false },
+        { "note_reference", [] (FakeEvent& e) { e.ofReference = true; }, nullptr, u8"기준 트랙 — 여기서 고친 음을 다른 트랙이 따라갑니다", true,
+          [] (ViewState& s) { s.tracks[0].editedNotes = 4; } },
         { "note_analysing", [] (FakeEvent& e) { e.mode = EditMode::analysing; e.rec.clear(); e.pins.clear(); e.ghosts.clear(); },
           [] (EditView& v) { v.progress = 0.42f; }, u8"분석 중 42%", false,
           [] (ViewState& s) { s.tracks[1].state = TrackState::analysing; s.tracks[1].progress = 0.42f; } },
@@ -2149,8 +2169,9 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         const String name (sc.png);
         if (name == "note_gated")
             extraOk = insp.gatedNote.isVisible() && st.ghosts == 8;
-        else if (name == "note_manual_only")
-            extraOk = st.ghosts == 0 && insp.gatedNote.isVisible();
+        else if (name == "note_manual_only" || name == "note_reference")
+            extraOk = st.ghosts == 0 && insp.gatedNote.isVisible() && insp.gatedNote.getText() == (name == "note_reference"
+                          ? ko (u8"기준 트랙: 강도 효과 없음") : ko (u8"기준 없음: 강도 효과 없음")) && fitsHintBar (view.hintFor (&insp.gatedNote));
         else if (name == "note_orphans")
         {
             const auto menu = panel.createOrphanMenu();
@@ -2167,11 +2188,9 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
                       && lastEdit.endsWith (ko (u8": 볼륨, 포먼트, 전환 속도, 어택, 디테일"));
             extra = String (items) + " menu items, " + lastEdit;
         }
-        else if (name == "note_readonly" || name == "note_analysing" || name == "note_waiting" || name == "note_error" || name == "note_reference")
+        else if (name == "note_readonly" || name == "note_analysing" || name == "note_waiting" || name == "note_error")
         {
             extraOk = ! panel.toolButtons[(int) EditTool::pitch]->isEnabled() && panel.toolButtons[(int) EditTool::select]->isEnabled();
-            if (name == "note_reference")
-                extraOk = extraOk && st.ghosts == 8 && st.notes == 0;
             if (name == "note_analysing" || name == "note_error")
                 extraOk = extraOk && st.emptyText;
         }
@@ -2191,7 +2210,7 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
     model.state.tracks = plainTracks;
     model.state.selectedTrack = 1;
 
-    //------------------------------------------------------------------ notes the alignment was not sure of (EditNote::autoWeight)
+    //------------------------------------------------------------------ notes that got less of the correction (EditNote::autoWeight)
     {
         model.decorate = [] (EditView& v)
         {
@@ -2220,10 +2239,10 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         canvas.setSelection ({ 2 });
         insp.pitchValue.onTyped ("+1");             // set by hand: the notice goes
         refresh();
-        const bool gone = ! insp.gatedNote.isVisible() && ! canvas.hoverHintAt (canvas.noteBox (2).getCentre()).contains (ko (u8"확실하지"));
+        const bool gone = ! insp.gatedNote.isVisible() && ! canvas.hoverHintAt (canvas.noteBox (2).getCentre()).contains (ko (u8"소리가 적어"));
         check (ko (u8"a note that got less of the correction says so in the inspector and under the mouse, with what to do; not one with nothing to hear, nor one set by hand"),
-               one == ko (u8"불확실: 자동 보정 40 %만") && hover.contains (ko (u8"음정 보정을 40 %만")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
-                   && ! plainHover.contains (ko (u8"확실하지")) && quiet && more == ko (u8"불확실한 음 2개: 덜 보정함") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
+               one == ko (u8"기준 소리 적음: 보정 40 %") && hover.contains (ko (u8"음정 보정을 40 %만")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
+                   && ! plainHover.contains (ko (u8"소리가 적어")) && quiet && more == ko (u8"기준 소리 적은 음 2개: 덜 보정") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
                one + " | " + more + " | " + hover + " | " + String ((int) quiet) + String ((int) gone));
         model.decorate = nullptr;
     }
@@ -3022,6 +3041,34 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         model.state.tracks[2].editedNotes = 3;
         refresh();
         const auto narrowGated = view.trackList.rows[1]->statusLabel.getText(), narrowManual = view.trackList.rows[2]->statusLabel.getText();
+        {
+            // one bar for the track's mix: it keeps the proportions of the three
+            auto& r = *view.trackList.rows[1];
+            const bool one = r.allMix.isVisible() && ! r.pitchMix.isVisible() && ! view.trackList.rows[0]->allMix.isVisible();
+            const auto full = r.allMix.texts();
+            model.state.tracks[1].mix = { 1.0, 0.5, 0.0 };
+            refresh();
+            const auto apart = r.allMix.texts();
+            const bool barFits = problemsNow().isEmpty();
+            r.allMix.onDragStart();
+            r.allMix.setValue (0.3, sendNotificationSync);
+            r.allMix.setValue (0.6, sendNotificationSync);
+            r.allMix.onDragEnd();
+            refresh();
+            const auto m = model.state.tracks[1].mix;
+            r.allMix.onDragStart();
+            r.allMix.setValue (0.0, sendNotificationSync);
+            r.allMix.setValue (1.0, sendNotificationSync);
+            r.allMix.onDragEnd();
+            refresh();
+            const auto back = model.state.tracks[1].mix;
+            check (ko (u8"a narrow row has one bar (믹스 100 %); with three different shares it names them (100·50·0), a drag to 60 % scales them (60·30·0), "
+                       "through 0 and back they are as they were"),
+                   one && full == std::vector<String> { ko (u8"믹스"), "100 %" } && apart == std::vector<String> { ko (u8"100·50·0") } && barFits
+                       && m.sameMix ({ 0.6, 0.3, 0.0 }) && back.sameMix ({ 1.0, 0.5, 0.0 }) && model.mixes.back().what == ko (u8"트랙 믹스"),
+                   apart.front() + " | " + String (m.pitch, 2) + " " + String (m.timing, 2) + " " + String (m.level, 2) + " | " + String (back.pitch, 2) + " " + String (back.timing, 2));
+            model.mixes.clear();
+        }
         // the hint of a narrow row names the whole state and the share, in readable letters
         model.state.tracks = sampleState().tracks;
         refresh();
@@ -4592,40 +4639,36 @@ static void noteEditorUseTests (const String& prefix, Component& frame, MainView
         canvas.setTool (EditTool::select);
     }
 
-    //------------------------------------------------------------------ a reference event: its own notes, dotted; why there are none
+    //------------------------------------------------------------------ an event of the reference track: edited as any other
     {
         auto ref = sampleEvent();
-        ref.mode = EditMode::reference;
-        ref.rec.clear();
-        ref.pins.clear();
+        ref.ofReference = true;
+        for (auto& p : ref.pins)
+            p = {};
         begin (ref);
         model.state.selectedTrack = 0;
         refresh();
         (void) snapshot (frame);
         const auto drawn = canvas.lastPaint();
-        ref.ghosts.clear();
-        auto emptyText = [&] (std::function<void (EditView&)> how) -> String
-        {
-            begin (ref);
-            model.state.selectedTrack = 0;
-            model.decorate = std::move (how);
-            model.publish();
-            refresh();
-            (void) snapshot (frame);
-            if (! canvas.lastPaint().emptyText || canvas.lastPaint().texts.empty() || ! canvasTextProblems (canvas).isEmpty())
-                return {};
-            return canvas.lastPaint().texts.back().text;
-        };
-        const auto none2 = emptyText (nullptr);
-        const auto why = ko (u8"오류 — 이벤트가 너무 김");
-        const auto message = emptyText ([&why] (EditView& v) { v.message = why; });
-        const auto pending = emptyText ([] (EditView& v) { v.ghostsPending = true; v.progress = 0.42f; });
-        png ("note_reference_pending");
-        check ("a reference event: its own notes dotted (8) with nothing to edit; while they are being found the view says so with the "
-               "progress, without any it says why",
-               drawn.ghosts == 8 && drawn.notes == 0 && ! drawn.emptyText && pending == ko (u8"기준 음을 찾는 중 42%") && message == why
-                   && none2 == ko (u8"기준 이벤트에서 찾은 음이 없습니다"),
-               String (drawn.ghosts) + " | " + pending + " | " + message + " | " + none2);
+        const auto before = shown().notes[2].centre;
+        const auto c = canvas.noteBox (2).getCentre();
+        canvas.setTool (EditTool::pitch);
+        const auto to = c - Point<float> (0.0f, (float) canvas.laneHeight());
+        canvas.beginGesture (c, none);
+        for (int k = 1; k <= 4; ++k)
+            canvas.dragGesture (c + (to - c) * (0.25f * (float) k), none);
+        canvas.endGesture (to, none);
+        refresh();
+        canvas.setTool (EditTool::select);
+        const auto after = shown().notes[2].centre;
+        click (panel.scaleButton);
+        refresh();
+        const bool canAsk = panel.scaleChooser.suggestButton.isEnabled();
+        click (panel.scaleButton);
+        refresh();
+        check ("an event of the reference track: its notes (9), none dotted; a note dragged up a lane is a semitone higher; its key can be asked for",
+               drawn.ghosts == 0 && drawn.notes == 9 && std::abs (after - before - 100.0) <= 50.0 && after > before && canAsk,
+               String (drawn.notes) + " notes, " + String (drawn.ghosts) + " dotted, " + String (before, 1) + " -> " + String (after, 1));
         model.state.selectedTrack = 1;
         model.decorate = nullptr;
     }
@@ -5880,6 +5923,91 @@ int main (int argc, char* argv[])
         check ("click on a track row -> selectTrack (1)", model.selectCalls == 1 && model.state.selectedTrack == 1);
     }
     {
+        // a track's own mix: three bars in a wide row
+        auto& r1 = *view.trackList.rows[1];
+        const auto& r0 = *view.trackList.rows[0];
+        const bool there = r1.pitchMix.isVisible() && r1.timingMix.isVisible() && r1.levelMix.isVisible() && ! r1.allMix.isVisible()
+                           && ! r0.pitchMix.isVisible() && ! r0.allMix.isVisible() && r0.getHeight() < r1.getHeight();
+        const auto atStart = r1.pitchMix.texts();
+        const int selects = model.selectCalls;
+        auto middle = [] (Component& c) { return c.getLocalBounds().toFloat().getCentre(); };
+        drag (r1.pitchMix, middle (r1.pitchMix), middle (r1.pitchMix) - Point<float> (30.0f, 0.0f));
+        refresh();
+        const auto one = model.mixes;
+        const bool oneStep = ! one.empty() && std::all_of (one.begin(), one.end(), [&] (const FakeModel::MixCall& c)
+                                 { return c.track == 1 && c.gesture == one.front().gesture && c.gesture != 0 && c.what == ko (u8"음정 믹스") && c.mix.timing == 1.0 && c.mix.level == 1.0; });
+        check ("a target's row has 음정 / 박자 / 레벨 bars at 100 %, the reference's none; 음정 dragged 30 px to the left: 70 %, one step, nothing else moves, "
+               "the row is not selected by it",
+               there && atStart == std::vector<String> { ko (u8"음정"), "100 %" } && oneStep && std::abs (one.back().mix.pitch - 0.70) < 0.011
+                   && r1.pitchMix.texts().back() == String (roundToInt (100.0 * one.back().mix.pitch)) + " %" && model.selectCalls == selects,
+               one.empty() ? String ("no call") : String (one.back().mix.pitch, 3) + " " + one.back().what + " " + String ((int) one.size()) + " calls");
+        model.mixes.clear();
+        drag (r1.levelMix, middle (r1.levelMix), middle (r1.levelMix) - Point<float> (500.0f, 0.0f));
+        refresh();
+        const auto low = model.state.tracks[1].mix;
+        const int steps = model.mixes.empty() ? 0 : model.mixes.back().gesture;
+        r1.pitchMix.mouseDoubleClick (mk (r1.pitchMix, { 5.0f, 5.0f }, { 5.0f, 5.0f }, 2, false));
+        refresh();
+        check ("레벨 dragged far to the left: 0 %, another step; a double-click on 음정: 100 %, the level stays",
+               low.level == 0.0 && std::abs (low.pitch - 0.70) < 0.011 && steps != one.back().gesture && model.state.tracks[1].mix.pitch == 1.0
+                   && model.state.tracks[1].mix.level == 0.0, String (low.pitch, 2) + " / " + String (low.level, 2));
+        // the state of a moment ago does not pull a held bar back
+        r1.timingMix.mouseDown (mk (r1.timingMix, { 60.0f, 10.0f }, { 60.0f, 10.0f }, 1, false));
+        r1.timingMix.mouseDrag (mk (r1.timingMix, { 20.0f, 10.0f }, { 60.0f, 10.0f }, 1, true));
+        const double held = model.state.tracks[1].mix.timing;
+        r1.timingMix.mouseUp (mk (r1.timingMix, { 20.0f, 10.0f }, { 60.0f, 10.0f }, 1, true));
+        check ("박자 dragged by 40 px: 60 %", std::abs (held - 0.60) < 0.011, String (held, 3));
+        // every hint of the bars fits; the level's names what it did
+        const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+        auto fits = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+        model.state.tracks[1].levelDb = -13.7f;
+        refresh();
+        const auto level = view.hintFor (&r1.levelMix);
+        String tooLong;
+        for (auto* b : { &r1.pitchMix, &r1.timingMix, &r1.levelMix, &r1.allMix })
+            if (! fits (view.hintFor (b)))
+                tooLong << view.hintFor (b) << " | ";
+        check ("the bars' hints fit the hint bar; the level's says how much it moved the track", tooLong.isEmpty() && level.endsWith ("-13.7 dB"), tooLong + level);
+        model.state.tracks[1].levelDb = 0.0f;
+
+        // sung an octave away
+        struct Case { float below, above; const char* row; };
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        bool said = true;
+        String all;
+        for (const auto& k : { Case { 1.0f, 0.0f, u8"완료 · 한 옥타브 아래" }, Case { 0.0f, 0.95f, u8"완료 · 한 옥타브 위" }, Case { 0.31f, 0.0f, u8"완료 · 일부 한 옥타브 아래" },
+                               Case { 0.2f, 0.1f, u8"완료 · 일부 한 옥타브 위·아래" }, Case { 0.004f, 0.0f, u8"완료" }, Case { nan, nan, u8"완료" } })
+        {
+            model.state.tracks[1].octaveBelowShare = k.below;
+            model.state.tracks[1].octaveAboveShare = k.above;
+            refresh();
+            const auto text = r1.statusLabel.getText(), hint = view.hintFor (&r1);
+            const bool octave = ko (k.row) != ko (u8"완료");
+            said = said && text == ko (k.row) && fits (hint) && (octave ? hint == octaveHint (model.state.tracks[1]) : hint == takeStateHint (TakeState::ok));
+            all << text << " | ";
+        }
+        check ("a track sung an octave away says so, and its hint what that means", said, all);
+        model.state.tracks[1].octaveBelowShare = model.state.tracks[1].octaveAboveShare = nan;
+
+        // the reference's row: its edits, and why one of its events plays without them
+        model.state.tracks[0].editedNotes = 3;
+        refresh();
+        const auto edits = r0.statusLabel.getText();
+        model.state.tracks[0].state = TrackState::longEvent;
+        model.state.tracks[0].maxEventMinutes = 20;
+        model.state.tracks[0].longRegions = 1;
+        refresh();
+        const auto bad = r0.statusLabel.getText(), badHint = view.hintFor (view.trackList.rows[0]), status = view.statusLabel.getText();
+        check ("the reference's row: its edits; an event too long for them, in the status line too",
+               edits == ko (u8"기준 · 편집 3") && bad.contains (ko (u8"너무 김")) && badHint.contains (ko (u8"20분")) && fits (badHint) && status.contains (ko (u8"이벤트가 너무 김")),
+               edits + " | " + bad + " | " + badHint + " | " + status);
+        model.state.tracks[0].state = TrackState::idle;
+        model.state.tracks[0].editedNotes = 0;
+        model.state.tracks[1].mix = {};
+        model.mixes.clear();
+        refresh();
+    }
+    {
         // knobs: link on -> both amounts move by the same delta
         model.state.params = Params();
         refresh();
@@ -5900,6 +6028,17 @@ int main (int argc, char* argv[])
         refresh();
         check ("link off: moving pitch leaves timing alone", model.state.params.timingAmount == timingBefore
                && model.state.params.pitchAmount < timingBefore);
+        // the level match
+        auto& ls = view.levelKnob.slider;
+        const bool levelAtStart = ls.getValue() == 1.0 && model.state.params.levelAmount == 1.0;
+        drag (ls, ls.getLocalBounds().toFloat().getCentre(), ls.getLocalBounds().toFloat().getCentre() + Point<float> (0.0f, 50.0f));
+        refresh();
+        const double level = model.state.params.levelAmount;
+        ls.mouseDoubleClick (mk (ls, { 10.0f, 10.0f }, { 10.0f, 10.0f }, 2, false));
+        refresh();
+        check (ko (u8"레벨 맞춤: 100 % to begin with, dragged down it is less, a double-click: 100 % again"),
+               levelAtStart && level < 0.95 && level > 0.0 && model.state.params.levelAmount == 1.0
+                   && model.changes.back().first == ko (u8"레벨 맞춤"), String (level, 3));
         // double-click resets
         ps.mouseDoubleClick (mk (ps, { 10.0f, 10.0f }, { 10.0f, 10.0f }, 2, false));
         refresh();

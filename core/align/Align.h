@@ -109,7 +109,8 @@ struct AlignConfig
     double supportHi = 6.0;              // support_range[1]
     double neighbourShiftS = 0.5;        // neighbour_shift_s
     double trustedConf = 0.7;            // trusted_conf
-    double rigidConf = 0.4;              // rigid_conf: phrases at or below it move rigidly (= plan.PlanConfig.conf_lo)
+    double rigidConf = -1.0;             // rigid_conf: phrases at or below it move rigidly (= plan.PlanConfig.conf_lo: none
+                                         //   since 1.1.0, but those without any evidence; see there)
     // time map (timemap.fit_map)
     double mapWeight = 1.0;              // map_weight
     double mapKappaMin = 0.03;           // map_kappa_min

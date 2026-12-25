@@ -78,11 +78,33 @@ public:
     juce::Slider slider;
 };
 
+/** A share (0 .. 100 %) as a bar, filled as far as its value, with its name and the value on it. A drag moves it (1 % a
+    pixel; with Ctrl / Cmd finely), a double-click sets 100 %. */
+class ShareBar : public juce::Slider
+{
+public:
+    explicit ShareBar (const juce::String& name);
+    /** The value, and another text for it than "80 %" (empty: that), unless the user holds the bar. */
+    void show (double share, const juce::String& text = {});
+    void paint (juce::Graphics&) override;
+    /** What stands on the bar (one text alone when another text is set). */
+    std::vector<juce::String> texts() const;
+
+    const juce::String name;
+
+private:
+    juce::String other;
+};
+
 class TrackRow : public juce::Component
 {
 public:
     TrackRow();
     void update (const TrackView&, bool selected);
+    /** 58, and more with the track's mix (a target). */
+    int idealHeight() const noexcept { return ! hasMix() ? kRowHeight : narrow ? kNarrowMixRowHeight : kMixRowHeight; }
+    bool hasMix() const noexcept { return view.role == Role::target; }
+    static constexpr int kRowHeight = 58, kMixRowHeight = 80, kNarrowMixRowHeight = 76;
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -90,8 +112,13 @@ public:
     juce::TextButton refButton, targetButton;
     juce::Label nameLabel, statusLabel;
     juce::Label shareLabel;             // "일치도 94%": the engine's weighted matched share (targets with one)
+    /** The track's own share of 음정 강도, 박자 강도 and 레벨 맞춤; in a narrow row one bar for the three (a drag keeps their
+        proportions). */
+    ShareBar pitchMix, timingMix, levelMix, allMix;
     std::function<void (Role)> onRole;
     std::function<void()> onSelect;
+    /** The user moved a bar: the track's mix now, what it is called in the history, and the drag it is part of. */
+    std::function<void (const TrackMix&, const juce::String& what, int gesture)> onMix;
     TrackView view;
     bool selected = false;
     /** Narrow (next to the note editor): name and a short status, no role buttons; the full status in the hint. */
@@ -101,8 +128,11 @@ public:
     static juce::String selectHint();
 
 private:
+    void showMix();
     juce::String fullStatus, shortStatus;   // the status text, and the shorter one used when the row is narrow
     bool narrow = false;
+    TrackMix dragged;                       // the mix when the drag began
+    int gesture = 0;
 };
 
 /** The status of a narrow track row ("분석 42%", "완료 · 편집 12" ...). */
@@ -119,7 +149,6 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    static constexpr int kRowHeight = 58;
     juce::Label title, emptyLabel;
     juce::Viewport viewport;
     juce::Component content;
@@ -127,6 +156,7 @@ public:
     IconButton foldButton { IconButton::Icon::foldLeft };
     std::function<void (int, Role)> onRole;
     std::function<void (int)> onSelect;
+    std::function<void (int, const TrackMix&, const juce::String& what, int gesture)> onMix;
     std::function<void()> onFold;
 
 private:
@@ -269,7 +299,7 @@ public:
     CurveView curveView;
     juce::Label legendRef, legendTarget, legendCorrected;
     juce::Label mainTitle, advancedTitle;
-    Knob timingKnob, pitchKnob, detailKnob, transposeKnob, fineKnob, maxShiftKnob, timingTolKnob, pitchTolKnob;
+    Knob timingKnob, pitchKnob, levelKnob, detailKnob, transposeKnob, fineKnob, maxShiftKnob, timingTolKnob, pitchTolKnob;
     juce::TextButton linkButton, protectButton;
     juce::Label octaveLabel, matchLabel, flexLabel, protectLabel;
     ChoiceButtons octaveChoice, matchChoice, flexChoice;
@@ -381,6 +411,10 @@ juce::String takeStateManualHint (TakeState);
 /** A target without a reference whose events are corrected by hand only (TrackView::manualOnly, DESIGN_edit 3.5). */
 juce::String manualOnlyText();
 juce::String manualOnlyHint();
+/** "한 옥타브 아래" where (nearly) all of the track was sung an octave away from the reference, "일부 ..." where some of it was;
+    empty: none, or not known. And what that means. */
+juce::String octaveText (const TrackView&, bool shortForm);
+juce::String octaveHint (const TrackView&);
 /** "일치도 94%" (empty when the share is not known). */
 juce::String shareText (float share);
 /** Content cut at an event edge (TrackView::headLostSeconds / tailLostSeconds) is shown from this many seconds. */
@@ -405,7 +439,7 @@ void strokeCurve (juce::Graphics&, const juce::Path&, float thickness, bool asBa
 bool isFarOff (const TrackView&);
 juce::String offText (const TrackView&, bool shortForm);
 juce::String offHint (const TrackView&);
-/** A note that got less of the automatic pitch correction because the alignment was not sure there, by enough to hear. */
+/** A note that got less of the automatic pitch correction because the reference has little sound there, by enough to hear. */
 bool isDoubtful (const EditNote&) noexcept;
 /** The error states (error, readError, tooLong, longEvent, memoryLimit, refused). */
 bool isErrorState (TrackState);

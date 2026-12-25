@@ -211,6 +211,7 @@ void NazoriAudioProcessorEditor::poll()
     if (mainView == nullptr || doc == nullptr)
         return;
     ui::ViewState s;
+    s.params = doc->getParams();
     s.araBound = true;
     const auto tracks = doc->getTracks();
     trackSequences.clear();
@@ -260,6 +261,10 @@ void NazoriAudioProcessorEditor::poll()
         v.memoryLimitGB = (float) ((double) t.memoryLimitBytes / (double) (1 << 30));
         v.editedNotes = t.editedNotes;
         v.manualOnly = t.manualOnly;
+        v.mix = t.mix;
+        v.levelDb = t.levelDb;
+        v.octaveBelowShare = t.octaveBelowShare;
+        v.octaveAboveShare = t.octaveAboveShare;
         if (firstTarget < 0 && t.resolved == Role::target)
             firstTarget = (int) s.tracks.size();
         trackSequences.push_back (t.sequence);
@@ -272,7 +277,6 @@ void NazoriAudioProcessorEditor::poll()
     if (s.selectedTrack < 0)
         s.selectedTrack = firstTarget;
     s.hasReference = doc->hasReference();
-    s.params = doc->getParams();
     s.compare = doc->isComparing();
     s.compareMode = juce::jlimit (0, 2, doc->getCompareMode());
     s.bounceIncomplete = doc->bounceIncomplete.load();
@@ -348,6 +352,12 @@ void NazoriAudioProcessorEditor::setTrackRole (int i, Role r)
     if (doc != nullptr && i >= 0 && i < (int) trackSequences.size())
         doc->setTrackRole (trackSequences[(size_t) i], r);
     poll();
+}
+
+void NazoriAudioProcessorEditor::setTrackMix (int i, const TrackMix& mix, const juce::String& what, int gesture)
+{
+    if (doc != nullptr && i >= 0 && i < (int) trackSequences.size())
+        doc->setTrackMix (trackSequences[(size_t) i], mix, what, gesture);
 }
 
 void NazoriAudioProcessorEditor::setParams (const Params& p)
@@ -531,6 +541,7 @@ void NazoriAudioProcessorEditor::onNewSelection (const juce::ARAViewSelection& s
 //   playhead                               the play position's line: where, playing, painted strips, the last one's ms
 //   zoom FACTOR | scroll SECONDS           as the zoom buttons / the wheel do
 //   knob NAME V1 [V2 ...] | pitchbox       a knob dragged through these values; the toolbar's cents (compact layout)
+//   mix ROW BAR [V1 ...]                   a track row's bar (pitch timing level all) dragged through these values
 juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
 {
     using namespace nazori::ui;
@@ -639,7 +650,7 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
     if (k == "knob")                                // knob NAME V1 [V2 ...]: one drag through these values
     {
         struct { const char* name; Knob& knob; } const knobs[] = {
-            { "timing", mainView->timingKnob }, { "pitch", mainView->pitchKnob }, { "detail", mainView->detailKnob },
+            { "timing", mainView->timingKnob }, { "pitch", mainView->pitchKnob }, { "level", mainView->levelKnob }, { "detail", mainView->detailKnob },
             { "transpose", mainView->transposeKnob }, { "fine", mainView->fineKnob }, { "maxshift", mainView->maxShiftKnob } };
         for (const auto& x : knobs)
             if (t[2] == x.name)
@@ -651,6 +662,26 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
                 return "ok " + word (x.knob.slider.getTextFromValue (x.knob.slider.getValue()));
             }
         return "error: no knob " + t[2];
+    }
+    if (k == "mix")                                 // mix ROW BAR V1 [V2 ...]: a row's bar (pitch timing level all) dragged through these values
+    {
+        auto* row = mainView->trackList.rows[t[2].getIntValue()];
+        if (row == nullptr)
+            return "error: no row " + t[2];
+        auto& bar = t[3] == "pitch" ? row->pitchMix : t[3] == "timing" ? row->timingMix : t[3] == "level" ? row->levelMix : row->allMix;
+        if (! bar.isShowing())
+            return "error: not shown";
+        if (t.size() > 4)
+        {
+            bar.onDragStart();
+            for (int i = 4; i < t.size(); ++i)
+                bar.setValue (t[i].getDoubleValue(), juce::sendNotificationSync);
+            bar.onDragEnd();
+        }
+        juce::String said;
+        for (const auto& x : bar.texts())
+            said << word (x) << "/";
+        return "ok " + said.upToLastOccurrenceOf ("/", false, false);
     }
     if (k == "pitchbox")
         return juce::String (panel.pitchBox.isVisible() ? "ok shown" : "ok hidden") + " name=" + word (panel.pitchBox.name.getText())

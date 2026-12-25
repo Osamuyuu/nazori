@@ -27,7 +27,7 @@ thread, the Python with numba and all cores 37.6 s.
 | reference events (`ReferenceExtent`) | read by `plan ()` | also by `align ()`, and part of the alignment's key in the `EngineCache` |
 | alignment of an event | once | alone and with the recording beside it; the one with more evidence for the event is returned |
 | an edge of the event | sound could be moved out of it | `Job::holdHead / holdTail`: the sound starts or ends exactly there (`Plan::headHeldSeconds / tailHeldSeconds`) |
-| take-level gate | 0.5 | 0.15 (`kGateShare`) |
+| take-level gate | 0.5 | 0.15; none since 1.1.0 (section 17) |
 | archive of an analysis | format 1, analysis code 2 | format 2 (the take's place in the stretch), analysis code 3. An older blob is refused and the take analysed again |
 | notes | belong to the boundary edits | belong to the boundary edits and the spans of the note edits: `segmentNotes (.., TakeEdits, ..)` |
 | room of a note | | `RoomKind::held`: a protected area or a note with its own timing strength would give way |
@@ -343,6 +343,7 @@ Options of every command that corrects or analyses: the parameters, `--threads`,
 --archived                          both analyses in their archived form, as the plug-in uses them
 --memory-limit-mb M                 Job::memory: refuses a request above M MB
 --edits F --refs F --refs-out F --keep-layers --no-reference     the note editor's fields
+--level P  --ref-moves F            Params::levelAmount; Job::referenceMoves (section 17)
 ```
 
 With `--archived` and the inputs of a plug-in job (written by the test hook `NAZORI_TEST_DUMP_JOBS=DIR`: the takes, the
@@ -469,10 +470,10 @@ An event that is not corrected plays its original; the row, the status line and 
 
 | state | when | text on the row |
 |---|---|---|
-| `referenceMismatch` | matched share < `kGateShare` (0.15; 0.5 until the quality round of 2026-12-24) | 기준과 맞지 않아 원본 그대로 재생 |
+| `referenceMismatch` | matched share < `PlanConfig::gateShare`: never since 1.1.0 (0; before 0.15) | 기준과 맞지 않아 원본 그대로 재생 |
 | `referenceNotCovering` | no target sound lies under a reference event | 기준이 덮지 않아 원본 그대로 재생 |
-| `referenceSilent`, `referenceTooNoisy` | the reference has no sound in reach; more than 25 % of the target's sound lies below the pair's noise floor | 기준 트랙에 소리가 없어 원본 그대로 재생; 기준 트랙 잡음이 커서 원본 그대로 재생 |
-| `targetTooShort` | a mismatch of a take shorter than 0.5 s | 이벤트가 너무 짧음 · 원본 그대로 재생 |
+| `referenceSilent`, `referenceTooNoisy` | the reference has no sound in reach, or next to none under the event's sound (section 17); a mismatch (never since 1.1.0) with more than 25 % of the target's sound below the pair's noise floor | 기준 트랙에 소리가 없어 원본 그대로 재생; 기준 트랙 잡음이 커서 원본 그대로 재생 |
+| `targetTooShort` | a mismatch (never since 1.1.0) of a take shorter than 0.5 s | 이벤트가 너무 짧음 · 원본 그대로 재생 |
 | `targetSilent`, `midMixSilent` | no sound; no sound in the mid of two or more channels | 소리가 없음; 소리가 없음 (스테레오) |
 | `Status::memoryLimit` | a step asks for more than half of the physical memory (section 14.2) | 오류 — 메모리 부족 (이벤트를 나누세요) |
 | `JobState::longEvent` | the whole correction of the event would take more than a third of it | 오류 — 이벤트가 너무 김 · 원본 그대로 재생 |
@@ -680,3 +681,30 @@ NazoriCli notes ref.wav tgt.wav [options] [--edits F] [--dump F] [--key] [--atta
         select=all|I:J:K); --handle: addTimeHandle on note I at take time T, output time U (nan: where T plays). The new
         edits as JSON to --macro-out / --handle-out.
 ```
+
+## 17. What 1.1.0 added
+
+These parts have no twin in the Python reference (its planner and aligner have the same new defaults).
+
+- **Every phrase is corrected.** `PlanConfig::confLo / confHi` -1 / 0 and `AlignConfig::rigidConf` -1: the alignment's confidence no
+  longer takes anything away, and there is no take-level gate (`gateShare` 0). `Plan::matchedShare`, shown as 일치도, is a hint:
+  the share of the sound whose phrases the alignment is sure of (the weight of 1.0.0, 0 at 0.4, 1 at 0.7).
+- **Places without reference sound** (`followedConfidence`, EngineReal.cpp). A phrase of the target under which the reference
+  has less than a quarter of its sound (as aligned) stays as it was recorded, one with more than half of it is corrected in
+  full, between the two in part; one that the alignment is sure of is corrected in any case. A take with less than 5 % and
+  nothing sure plays its recording (`referenceSilent`).
+- **Octaves stretch by stretch** (`octaveStretches`, PlannerParts.cpp; `PlanOptions::octavePerStretch`). The octave of the take
+  is the median distance, as before. Where the take leaves it, a path over the compared points (five states, -2 to +2
+  octaves; a change costs 600 cents over 0.15 s, a third of that in a pause) finds the stretches in another octave; one needs
+  0.2 s of compared sound per octave. The reference is compared an octave lower or higher there (`Plan::octaveShifts`,
+  `octaveBelowShare`, `octaveAboveShare`).
+- **The level match** (`LevelMatch.h`, `Params::levelAmount`). Both takes' K-weighted power per 10 ms frame, the channels added up. The
+  gain is the ratio of the two over about a second of aligned sound, sound frames only, held together by the take's median where there is
+  little of it, smoothed, straight on across pauses; at most 24 dB, at most about 12 dB away from the median. A gain above
+  1 never lifts a sample peak of the recording above -1 dBFS. It is part of the plan (`AutomaticLayers::level`,
+  `Plan::gainLin`) and multiplied with the notes' own gains.
+- **The reference's own edits** (`ReferenceMoves`, `makeReferenceMoves`, `Job::referenceMoves`). The reference's recording is
+  analysed and aligned as it is; what its edits did (displacement, cents, gain per grid point of the reference) is read at
+  each place of the target through the alignment and added to the target's correction: the places move by as much, the
+  pitch the target is compared with moves too, and so does the level. The analyses and the alignment are not made again. A
+  reference note that is muted is not followed: the level beside it goes on.

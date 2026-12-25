@@ -361,6 +361,11 @@ struct CorrectedRender
     double matchedShare = std::numeric_limits<double>::quiet_NaN();
     double coveredShare = std::numeric_limits<double>::quiet_NaN();
     double soundSeconds = 0.0;
+    /** Plan::octaveBelowShare / octaveAboveShare: how much of what it sings lies an octave (or more) under / over the
+        reference; Plan::levelDb: how much louder the level match made it on the whole. */
+    double octaveBelowShare = std::numeric_limits<double>::quiet_NaN();
+    double octaveAboveShare = std::numeric_limits<double>::quiet_NaN();
+    double levelDb = 0.0;
     /** Plan::headLostSeconds / tailLostSeconds: content the plan moved before the event's start / after its end,
         which the render (the event's own samples) does not play: the editor asks to extend the event. */
     double headLostSeconds = 0.0, tailLostSeconds = 0.0;
@@ -465,6 +470,9 @@ struct ModificationShared
     };
     Effective effective() const;
     void setEffective (std::shared_ptr<const ModificationEdits>, uint32_t previewSerial);
+    /** The committed edits alone: what the targets follow when an event of the reference track is edited (its render follows
+        the drag, theirs the edit). Never null. */
+    std::shared_ptr<const ModificationEdits> committed() const;
 
 private:
     mutable std::mutex refsMutex;
@@ -483,6 +491,7 @@ private:
     uint64_t refsClock = 0, refsKept = 0;        // refsKept: refsClock at the last keepRefs
     mutable std::mutex effectiveMutex;
     Effective current;
+    std::shared_ptr<const ModificationEdits> committedEdits;
 };
 
 enum class JobState : int
@@ -753,10 +762,24 @@ private:
 };
 
 /** Per document, shared with workers (a job that outlives the document controller still has it). */
+/** The plans of the reference track's edited events (Job::planOnly), by what they are made from: every target under such an
+    event follows the same one. The ones used last stay, 32 or 64 MB at most. */
+class EditedPlans
+{
+public:
+    std::shared_ptr<const Plan> find (uint64_t key);
+    void put (uint64_t key, std::shared_ptr<const Plan>);
+
+private:
+    std::mutex mutex;
+    std::list<std::pair<uint64_t, std::shared_ptr<const Plan>>> plans;      // most recently used first
+};
+
 struct DocShared
 {
     Rcu rcu;
     AnalysisCache analyses;
+    EditedPlans editedPlans;
     /** The engine's alignment cache (core/Engine.h EngineCache): a parameter change other than flexibility / protect
         re-runs only plan + render (analyses are cached above, by the shell's own keys, so none here). 16 alignments,
         128 MB at most (an alignment holds ~17 KB per second of target). */

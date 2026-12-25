@@ -36,6 +36,7 @@
 #include "AnalysisData.h"
 #include "EngineInternal.h"
 #include "EngineSupport.h"
+#include "LevelMatch.h"
 #include "RenderBridge.h"
 
 #include "../align/Align.h"
@@ -47,6 +48,7 @@
 #include "../edit/Compose.h"
 #include "../edit/EditCodec.h"
 #include "../plan/Planner.h"
+#include "../plan/PlannerParts.h"
 
 #include <algorithm>
 #include <chrono>
@@ -472,7 +474,58 @@ namespace
         a.hasRigidCells = al.hasRigidCells;          // debug['rigid_cells'] (absent for a prior map)
         a.rigidCells = al.rigidCells.data();
         a.numRigidCells = al.rigidCells.size();
+        a.referenceSilent = al.referenceSilent;
         return a;
+    }
+
+    /** The confidence the planner gets. Every phrase of the target follows the reference, however sure the alignment is of it
+        (PlanConfig::confLo), but one under which the reference has hardly any sound has nothing to follow: it stays as it
+        was recorded, unless the alignment is sure of it. Those phrases get a value between -1 (weight 0) and 0 (weight 1).
+        silentHere: nothing in the whole take is sure and next to none of its sound has any of the reference under it. */
+    std::vector<double> followedConfidence (const Alignment& al, const AnalysisData& ref, const AnalysisData& tgt,
+                                            const ReferenceExtent& extent, bool& silentHere)
+    {
+        constexpr double kSureLo = 0.4, kSureHi = 0.7;                  // sure of a phrase: not at all / entirely (1.0.0's weight)
+        constexpr double kHeardLo = 0.25, kHeardHi = 0.5, kSilentShare = 0.05;
+        std::vector<double> conf (al.confidence);
+        silentHere = false;
+        const auto& ct = tgt.features.classes;
+        const auto& cr = ref.features.classes;
+        const double hopT = tgt.features.hopS, hopR = ref.features.hopS;
+        if (ct.empty() || cr.empty() || ! (hopT > 0.0) || ! (hopR > 0.0) || conf.size() != al.tau.size() || conf.empty())
+            return conf;
+        const planner::PlanConfig cfg;
+        const auto perFrame = (int64_t) std::max (1.0, std::floor (hopT / al.step + 0.5));
+        const auto N = (int64_t) conf.size();
+        int64_t sound = 0, heard = 0;
+        bool anySure = false;
+        for (const auto& [a, b] : planner::detail::phrasesFromClasses (ct.data(), ct.size(), hopT, cfg.phraseMergeGapS, cfg.phraseMinS))
+        {
+            const int64_t g0 = std::max<int64_t> (0, a * perFrame - perFrame / 2), g1 = std::min<int64_t> (N, (b - 1) * perFrame + perFrame / 2 + 1);
+            if (g1 <= g0)
+                continue;
+            int64_t snd = 0, has = 0;
+            for (int64_t k = a; k < b; ++k)
+            {
+                if (ct[(size_t) k] == dsp::kClsSilence)
+                    continue;
+                ++snd;
+                if (! extent.empty() && ! extent.contains ((double) k * hopT))
+                    continue;
+                const double j = std::floor (al.tau[(size_t) std::min (N - 1, k * perFrame)] / hopR + 0.5);
+                has += j >= 0.0 && j < (double) cr.size() && cr[(size_t) j] != dsp::kClsSilence ? 1 : 0;
+            }
+            sound += snd;
+            heard += has;
+            const double sure = *std::max_element (conf.begin() + g0, conf.begin() + g1);
+            anySure = anySure || sure > kSureLo;
+            const double share = snd > 0 ? (double) has / (double) snd : 0.0;
+            const double follow = std::max ((sure - kSureLo) / (kSureHi - kSureLo), (share - kHeardLo) / (kHeardHi - kHeardLo));
+            if (follow < 1.0)
+                std::fill (conf.begin() + g0, conf.begin() + g1, std::max (0.0, follow) - 1.0);
+        }
+        silentHere = ! anySure && (double) heard < kSilentShare * (double) sound;
+        return conf;
     }
 
     /** The Engine's Params as common.Params (build_plan validates them as common.validate_params does: NaN -> the
@@ -520,7 +573,8 @@ namespace
     Status planImpl (const Analysis& reference, const Analysis& target, const Alignment& alignment, const Params& params,
                      Plan& out, Progress* progress, const ReferenceExtent& extent, bool holdHead, bool holdTail,
                      const std::vector<OctaveSpan>* refOctave = nullptr, const std::vector<OctaveSpan>* tgtOctave = nullptr,
-                     double from = 0.0, double to = 1.0, bool keepLayers = false) noexcept
+                     double from = 0.0, double to = 1.0, bool keepLayers = false,
+                     const std::shared_ptr<const ReferenceMoves>& moves = nullptr) noexcept
     {
         out = Plan();
         const auto* R = completeData (reference);
@@ -553,11 +607,30 @@ namespace
             opt.layers = keepLayers;
             opt.holdHead = holdHead;
             opt.holdTail = holdTail;
+            opt.octavePerStretch = true;
+            std::vector<double> moveS, shiftC;              // the reference's own edits at the target's grid points
+            if (moves != nullptr && ! moves->empty())
+            {
+                const size_t n = alignment.tau.size();
+                moveS.resize (n);
+                shiftC.resize (n);
+                for (size_t k = 0; k < n; ++k)
+                {
+                    moveS[k] = moves->moveAt (alignment.tau[k]);
+                    shiftC[k] = moves->centsAt (alignment.tau[k]);
+                }
+                opt.refEdit.moveS = moveS.data();
+                opt.refEdit.shiftCents = shiftC.data();
+            }
             opt.refExtent.reserve (extent.spans.size());
             for (const auto& s : extent.spans)
                 opt.refExtent.push_back ({ s.t0, s.t1 });
             const planner::TakeInput rt = takeInputOf (*R), tt = takeInputOf (*T);
-            const planner::AlignmentInput ai = alignmentInputOf (alignment);
+            planner::AlignmentInput ai = alignmentInputOf (alignment);
+            bool silentHere = false;
+            const std::vector<double> confidence = followedConfidence (alignment, *R, *T, extent, silentHere);
+            ai.confidence = confidence.data();
+            ai.referenceSilent = ai.referenceSilent || silentHere;
             const planner::Params pp = plannerParams (params);
             planner::PlanResult res;
             std::string why;
@@ -580,8 +653,19 @@ namespace
             pl.rigid = std::move (res.rigid);
             const auto& d = res.debug;
             pl.referenceOffsetCents = d.K;                  // K_cents (of the unfolded tracks)
+            for (const auto& o : res.octaveStretches)
+                pl.octaveShifts.push_back ({ (double) o.g0 * res.stepS, (double) o.g1 * res.stepS, o.cents });
+            if (const double compared = d.octaveBelowS + d.octaveSameS + d.octaveAboveS; compared > 0.0)
+            {
+                pl.octaveBelowShare = d.octaveBelowS / compared;
+                pl.octaveAboveShare = d.octaveAboveS / compared;
+            }
+            if (moves != nullptr && ! moves->empty())
+                pl.referenceMoves = moves;
             pl.state = takeStateOf (d.state);
-            pl.matchedShare = d.matchedShare;
+            if (silentHere && pl.state == TakeState::referenceMismatch)
+                pl.state = TakeState::referenceSilent;
+            pl.matchedShare = d.agreement;
             pl.coveredShare = d.coveredShare;
             pl.soundSeconds = (double) d.nSoundFrames * T->features.hopS;
             pl.edgeFadeSeconds = res.edgeFadeS;
@@ -873,19 +957,21 @@ namespace
             c.confidence.resize (n);
             c.applied.resize (n);
             const bool havePlan = ! plan.outTime.empty();
-            const double K = havePlan ? plan.referenceOffsetCents : alignment.octaveOffsetCents;
+            const ReferenceMoves* moves = havePlan ? plan.referenceMoves.get() : nullptr;
             for (size_t k = 0; k < n; ++k)
             {
                 const double t = (double) k * step;
                 const double tau = alignment.tauAt (t);
                 const double tc = centsAt (T->f0, t);
-                const double rc = noRef ? kNaN : centsAt (R->f0, tau) + K;
+                const double K = havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents;
+                const double rc = noRef ? kNaN : centsAt (R->f0, tau) + K + (moves != nullptr ? moves->centsAt (tau) : 0.0);
                 const double shift = havePlan ? gridInterp (plan.shiftCents, plan.step, t) : 0.0;
                 const double applied = havePlan ? gridInterp (plan.outTime, plan.step, t, true) : 0.0;
                 c.target[k] = (float) tc;
                 c.reference[k] = (float) rc;
                 c.corrected[k] = (float) (tc + shift);
-                c.displacement[k] = noRef ? 0.0f : (float) (tau - t - alignment.offsetSeconds);
+                c.displacement[k] = noRef ? 0.0f : (float) (tau + (moves != nullptr ? moves->moveAt (tau) : 0.0) - t
+                                                            - alignment.offsetSeconds);
                 c.confidence[k] = noRef ? 0.0f : (float) alignment.confidenceAt (t);
                 c.applied[k] = (float) applied;
             }
@@ -963,7 +1049,8 @@ namespace
             job.targetAnalysis = jobIn.targetAnalysis != nullptr ? &givenTgt : nullptr;
             if (checkTake (job.target, false) != nullptr || (! noRef && checkTake (job.reference, false) != nullptr)
                 || (! noRef && ! std::isfinite (job.offsetSeconds)) || job.numThreads < 0
-                || job.context.check (job.target) != nullptr || (! noRef && job.referenceExtent.check() != nullptr))
+                || job.context.check (job.target) != nullptr || (! noRef && job.referenceExtent.check() != nullptr)
+                || (! noRef && job.referenceMoves != nullptr && job.referenceMoves->check() != nullptr))
                 return Status::invalidArgument;
             if (job.referenceAnalysis != nullptr && ! givenFits (*job.referenceAnalysis, job.reference))
                 return Status::invalidArgument;
@@ -1192,9 +1279,40 @@ namespace
             }
             else if (const Status s = planImpl (r.referenceAnalysis, r.targetAnalysis, r.alignment, job.params, r.plan,
                                                 progress, job.referenceExtent, job.holdHead, job.holdTail,
-                                                &r.referenceOctaveSpans, &r.targetOctaveSpans, 0.6, 0.95, keepLayers);
+                                                &r.referenceOctaveSpans, &r.targetOctaveSpans, 0.6, 0.95, keepLayers,
+                                                job.referenceMoves);
                      s != Status::ok)
                 return s;
+            // the automatic level match, part of the automatic plan (Params::levelAmount)
+            if (! noRef && r.plan.state == TakeState::ok && job.params.clamped().levelAmount > 0.0)
+            {
+                const AnalysisData& rd = *r.referenceAnalysis.data;
+                const AnalysisData& td = *r.targetAnalysis.data;
+                engine::LevelTrack rl, tl;
+                const Status s = engine::runWatched (progress, Stage::plan, 0.95, 0.97, (rd.durationS + td.durationS) * 0.0008,
+                                                     [&] (const std::atomic<bool>& cancel)
+                {
+                    return engine::levelTrack (job.reference, rd.features.hopS, rd.features.classes.size(), rl, &cancel)
+                                   && engine::levelTrack (job.target, td.features.hopS, td.features.classes.size(), tl, &cancel)
+                               ? Status::ok : Status::cancelled;
+                });
+                if (s != Status::ok)
+                    return s;
+                engine::LevelMatchInput in;
+                in.reference = &rl;
+                in.target = &tl;
+                in.referenceClasses = &rd.features.classes;
+                in.targetClasses = &td.features.classes;
+                in.hopS = td.features.hopS;
+                in.tau = &r.alignment.tau;
+                in.step = r.alignment.step;
+                in.extent = &job.referenceExtent;
+                in.moves = r.plan.referenceMoves.get();
+                in.amount = job.params.clamped().levelAmount;
+                r.plan.gainLin = engine::levelMatch (in, &r.plan.levelDb);
+                if (r.plan.layers != nullptr && ! r.plan.gainLin.empty())
+                    std::const_pointer_cast<AutomaticLayers> (r.plan.layers)->level = r.plan.gainLin;   // not shared yet
+            }
             r.ms.plan = msLap();
 
             // the note editor: the target's notes (with the edits' boundary edits), the reference's ghosts in the
@@ -1213,6 +1331,8 @@ namespace
                                                          r.referenceNotes, &why);
                         s != Status::ok)
                         return s;
+                if (! noRef)
+                    engine::moveGhosts (r.plan, r.alignment, r.referenceNotes);
                 if (job.workspace != nullptr)
                     engine::prepareWorkspace (r.plan, r.notes, *job.workspace);
                 r.ms.notes = msLap();
@@ -1228,6 +1348,12 @@ namespace
             // pipeline.correct: the plan's take-level state, refined by the alignment (reference silent / too noisy)
             // and for this take (mid mix silent / too short)
             r.state = refineTakeState (r.plan.state, job.target, r.targetAnalysis, r.alignment);
+            if (job.planOnly)
+            {
+                r.ms.total = std::chrono::duration<double, std::milli> (Clock::now() - tStart).count();
+                result = std::move (r);
+                return Status::ok;
+            }
 
             // the take's frozen references (DESIGN_edit.md 9.1 step 7): used when they fit this target
             const RenderRefs* frozen = job.refs.fits (r.targetAnalysis.contentHash()) ? &job.refs : nullptr;
@@ -1288,7 +1414,9 @@ namespace
 
     // 0.7: the note editor's P2. 0.8: another pitch tracker, alignment, plan and renderer (every correction changes),
     // the target analysed with the recording beside it, reference events in the alignment, held edges
-    const char* realVersion() noexcept { return "real-0.8"; }
+    // 0.9: every phrase corrected whatever the confidence, the octave stretch by stretch, the reference's own edits, the
+    // level match
+    const char* realVersion() noexcept { return "real-0.9"; }
 } // namespace
 
 //==============================================================================

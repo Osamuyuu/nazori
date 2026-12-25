@@ -4,9 +4,10 @@
 ![Nazori, Dark theme](docs/screenshot_dark.png)
 
 **Nazori** (なぞり, *tracing*) makes one take follow another: pick a reference track, and every other track that
-carries Nazori is corrected towards its pitch and timing, with adjustable strength. On top of the automatic correction
-every note can be edited by hand. It is an ARA 2 plug-in: in Studio One it is an **Event FX**, so it reads both takes
-directly and needs no real-time capture pass.
+carries Nazori is corrected towards its pitch, timing and level, with adjustable strength, for all tracks together and for
+each track on its own. On top of the automatic correction every note can be edited by hand, the reference's own notes too:
+the other tracks then follow the changed reference by themselves. It is an ARA 2 plug-in: in Studio One it is an
+**Event FX**, so it reads both takes directly and needs no real-time capture pass.
 
 - Windows: VST3 · macOS (10.15 or later, Apple Silicon and Intel): VST3 and Audio Unit
 - mono and stereo, any usual sample rate, no latency
@@ -21,12 +22,16 @@ directly and needs no real-time capture pass.
 3. In the Nazori window, the track list shows every track with Nazori on it. One track is the **기준** (reference);
    all others are **보정 대상** (targets). Until you choose, the top-most track is the reference, marked "(자동)". One
    click on [기준] or [보정 대상] changes it; the choice is stored with the song.
-4. Reference events play bit-identical to the recording; targets play their correction once it is computed (meanwhile the
-   recording; after a change the previous correction until the new one is ready). A bounce or Event FX rendering never
-   contains uncorrected audio: what is still missing is computed first.
+4. The reference plays its recording, with the notes that were changed by hand; targets play their correction once it is
+   computed (meanwhile the recording; after a change the previous correction until the new one is ready). A bounce or Event
+   FX rendering never contains uncorrected audio: what is still missing is computed first.
+5. The bars [음정] [박자] [레벨] on a target's row say how much of the correction this track gets (each multiplies the knob).
 
-The window says so when an event lies further from the reference than the correction may move it (how far, and which way to move it), and when a
-note got less of the correction because the match was not certain.
+A take is corrected however well it matches; the 일치도 on its row is only a hint. A take, or a stretch of it, that was sung an
+octave below or above the reference is recognised and corrected in its own octave. Where the reference has no sound, the
+target stays as it was recorded. The window says so when an event lies further from the reference than the correction may
+move it (how far, and which way to move it), and when a note got less of the correction because the reference has little
+sound there.
 
 Loaded as an ordinary insert (Alt-drag), Nazori passes the audio through untouched and shows how to add it as an
 Event FX instead:
@@ -40,6 +45,7 @@ Event FX instead:
 | 박자 강도 | timingAmount | 0–100 % | 100 % | how far the timing moves towards the reference |
 | 음정 강도 | pitchAmount | 0–100 % | 100 % | how far the pitch moves towards the reference |
 | 연동 | link | on/off | on | moving one amount moves the other by the same delta |
+| 레벨 맞춤 | levelAmount | 0–100 % | 100 % | how far the level follows the reference's, phrase by phrase; breaths and pauses go with the phrases beside them, a boost never lifts a peak above −1 dBFS |
 | 디테일 | detail | 0–100 % | 0 % | 0 = keep your own vibrato; 100 = take the reference's fine movement too |
 | 조옮김 | transpose | −12…+12 st | 0 | moves the corrected take by that much; where the two takes are just that interval apart it names the reference's key instead |
 | 미세 조율 | fineTune | −100…+100 cents | 0 | moves the corrected take by that much |
@@ -58,11 +64,13 @@ of Nazori's own undo history, like an edit.
 
 ![A note's inspector](docs/note_editor/ui_note_inspector.png)
 
-The notes of the selected target, on the reference's notes. By hand, at any strength of the automatic correction: pitch (semitones or
+The notes of the selected track, a target's on the reference's notes. By hand, at any strength of the automatic correction: pitch (semitones or
 cents, typed or dragged), timing and length, drift, vibrato, the strengths of the automatic correction per note, protected areas,
 splitting and merging, volume and mute, formant, transition speed, attack, 디테일 and time handles; many notes at once (음정 맞춤), scales,
 a view of the whole track. The host's play position runs through the view; a click on the time ruler moves it, a double click plays from
 there. Delete takes the chosen notes' edits back, Ctrl+Delete the event's, Ctrl+Shift+Delete the track's.
+The reference's
+notes are edited the same way; every target follows in pitch, timing and level (a reference note that is muted is not followed).
 원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
 (`packaging/*/사용법.txt`, Korean).
 
@@ -124,7 +132,8 @@ Steinberg's validator (`NAZORI_VALIDATOR=...`; build the test host into `build_a
 `tests/check_install_bat.py` checks the Windows installer scripts.
 
 The engine is a port of a Python reference that is not part of this repository; on Windows x64 both agree bit for bit in every decision
-(notes, paths, pitch marks) and to 1e-7 in the audio (`docs/port*.md`, `docs/engine.md`).
+(notes, paths, pitch marks) and to 1e-7 in the audio (`docs/port*.md`, `docs/engine.md`). What 1.1.0 added (the level match, octaves
+stretch by stretch, the reference's own edits, places without reference sound) is in the C++ alone (`docs/engine.md` 17).
 
 How it works inside: `docs/engine.md` (the engine), `docs/edit.md` (the note edits), `docs/shell.md` (the plug-in around them),
 `docs/shell_edits.md` (the note editor in the plug-in).

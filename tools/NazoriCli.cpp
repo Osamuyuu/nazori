@@ -71,6 +71,10 @@
 //   --pitch-tol C       0..50 cents              --flex narrow|normal|wide
 //   --protect on|off    --method elastic|soens   --threads N
 //   --fine-tune C       -100..100 cents on top (미세 조율)
+//   --level X           레벨 맞춤 0..1 (default 1)
+//   --ref-edits FILE    the reference track edited by hand (TakeEdits JSON in the time of ref.wav): corrected alone as the
+//                       plug-in does (Job::noReference), the target then follows it (Job::referenceMoves); --ref-out F: its
+//                       audio
 //   --keep A B          keep range in target samples (input outside is muted before the render)
 //   --curves FILE       write the editor curves as CSV (t,reference,target,corrected,displacement,confidence,applied)
 //   --cancel-after N    cancel through the progress interface after N progress reports (tests cancellation)
@@ -199,6 +203,7 @@ namespace
         bool ok = true;
         // the note editor (correct / edit)
         std::string editsPath, refsPath, refsOutPath, regionOut, publishedOut, dumpPath, reportPath, rooms;
+        std::string refMovesPath, refEditsPath, refOutPath;
         bool noFrozenRefs = false, brute = false;
         int repeat = 1;
         // (P2) notes: the key suggestion, attack ranges, the 음정 맞춤 macro, a time handle
@@ -249,6 +254,10 @@ namespace
             }
             else if (s == "--protect" && hasValue)      p.protect = str() != "off";
             else if (s == "--fine-tune" && hasValue)    p.fineCents = num();
+            else if (s == "--level" && hasValue)        p.levelAmount = num();
+            else if (s == "--ref-edits" && hasValue)    a.refEditsPath = str();
+            else if (s == "--ref-out" && hasValue)      a.refOutPath = str();
+            else if (s == "--ref-moves" && hasValue)    a.refMovesPath = str();
             else if (s == "--method" && hasValue)       a.job.method = str() == "soens" ? AlignMethod::soens : AlignMethod::elastic;
             else if (s == "--threads" && hasValue)      a.job.numThreads = std::atoi (argv[++i]);
             else if (s == "--keep" && i + 2 < argc)     { a.job.keepStart = std::atoll (argv[++i]); a.job.keepEnd = std::atoll (argv[++i]); }
@@ -402,6 +411,31 @@ namespace
             return false;
         }
         return true;
+    }
+
+    /** --ref-moves FILE: Job::referenceMoves as the plug-in's job dump writes them (float64: step, n, move, cents, m, gain). */
+    bool readRefMoves (const std::string& path, std::shared_ptr<const ReferenceMoves>& out)
+    {
+        std::string bytes;
+        auto m = std::make_shared<ReferenceMoves>();
+        if (readFileBytes (path, bytes) && bytes.size() >= 3 * sizeof (double) && bytes.size() % sizeof (double) == 0)
+        {
+            std::vector<double> v (bytes.size() / sizeof (double));
+            std::memcpy (v.data(), bytes.data(), bytes.size());
+            const auto n = (size_t) v[1];
+            if (v.size() >= 3 + 2 * n && v.size() == 3 + 2 * n + (size_t) v[2 + 2 * n])
+            {
+                const auto at = [&v] (size_t k) { return v.begin() + (std::ptrdiff_t) k; };
+                m->step = v[0];
+                m->move.assign (at (2), at (2 + n));
+                m->cents.assign (at (2 + n), at (2 + 2 * n));
+                m->gain.assign (at (3 + 2 * n), v.end());
+                out = std::move (m);
+                return true;
+            }
+        }
+        std::printf ("RESULT status=io error=ref-moves\n");
+        return false;
     }
 
     /** --refs FILE: an NZRR blob (RenderRefs::serialise). */
@@ -618,10 +652,35 @@ namespace
             return 2;
         if (! a.refsPath.empty() && ! readRefs (a.refsPath, job.refs))
             return 2;
+        if (! a.refMovesPath.empty() && ! readRefMoves (a.refMovesPath, job.referenceMoves))
+            return 2;
         job.context = beside.context();
         CountingProgress progress;
         progress.cancelAfter = a.cancelAfter;
         const EngineImpl& e = engineFor (a);
+        if (! a.refEditsPath.empty())
+        {
+            Job own;
+            own.noReference = true;
+            own.target = job.reference;
+            own.params = a.job.params;
+            JobResult edited;
+            if (! readEdits (a.refEditsPath, own.edits) || e.correct (own, edited, nullptr) != Status::ok)
+            {
+                std::printf ("RESULT status=error what=ref-edits\n");
+                return 2;
+            }
+            job.referenceMoves = makeReferenceMoves ({ { &edited.plan, 0.0 } }, job.reference.duration());
+            if (! a.refOutPath.empty())
+            {
+                wav::Audio out;
+                out.sampleRate = ref.sampleRate;
+                out.channels = std::move (edited.audio);
+                std::string err;
+                if (! wav::writeFloat (a.refOutPath, out, err))
+                    std::printf ("write error: %s\n", err.c_str());
+            }
+        }
         LimitBudget budget (a.memoryLimitMb >= 0.0 ? (int64_t) (a.memoryLimitMb * 1048576.0) : 0);
         if (a.memoryLimitMb >= 0.0)
             job.memory = &budget;
@@ -653,12 +712,17 @@ namespace
             if (! a.curvesPath.empty())
                 if (FILE* f = std::fopen (a.curvesPath.c_str(), "w"))
                 {
-                    std::fprintf (f, "t,reference,target,corrected,displacement,confidence,applied\n");
+                    std::fprintf (f, "t,reference,target,corrected,displacement,confidence,applied,gain\n");
                     const auto& c = result.curves;
                     for (size_t k = 0; k < c.size(); ++k)
-                        std::fprintf (f, "%.6f,%g,%g,%g,%g,%g,%g\n", c.start + (double) k * c.step, c.reference[k],
+                    {
+                        const auto& pl = result.plan;
+                        const auto g = (size_t) std::floor ((c.start + (double) k * c.step) / pl.step + 0.5);
+                        std::fprintf (f, "%.6f,%g,%g,%g,%g,%g,%g,%g\n", c.start + (double) k * c.step, c.reference[k],
                                       c.target[k], c.corrected[k], c.displacement[k], c.confidence[k],
-                                      k < c.applied.size() ? c.applied[k] : 0.0f);
+                                      k < c.applied.size() ? c.applied[k] : 0.0f,
+                                      g < pl.gainLin.size() ? pl.gainLin[g] : 1.0);
+                    }
                     std::fclose (f);
                 }
         }
@@ -722,6 +786,23 @@ namespace
                      toString (result.memoryStage), budget.requests, (long long) budget.largest, a.archived ? 1 : 0,
                      result.refs.valid ? 1 : 0, result.refsFrozen ? 1 : 0, hex16 (result.refs.hash()).c_str(),
                      hex16 (job.edits.hash()).c_str());
+        {
+            double lo = 1.0, hi = 1.0;
+            for (size_t k = 0; k < result.plan.gainLin.size(); ++k)
+            {
+                lo = k == 0 ? result.plan.gainLin[k] : std::min (lo, result.plan.gainLin[k]);
+                hi = k == 0 ? result.plan.gainLin[k] : std::max (hi, result.plan.gainLin[k]);
+            }
+            std::string stretches;
+            for (const auto& o : result.plan.octaveShifts)
+                stretches += (stretches.empty() ? "" : ",") + std::to_string (o.t0) + ":" + std::to_string (o.t1) + ":"
+                           + std::to_string ((int) o.cents);
+            std::printf ("MATCH level_db=%.3f gain_min_db=%.3f gain_max_db=%.3f octave_below=%.4f octave_above=%.4f "
+                         "octave_shifts=%s reference_moves=%d\n",
+                         result.plan.levelDb, 20.0 * std::log10 (std::max (lo, 1e-9)), 20.0 * std::log10 (std::max (hi, 1e-9)),
+                         result.plan.octaveBelowShare, result.plan.octaveAboveShare,
+                         stretches.empty() ? "-" : stretches.c_str(), result.plan.referenceMoves != nullptr ? 1 : 0);
+        }
         return st == Status::ok && (wrote || noAudio) ? 0 : (st == Status::cancelled ? 3 : 4);
     }
 
@@ -1803,7 +1884,7 @@ namespace
             {
                 if (FILE* f = std::fopen (out.c_str(), "w"))
                 {
-                    std::fprintf (f, "t,reference,target,corrected,displacement,confidence,applied\n");
+                    std::fprintf (f, "t,reference,target,corrected,displacement,confidence,applied,gain\n");
                     const auto& c = r.curves;
                     for (size_t k = 0; k < c.size(); ++k)
                         std::fprintf (f, "%.6f,%g,%g,%g,%g,%g,%g\n", c.start + (double) k * c.step, c.reference[k],

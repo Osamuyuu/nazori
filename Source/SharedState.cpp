@@ -185,6 +185,31 @@ void ModificationShared::copyRefsFrom (const ModificationShared& o)
     setAllRefs (o.allRefs());
 }
 
+std::shared_ptr<const Plan> EditedPlans::find (uint64_t key)
+{
+    const std::lock_guard<std::mutex> l (mutex);
+    for (auto it = plans.begin(); it != plans.end(); ++it)
+        if (it->first == key)
+        {
+            plans.splice (plans.begin(), plans, it);
+            return plans.front().second;
+        }
+    return nullptr;
+}
+
+void EditedPlans::put (uint64_t key, std::shared_ptr<const Plan> plan)
+{
+    const std::lock_guard<std::mutex> l (mutex);
+    plans.remove_if ([key] (const auto& p) { return p.first == key; });
+    plans.emplace_front (key, std::move (plan));
+    size_t bytes = 0, kept = 0;
+    for (auto it = plans.begin(); it != plans.end();)
+    {
+        bytes += it->second->outTime.capacity() * 3 * sizeof (double);
+        it = ++kept > 1 && (kept > 32 || bytes > (size_t (64) << 20)) ? plans.erase (it) : std::next (it);
+    }
+}
+
 ModificationShared::Effective ModificationShared::effective() const
 {
     const std::lock_guard<std::mutex> l (effectiveMutex);
@@ -197,8 +222,16 @@ ModificationShared::Effective ModificationShared::effective() const
 void ModificationShared::setEffective (std::shared_ptr<const ModificationEdits> e, uint32_t serial)
 {
     const std::lock_guard<std::mutex> l (effectiveMutex);
+    if (serial == 0)
+        committedEdits = e;
     current.edits = std::move (e);
     current.previewSerial = serial;
+}
+
+std::shared_ptr<const ModificationEdits> ModificationShared::committed() const
+{
+    const std::lock_guard<std::mutex> l (effectiveMutex);
+    return committedEdits != nullptr ? committedEdits : std::make_shared<const ModificationEdits>();
 }
 
 //==============================================================================

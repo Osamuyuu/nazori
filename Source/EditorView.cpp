@@ -63,13 +63,12 @@ juce::String takeStateShortText (TakeState s)
 
 juce::String takeStateHint (TakeState s)
 {
-    const juce::String gate = juce::String (juce::roundToInt (100.0 * kGateShare)) + " %";
     switch (s)
     {
         case TakeState::ok:
-            return ko (u8"일치도 — 기준과 맞게 정렬된 소리의 비율 (정렬을 믿을 수 있는 만큼 셈). ") + gate + ko (u8" 아래면 보정하지 않습니다");
+            return ko (u8"일치도 — 기준과 같은 내용으로 정렬된 소리의 비율입니다. 참고용이며, 낮아도 보정은 합니다");
         case TakeState::referenceMismatch:
-            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 (") + gate + ko (u8" 미만) 보정하지 않고 원본 그대로 재생합니다");
+            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 보정하지 않고 원본 그대로 재생합니다");
         case TakeState::referenceNotCovering:
             return ko (u8"기준이 덮지 않음 — 이 이벤트의 소리가 기준 이벤트들이 있는 구간 밖에 있어 원본 그대로 재생합니다");
         case TakeState::targetTooShort:
@@ -123,8 +122,7 @@ juce::String takeStateManualHint (TakeState s)
     switch (s)
     {
         case TakeState::referenceMismatch:
-            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 (")
-                   + juce::String (juce::roundToInt (100.0 * kGateShare)) + ko (u8" % 미만) 자동 보정은 하지 않고 손 편집만 적용합니다");
+            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 자동 보정은 하지 않고 손 편집만 적용합니다");
         case TakeState::referenceNotCovering:
             return ko (u8"기준이 덮지 않음 — 이 이벤트의 소리가 기준 이벤트들이 있는 구간 밖에 있어 자동 보정은 하지 않고 손 편집만 적용합니다");
         case TakeState::targetTooShort:
@@ -316,6 +314,27 @@ bool isDoubtful (const EditNote& n) noexcept
            && ! ((n.pinned & prop::pitchStrength) != 0 && n.pitchStrength <= 0.0);
 }
 
+juce::String octaveText (const TrackView& t, bool shortForm)
+{
+    constexpr float kMost = 0.8f, kSome = 0.02f;
+    if (t.octaveBelowShare >= kMost)
+        return ko (u8"한 옥타브 아래");
+    if (t.octaveAboveShare >= kMost)
+        return ko (u8"한 옥타브 위");
+    const bool below = t.octaveBelowShare >= kSome, above = t.octaveAboveShare >= kSome;    // (NaN: neither)
+    if (! below && ! above)
+        return {};
+    return shortForm ? ko (u8"일부 옥타브 차이") : below && above ? ko (u8"일부 한 옥타브 위·아래")
+                                                 : below ? ko (u8"일부 한 옥타브 아래") : ko (u8"일부 한 옥타브 위");
+}
+
+juce::String octaveHint (const TrackView& t)
+{
+    const auto what = octaveText (t, false);
+    return what.isEmpty() ? juce::String()
+                          : what + ko (u8" — 기준과 다른 옥타브로 부른 소리로 보고, 부른 옥타브 그대로 보정했습니다");
+}
+
 juce::String shareText (float share)
 {
     if (! std::isfinite (share))
@@ -335,6 +354,8 @@ namespace
                 s << ko (u8" · ") << offText (t, shortForm);
             else if (hasLostContent (t))
                 s << ko (u8" · ") << lostText (t, shortForm);
+            else if (const auto octave = octaveText (t, shortForm); octave.isNotEmpty())
+                s << ko (u8" · ") << octave;
             if (t.uncoveredRegions > 0)
                 s << (shortForm ? ko (u8" · 기준 없음 ") : ko (u8" · 기준 없는 이벤트 ")) << t.uncoveredRegions << ko (u8"개");
             return s;
@@ -357,7 +378,16 @@ namespace
                 return ko (u8"기준 · 오류 — 오디오를 읽지 못함");
             if (t.state == TrackState::tooLong)
                 return ko (u8"기준 · 오류 — 오디오가 너무 길어 읽지 못함");
-            return t.automatic ? ko (u8"기준 (자동: 맨 위 트랙)") : ko (u8"기준");
+            // (an event of it that was edited, and plays its recording)
+            const auto left = shortForm ? ko (u8"기준 · 편집 안 됨 — ") : ko (u8"기준 · 편집 반영 안 됨 — ");
+            if (t.state == TrackState::longEvent)
+                return left + ko (u8"이벤트가 너무 김");
+            if (t.state == TrackState::memoryLimit)
+                return left + ko (u8"메모리 부족");
+            if (isErrorState (t.state))
+                return left + ko (u8"오류");
+            const auto edits = t.editedNotes > 0 ? ko (u8" · 편집 ") + juce::String (t.editedNotes) : juce::String();
+            return (! t.automatic ? ko (u8"기준") : shortForm ? ko (u8"기준 (자동)") : ko (u8"기준 (자동: 맨 위 트랙)")) + edits;
         }
         switch (t.state)
         {
@@ -397,8 +427,6 @@ juce::String errorHint (const TrackView& t)
 {
     if (t.state == TrackState::tooLong)
         return ko (u8"오디오가 너무 김 — 한 녹음에서 쓰는 부분을 합친 길이가 한도를 넘어 읽지 못했고, 소리가 나지 않습니다. 안 쓰는 부분을 잘라 내세요");
-    if (t.role != Role::target)
-        return {};
     if (t.state == TrackState::longEvent)
         return ko (u8"이벤트가 너무 김 — 이 컴퓨터에서는 이벤트 하나를 ") + juce::String (t.maxEventMinutes)
                + ko (u8"분까지 보정합니다. 더 짧게 나누면 보정됩니다 (그때까지 원본 재생)");
@@ -678,7 +706,76 @@ void Knob::resized()
 bool Knob::isBeingDragged() const { return slider.isMouseButtonDown(); }
 
 //==============================================================================
+namespace
+{
+    /** A number for each drag of a control: its values are one step of the history (one count for every window: the model
+        tells the drags apart by it). */
+    int nextGesture()
+    {
+        static int last = 0;
+        return ++last;
+    }
+}
+
+ShareBar::ShareBar (const juce::String& n) : name (n)
+{
+    setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);        // (to the right or up: more, as the knobs)
+    setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    setRange (0.0, 1.0, 0.01);
+    setValue (1.0, juce::dontSendNotification);
+    setMouseDragSensitivity (100);
+    setDoubleClickReturnValue (true, 1.0);
+    setScrollWheelEnabled (false);          // (the wheel scrolls the list)
+    setRepaintsOnMouseActivity (true);
+    setWantsKeyboardFocus (false);
+}
+
+void ShareBar::show (double share, const juce::String& text)
+{
+    if (isMouseButtonDown())
+        return;
+    setValue (share, juce::dontSendNotification);
+    if (text != other)
+    {
+        other = text;
+        repaint();
+    }
+}
+
+std::vector<juce::String> ShareBar::texts() const
+{
+    if (other.isNotEmpty())
+        return { other };
+    return { name, pct (getValue()) };
+}
+
+void ShareBar::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (p.button);
+    g.fillRoundedRectangle (r, 4.0f);
+    if (const float w = r.getWidth() * (float) getValue(); w >= 1.0f)
+    {
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (r.withWidth (w).getSmallestIntegerContainer());
+        g.setColour (p.accent.withAlpha (0.24f));
+        g.fillRoundedRectangle (r, 4.0f);
+    }
+    g.setColour (isMouseOverOrDragging() ? p.accent : p.panelLine);
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    g.setColour (p.text);
+    g.setFont (uiFont (15.0f));
+    const auto t = texts();
+    const auto inside = getLocalBounds().reduced (6, 0);
+    g.drawText (t.front(), inside, t.size() > 1 ? juce::Justification::centredLeft : juce::Justification::centred, false);
+    if (t.size() > 1)
+        g.drawText (t.back(), inside, juce::Justification::centredRight, false);
+}
+
+//==============================================================================
 TrackRow::TrackRow()
+    : pitchMix (ko (u8"음정")), timingMix (ko (u8"박자")), levelMix (ko (u8"레벨")), allMix (ko (u8"믹스"))
 {
     refButton.setButtonText (ko (u8"기준"));
     targetButton.setButtonText (ko (u8"보정 대상"));
@@ -691,9 +788,59 @@ TrackRow::TrackRow()
     for (auto* c : std::initializer_list<juce::Component*> { &refButton, &targetButton, &nameLabel, &statusLabel })
         addAndMakeVisible (c);
     addChildComponent (shareLabel);                        // only for targets whose share is known
+    const std::pair<ShareBar*, void (*) (TrackMix&, double, const TrackMix&)> bars[] = {
+        { &pitchMix, [] (TrackMix& m, double v, const TrackMix&) { m.pitch = v; } },
+        { &timingMix, [] (TrackMix& m, double v, const TrackMix&) { m.timing = v; } },
+        { &levelMix, [] (TrackMix& m, double v, const TrackMix&) { m.level = v; } },
+        { &allMix, [] (TrackMix& m, double v, const TrackMix& from)
+          {
+              const double top = juce::jmax (from.pitch, from.timing, from.level);
+              auto part = [&] (double x) { return top > 0.0 ? 0.01 * juce::roundToInt (100.0 * v * x / top) : v; };
+              m.pitch = part (from.pitch);
+              m.timing = part (from.timing);
+              m.level = part (from.level);
+          } } };
+    for (const auto& [bar, set] : bars)
+    {
+        addChildComponent (bar);
+        bar->onDragStart = [this]
+        {
+            gesture = nextGesture();
+            dragged = view.mix;
+        };
+        bar->onValueChange = [this, b = bar, put = set]
+        {
+            put (view.mix, b->getValue(), dragged);
+            if (onMix)
+                onMix (view.mix, (b == &allMix ? ko (u8"트랙 믹스") : b->name + ko (u8" 믹스")), gesture);
+        };
+        bar->onDragEnd = [this] { showMix(); };
+    }
+    setHint (allMix, ko (u8"믹스 — 이 트랙에만 적용: 100 % = 보정한 소리, 0 % = 원래 소리 (더블클릭 = 100 %, 음정·박자·레벨을 따로 조절하려면 목록을 넓히세요)"));
+    setHint (pitchMix, ko (u8"음정 믹스 — 이 트랙에만 적용: 100 % = 음정 강도 그대로, 0 % = 원래 음정 (더블클릭 = 100 %)"));
+    setHint (timingMix, ko (u8"박자 믹스 — 이 트랙에만 적용: 100 % = 박자 강도 그대로, 0 % = 원래 박자 (더블클릭 = 100 %)"));
     setHint (refButton, ko (u8"이 트랙을 기준으로 — 다른 모든 트랙이 이 트랙의 음정·박자를 따라갑니다 (기준은 하나)"));
     setHint (targetButton, ko (u8"이 트랙을 보정 대상으로 — 기준 트랙을 따라 음정·박자가 보정됩니다"));
     setHint (*this, selectHint());
+}
+
+/** What the bars show, and which of them. */
+void TrackRow::showMix()
+{
+    const auto& m = view.mix;
+    pitchMix.show (m.pitch);
+    timingMix.show (m.timing);
+    levelMix.show (m.level);
+    auto percent = [] (double x) { return juce::String (juce::roundToInt (100.0 * x)); };
+    const auto one = percent (m.pitch), two = percent (m.timing), three = percent (m.level);
+    const auto dot = ko (u8"·");
+    allMix.show (juce::jmax (m.pitch, m.timing, m.level), one == two && two == three ? juce::String() : one + dot + two + dot + three);
+    for (auto* b : { &pitchMix, &timingMix, &levelMix })
+        b->setVisible (hasMix() && ! narrow);
+    allMix.setVisible (hasMix() && narrow);
+    const auto by = view.state == TrackState::done && std::abs (view.levelDb) >= 0.05f
+                        ? ko (u8" · 지금 평균 ") + (view.levelDb > 0.0f ? "+" : "") + juce::String (view.levelDb, 1) + " dB" : juce::String();
+    setHint (levelMix, ko (u8"레벨 믹스 — 이 트랙에만 적용: 100 % = 레벨 맞춤 그대로, 0 % = 원래 크기 (더블클릭 = 100 %)") + by);
 }
 
 juce::String TrackRow::selectHint() { return ko (u8"트랙을 누르면 오른쪽에 그 트랙의 음정·박자 곡선이 나옵니다"); }
@@ -702,7 +849,8 @@ juce::String narrowStateText (const TrackView& t)
 {
     const auto percent = juce::String (juce::roundToInt (t.progress * 100.0f)) + "%";
     if (t.role == Role::reference)
-        return (t.state == TrackState::readError || t.state == TrackState::tooLong) ? ko (u8"기준 · 오류")
+        return isErrorState (t.state) ? ko (u8"기준 · 오류")
+               : t.editedNotes > 0 ? ko (u8"기준 · 편집 ") + juce::String (t.editedNotes)
                : t.automatic ? ko (u8"기준 (자동)") : ko (u8"기준");
     switch (t.state)
     {
@@ -722,6 +870,8 @@ juce::String narrowStateText (const TrackView& t)
                 return ko (u8"완료 · 잘림");
             if (t.editedNotes > 0)
                 return ko (u8"완료 · 편집 ") + juce::String (t.editedNotes);
+            if (const auto octave = octaveText (t, true); octave.isNotEmpty())
+                return octave;
             return ko (u8"완료");
         case TrackState::noReference:
             if (t.manualOnly)
@@ -749,8 +899,13 @@ void TrackRow::setNarrow (bool n)
 
 void TrackRow::update (const TrackView& v, bool sel)
 {
+    const auto mix = view.mix;
     view = v;
     selected = sel;
+    for (const auto* b : { &pitchMix, &timingMix, &levelMix, &allMix })
+        if (b->isMouseButtonDown())
+            view.mix = mix;                 // (the drag's own, whatever the state of a moment ago says)
+    showMix();
     nameLabel.setText (v.name.isNotEmpty() ? v.name : ko (u8"(이름 없는 트랙)"), juce::dontSendNotification);
     fullStatus = stateText (v);
     shortStatus = stateTextWithoutSharing (v, true) + (v.sharedEvents ? ko (u8" · 공유") : juce::String());
@@ -771,6 +926,7 @@ void TrackRow::update (const TrackView& v, bool sel)
     const bool uncovered = v.role == Role::target && v.state == TrackState::done && v.uncoveredRegions > 0;
     const auto error = errorHint (v);
     const bool manualOnly = v.role == Role::target && v.state == TrackState::noReference && v.manualOnly;
+    const auto octave = v.role == Role::target && v.state == TrackState::done ? octaveHint (v) : juce::String();
     statusLabel.setColour (juce::Label::textColourId,
                            isError ? p.error
                            : gated || off || lost ? p.busy
@@ -784,6 +940,7 @@ void TrackRow::update (const TrackView& v, bool sel)
     setHint (*this, error.isNotEmpty() ? error
                     : gated ? (v.editedNotes > 0 ? takeStateManualHint (v.takeState) : takeStateHint (v.takeState))
                     : off ? offHint (v) : lost ? lostHint (v) : uncovered ? uncoveredHint (v) : manualOnly ? manualOnlyHint()
+                    : octave.isNotEmpty() ? octave
                     : showShare ? takeStateHint (TakeState::ok) : selectHint());
     if (narrow && error.isEmpty() && ! gated && ! off && ! lost)
     {
@@ -825,11 +982,16 @@ void TrackRow::resized()
     const int w = getWidth();
     if (narrow)
     {
-        nameLabel.setBounds (16, 6, juce::jmax (10, w - 16 - 6), 24);
-        statusLabel.setBounds (16, 32, juce::jmax (10, w - 16 - 6), 18);
+        const int up = hasMix() ? 2 : 0;
+        nameLabel.setBounds (16, 6 - up, juce::jmax (10, w - 16 - 6), 24 - up);
+        statusLabel.setBounds (16, 32 - 3 * up, juce::jmax (10, w - 16 - 6), 18);
+        allMix.setBounds (15, 45, juce::jmax (10, w - 15 - 6), 20);
         statusLabel.setText (fullStatus, juce::dontSendNotification);
         return;
     }
+    const int barW = juce::jmax (10, (w - 15 - 8 - 2 * 6) / 3);
+    for (int i = 0; i < 3; ++i)
+        (i == 0 ? pitchMix : i == 1 ? timingMix : levelMix).setBounds (15 + i * (barW + 6), 51, barW, 20);
     const int targetW = 92, refW = 58, gap = 6;
     targetButton.setBounds (w - 8 - targetW, 6, targetW, 26);
     refButton.setBounds (targetButton.getX() - gap - refW, 6, refW, 26);
@@ -879,6 +1041,7 @@ void TrackList::setTracks (const std::vector<TrackView>& tracks, int selected)
         auto* row = rows.add (new TrackRow());
         row->onRole = [this, index] (Role r) { if (onRole) onRole (index, r); };
         row->onSelect = [this, index] { if (onSelect) onSelect (index); };
+        row->onMix = [this, index] (const TrackMix& m, const juce::String& what, int g) { if (onMix) onMix (index, m, what, g); };
         row->setNarrow (narrow);
         noKeyboardFocus (*row);
         content.addAndMakeVisible (row);
@@ -925,11 +1088,17 @@ void TrackList::resized()
     r.removeFromTop (4);
     viewport.setBounds (r);
     emptyLabel.setBounds (r.reduced (8));
-    const int needScroll = rows.size() * kRowHeight > r.getHeight();
-    const int w = r.getWidth() - (needScroll ? viewport.getScrollBarThickness() + 2 : 0);
-    content.setSize (juce::jmax (0, w), rows.size() * kRowHeight);
-    for (int i = 0; i < rows.size(); ++i)
-        rows[i]->setBounds (0, i * kRowHeight, w, kRowHeight);
+    int height = 0;
+    for (const auto* row : rows)
+        height += row->idealHeight();
+    const int w = r.getWidth() - (height > r.getHeight() ? viewport.getScrollBarThickness() + 2 : 0);
+    content.setSize (juce::jmax (0, w), height);
+    int y = 0;
+    for (auto* row : rows)
+    {
+        row->setBounds (0, y, w, row->idealHeight());
+        y += row->idealHeight();
+    }
 }
 
 //==============================================================================
@@ -1335,6 +1504,7 @@ MainView::MainView (EditorActions& a)
     : curveView (a),
       timingKnob (ko (u8"박자 강도"), 0.0, 1.0, 0.01, 1.0, pct),
       pitchKnob (ko (u8"음정 강도"), 0.0, 1.0, 0.01, 1.0, pct),
+      levelKnob (ko (u8"레벨 맞춤"), 0.0, 1.0, 0.01, 1.0, pct),
       detailKnob (ko (u8"디테일"), 0.0, 1.0, 0.01, 0.0, pct),
       transposeKnob (ko (u8"조옮김"), -12.0, 12.0, 1.0, 0.0,
                      [] (double v) { const int s = juce::roundToInt (v); return (s > 0 ? "+" : "") + juce::String (s) + " st"; }),
@@ -1424,7 +1594,7 @@ MainView::MainView (EditorActions& a)
     for (auto* c : std::initializer_list<juce::Component*> {
              &titleLabel, &subtitleLabel, &statusLabel, &compareButton, &gearButton, &trackList, &curveView,
              &legendRef, &legendTarget, &legendCorrected, &mainTitle, &advancedTitle,
-             &timingKnob, &linkButton, &pitchKnob, &detailKnob, &octaveLabel, &octaveChoice, &transposeKnob, &fineKnob,
+             &timingKnob, &linkButton, &pitchKnob, &levelKnob, &detailKnob, &octaveLabel, &octaveChoice, &transposeKnob, &fineKnob,
              &matchLabel, &matchChoice, &maxShiftKnob, &timingTolKnob, &pitchTolKnob, &flexLabel, &flexChoice,
              &protectLabel, &protectButton, &hintLabel, &versionLabel })
         addAndMakeVisible (c);
@@ -1433,12 +1603,11 @@ MainView::MainView (EditorActions& a)
     // edits
     auto knobEdit = [this] (Knob& k, std::function<void (Params&, double)> set)
     {
-        static int lastGesture = 0;             // (one number for every window: the model tells the drags apart by it)
         auto nextStep = [this, &k]
         {
             const double now = juce::Time::getMillisecondCounterHiRes();
             if (gestureKnob != &k || now - gestureMs > kGestureMs || gesture == 0)
-                gesture = ++lastGesture;
+                gesture = nextGesture();
             gestureKnob = &k;
             gestureMs = now;
         };
@@ -1466,6 +1635,7 @@ MainView::MainView (EditorActions& a)
             p.timingAmount = juce::jlimit (0.0, 1.0, p.timingAmount + (v - p.pitchAmount));
         p.pitchAmount = v;
     });
+    knobEdit (levelKnob, [] (Params& p, double v) { p.levelAmount = v; });
     knobEdit (detailKnob, [] (Params& p, double v) { p.detail = v; });
     knobEdit (transposeKnob, [] (Params& p, double v) { p.transpose = juce::roundToInt (v); });
     knobEdit (fineKnob, [] (Params& p, double v) { p.fineCents = v; });
@@ -1480,6 +1650,11 @@ MainView::MainView (EditorActions& a)
 
     trackList.onRole = [this] (int i, Role r) { actions.setTrackRole (i, r); };
     trackList.onSelect = [this] (int i) { actions.selectTrack (i); };
+    trackList.onMix = [this] (int i, const TrackMix& m, const juce::String& what, int step)
+    {
+        actions.setTrackMix (i, m, what, step);
+        takeKeys();
+    };
     gearButton.onClick = [this]
     {
         juce::Component::SafePointer<MainView> safe (this);
@@ -1493,6 +1668,7 @@ MainView::MainView (EditorActions& a)
     setHint (gearButton, ko (u8"설정 — 테마(Sakura / Dark), 화면 배율, 재생 위치 따라가기"));
     setHint (timingKnob, ko (u8"박자 강도 — 0 % = 박자를 그대로, 100 % = 기준 박자에 맞춤 (최대 이동까지)") + dbl);
     setHint (pitchKnob, ko (u8"음정 강도 — 0 % = 음정을 그대로, 100 % = 기준 음정에 맞춤") + dbl);
+    setHint (levelKnob, ko (u8"레벨 맞춤 — 0 % = 녹음한 크기 그대로, 100 % = 구절마다 기준 트랙의 크기에 맞춤") + dbl);
     setHint (linkButton, ko (u8"연동 — 켜면 박자 강도와 음정 강도가 같은 만큼 함께 움직입니다"));
     setHint (detailKnob, ko (u8"디테일 — 0 % = 내 비브라토와 잔떨림은 그대로, 100 % = 기준의 비브라토까지 옮겨옴") + dbl);
     setHint (octaveChoice, ko (u8"옥타브 — 자동 = 기준과 가장 가까운 옥타브에 맞춤, 그대로 = 옥타브를 옮기지 않음"));
@@ -1564,7 +1740,7 @@ bool MainView::historyKey (const juce::KeyPress& k)
 
 void MainView::setState (const ViewState& s)
 {
-    const bool dragging = timingKnob.isBeingDragged() || pitchKnob.isBeingDragged() || detailKnob.isBeingDragged()
+    const bool dragging = timingKnob.isBeingDragged() || pitchKnob.isBeingDragged() || levelKnob.isBeingDragged() || detailKnob.isBeingDragged()
                           || transposeKnob.isBeingDragged() || fineKnob.isBeingDragged() || maxShiftKnob.isBeingDragged()
                           || timingTolKnob.isBeingDragged() || pitchTolKnob.isBeingDragged();
     const bool seekBefore = state.canSeek;
@@ -1653,6 +1829,7 @@ void MainView::refreshControls()
 {
     timingKnob.slider.setValue (shown.timingAmount, juce::dontSendNotification);
     pitchKnob.slider.setValue (shown.pitchAmount, juce::dontSendNotification);
+    levelKnob.slider.setValue (shown.levelAmount, juce::dontSendNotification);
     detailKnob.slider.setValue (shown.detail, juce::dontSendNotification);
     transposeKnob.slider.setValue (shown.transpose, juce::dontSendNotification);
     fineKnob.slider.setValue (shown.fineCents, juce::dontSendNotification);
@@ -1688,6 +1865,13 @@ juce::String MainView::statusText (int level) const
                 refName = refName.substring (0, 11) + juce::String::fromUTF8 (u8"…");
             automatic = t.automatic;
             readProblem = t.state == TrackState::readError || t.state == TrackState::tooLong;
+            if (! readProblem && isErrorState (t.state))        // (its edits cannot be made)
+            {
+                ++errors;
+                longTracks += t.state == TrackState::longEvent ? 1 : 0;
+                memoryTracks += t.state == TrackState::memoryLimit ? 1 : 0;
+                refusedTracks += t.state == TrackState::refused ? 1 : 0;
+            }
             continue;
         }
         ++targets;
@@ -1749,7 +1933,7 @@ juce::String MainView::statusText (int level) const
         if (state.selectedTrack >= 0 && state.selectedTrack < (int) state.tracks.size())
         {
             const auto& sel = state.tracks[(size_t) state.selectedTrack];
-            if (sel.role == Role::target && sel.editedNotes > 0 && level < 3)
+            if (sel.editedNotes > 0 && level < 3)
                 s << " · " << (level >= 2 ? juce::String() : sel.name + " ") << sel.editedNotes << ko (u8"음 편집");
         }
         if (errors > 0 && longTracks == errors)
@@ -1933,11 +2117,11 @@ void MainView::resized()
     const int knobW = tight ? 90 : 104, knobH = kRowH - 6, gap = tight ? 8 : 16;
     const int row1 = controlsArea.getY() + 6, row2 = oneRow ? row1 : row1 + kRowH + 4;
     const bool mainRow = ! oneRow || ! showAdvanced, advancedRow = ! oneRow || showAdvanced;
-    for (auto* c : std::initializer_list<juce::Component*> { &timingKnob, &linkButton, &pitchKnob, &detailKnob, &octaveLabel,
-                                                             &octaveChoice, &transposeKnob, &fineKnob, &matchLabel, &matchChoice })
+    for (auto* c : std::initializer_list<juce::Component*> { &timingKnob, &linkButton, &pitchKnob, &levelKnob, &detailKnob, &octaveLabel,
+                                                             &octaveChoice, &transposeKnob, &fineKnob })
         c->setVisible (mainRow);
     for (auto* c : std::initializer_list<juce::Component*> { &maxShiftKnob, &timingTolKnob, &pitchTolKnob, &flexLabel,
-                                                             &flexChoice, &protectLabel, &protectButton })
+                                                             &flexChoice, &protectLabel, &protectButton, &matchLabel, &matchChoice })
         c->setVisible (advancedRow);
     mainTitle.setVisible (! oneRow);
     advancedTitle.setVisible (! oneRow);
@@ -1954,6 +2138,8 @@ void MainView::resized()
     x += 58 + 4;
     place (pitchKnob, x, row1, knobW, knobH);
     x += 8;
+    place (levelKnob, x, row1, knobW, knobH);
+    x += 8;
     place (detailKnob, x, row1, knobW, knobH);
     x += gap;
     const int octW = juce::jmax (octaveChoice.getIdealWidth(), 120);
@@ -1962,10 +2148,6 @@ void MainView::resized()
     x += octW + gap;
     place (transposeKnob, x, row1, knobW, knobH);
     place (fineKnob, x, row1, knobW, knobH);
-    x += gap;
-    const int matchW = juce::jmax (matchChoice.getIdealWidth(), 150);
-    matchLabel.setBounds (x, row1, matchW, 20);
-    matchChoice.setBounds (x, row1 + 38, matchW, 30);
 
     x = 66;
     place (maxShiftKnob, x, row2, knobW, knobH);
@@ -1980,6 +2162,10 @@ void MainView::resized()
     x += flexW + 16;
     protectLabel.setBounds (x, row2, 110, 20);
     protectButton.setBounds (x + 25, row2 + 38, 60, 30);
+    x += 110 + gap;
+    const int matchW = juce::jmax (matchChoice.getIdealWidth(), 150);
+    matchLabel.setBounds (x, row2, matchW, 20);
+    matchChoice.setBounds (x, row2 + 38, matchW, 30);
 
     hintLabel.setBounds (16, barArea.getY(), W - 16 - 150 - 12, kBarH);
     historyKeys.setBounds (0, H - 1, 1, 1);      // (last in the order the focus goes: the note view comes first)
@@ -2019,7 +2205,7 @@ void MainView::applyTheme()
     for (auto* l : { &titleLabel, &subtitleLabel, &statusLabel, &mainTitle, &advancedTitle, &octaveLabel, &matchLabel,
                      &flexLabel, &protectLabel })
         l->setColour (juce::Label::textColourId, p.text);
-    for (auto* k : { &timingKnob, &pitchKnob, &detailKnob, &transposeKnob, &fineKnob, &maxShiftKnob, &timingTolKnob, &pitchTolKnob })
+    for (auto* k : { &timingKnob, &pitchKnob, &levelKnob, &detailKnob, &transposeKnob, &fineKnob, &maxShiftKnob, &timingTolKnob, &pitchTolKnob })
         k->label.setColour (juce::Label::textColourId, p.text);
     subtitleLabel.setColour (juce::Label::textColourId, p.textDim);
     legendRef.setColour (juce::Label::textColourId, p.reference);
@@ -2077,7 +2263,8 @@ std::vector<std::pair<juce::String, juce::Component*>> MainView::layoutParts()
         { "compare", &compareButton }, { "gear", &gearButton }, { "track list", &trackList }, { "curve view", &curveView },
         { "legend reference", &legendRef }, { "legend target", &legendTarget }, { "legend corrected", &legendCorrected },
         { "row title main", &mainTitle }, { "row title advanced", &advancedTitle },
-        { "timing knob", &timingKnob }, { "link", &linkButton }, { "pitch knob", &pitchKnob }, { "detail knob", &detailKnob },
+        { "timing knob", &timingKnob }, { "link", &linkButton }, { "pitch knob", &pitchKnob }, { "level knob", &levelKnob },
+        { "detail knob", &detailKnob },
         { "octave label", &octaveLabel }, { "octave choice", &octaveChoice }, { "transpose knob", &transposeKnob },
         { "fine tune knob", &fineKnob },
         { "match label", &matchLabel }, { "match choice", &matchChoice }, { "max shift knob", &maxShiftKnob },
