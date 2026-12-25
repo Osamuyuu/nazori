@@ -90,7 +90,7 @@
 //     do play-start NAME FROM TO [BLOCK] [SPEED]  a thread plays every event in real time (x SPEED), block by block, while
 //                                                 the next lines run; then
 //     do play-wait | do play-stop                 to the end of the range / stop now: writes <ID>_<NAME>.wav (the range) and
-//                                                 times_<NAME>.csv (B / C lines: each block's / edit cycle's begin and
+//                                                 times_<NAME>.csv (N lines: NAZORI_HOST_BESIDE; B / C lines: each block's / edit cycle's begin and
 //                                                 end in ms; U lines: each block's CPU time in ms),
 //                                                 prints "PLAY NAME blocks= late= max_block_ms= mean_block_ms= from="
 //     do where LABEL                              where the player is: "WHERE LABEL song= ms="
@@ -630,6 +630,9 @@ struct Document
         std::vector<std::array<double, 3>> times;
         std::vector<int64> cycles;                          // the CPU time of each block
         double cyclesPerMs = 0.0;
+        std::thread beside;                                 // NAZORI_HOST_BESIDE: a fixed piece of arithmetic once per block, on its own thread
+        std::atomic<bool> besideStop { false };
+        std::vector<double> pieces;                         // its CPU times (ms)
         int64 blocks = 0, late = 0;
         std::map<String, AudioBuffer<float>> outs;
         String name;
@@ -646,6 +649,9 @@ struct Document
             player->stop.store (true);
             if (player->th.joinable())
                 player->th.join();
+            player->besideStop.store (true);
+            if (player->beside.joinable())
+                player->beside.join();
         }
     }
 
@@ -1846,6 +1852,47 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             pl->cycles.reserve (pl->times.capacity());
             gCycles.clear();
             auto* dp = &doc;
+            if (std::getenv ("NAZORI_HOST_BESIDE") != nullptr)
+            {
+                pl->pieces.reserve (pl->times.capacity() + 64);
+                p->beside = std::thread ([pl]
+                {
+                    // (256 floats: nothing but arithmetic, no memory, no locks, no calls into the system)
+                    float a[256];
+                    for (int i = 0; i < 256; ++i) a[i] = (float) i * 0.001f;
+                    auto work = [&a] (int rounds)
+                    {
+                        for (int r = 0; r < rounds; ++r)
+                            for (int i = 0; i < 256; ++i)
+                                a[i] = 0.999f * a[i] + 0.001f * a[(i + 7) & 255];
+                    };
+                    int rounds = 64;
+                    double best = 1.0e9, perMs = 0.0;
+                    for (int k = 0; k < 40; ++k)            // about 1.5 ms, by the quickest of the tries of a size
+                    {
+                        const double s0 = Time::getMillisecondCounterHiRes();
+                        const int64 c0 = threadCycles();
+                        work (rounds);
+                        const double s = Time::getMillisecondCounterHiRes() - s0;
+                        perMs = jmax (perMs, (double) (threadCycles() - c0) / jmax (1.0e-3, s));
+                        if (s < 0.7 && k < 20) { rounds *= 2; best = 1.0e9; continue; }
+                        best = jmin (best, s);
+                    }
+                    rounds = jmax (1, (int) (1.5 * rounds / best));
+                    const double blockMs = 1000.0 * pl->block / pl->rate / pl->speed;
+                    double due = Time::getMillisecondCounterHiRes();
+                    while (! pl->besideStop.load() && pl->pieces.size() < pl->pieces.capacity())
+                    {
+                        const int64 c0 = threadCycles();
+                        work (rounds);
+                        pl->pieces.push_back ((double) (threadCycles() - c0) / jmax (1.0, perMs));
+                        due = jmax (due + blockMs, Time::getMillisecondCounterHiRes() - blockMs);
+                        while (Time::getMillisecondCounterHiRes() < due && ! pl->besideStop.load())
+                            Thread::sleep (1);
+                    }
+                    if (a[0] == 12345.0f) std::cout << " ";  // (the work must not be optimised away)
+                });
+            }
             p->th = std::thread ([pl, dp]
             {
                 AudioBuffer<float> bf;
@@ -1916,6 +1963,9 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             else
                 doc.player->stop.store (true);
             doc.player->th.join();
+            doc.player->besideStop.store (true);
+            if (doc.player->beside.joinable())
+                doc.player->beside.join();
             for (const auto& [id, b] : doc.player->outs)
                 writeWav (spec.out.getChildFile (id + "_" + doc.player->name + ".wav"), b, doc.player->rate);
             {
@@ -1925,6 +1975,7 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                     f << "U," << (int64) doc.player->times[i][0] << ","
                       << String ((double) doc.player->cycles[i] / jmax (1.0, doc.player->cyclesPerMs), 4) << "\n";
                 for (const auto& x : gCycles) f << "C,0," << String (x[0], 4) << "," << String (x[1], 4) << "\n";
+                for (size_t i = 0; i < doc.player->pieces.size(); ++i) f << "N," << (int64) i << "," << String (doc.player->pieces[i], 4) << "\n";
             }
             say ("PLAY " + doc.player->name + " blocks=" + String (doc.player->blocks) + " late=" + String (doc.player->late)
                  + " max_block_ms=" + String (doc.player->maxMs, 3) + " mean_block_ms="

@@ -120,7 +120,7 @@ jobs:
         if: always()
         run: |
           mkdir -p evidence
-          (cd build && find . -maxdepth 4 \( -path "*/test_shell_*" -o -path "*/same_sound/*" \) \( -name "*.txt" -o -name "*.log" \) -print0 | xargs -0 tar cf ../evidence/logs.tar) || true
+          (cd build && find . -maxdepth 4 \( -path "*/test_shell_*" -o -path "*/same_sound/*" \) \( -name "*.txt" -o -name "*.log" -o -name "times_*.csv" \) -print0 | xargs -0 tar cf ../evidence/logs.tar) || true
           find build -path "*/test_shell_*" -name "ui_*.png" | head -400 | tar cf evidence/pictures.tar -T - || true
           tar cf evidence/same_sound.tar build/same_sound || true
 
