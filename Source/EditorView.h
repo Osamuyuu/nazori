@@ -365,7 +365,7 @@ private:
 };
 
 /** 'follow': 재생 위치 따라가기, on (1) or off (0); -1: not offered (no note view). */
-juce::PopupMenu createSettingsMenu (float currentScale, int follow = -1);
+juce::PopupMenu createSettingsMenu (juce::LookAndFeel&, float currentScale, int follow = -1);
 void settingsMenuChosen (ThemeManager&, int);
 
 juce::String stateText (const TrackView&);

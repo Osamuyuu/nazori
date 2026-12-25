@@ -1344,7 +1344,28 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                  + " bounce_ms=" + String (bounceMs, 1));
         }
         else if (k == "settle")
-            say ("INFO settled ms=" + String (settle (doc, 400, 120000), 1));
+        {
+            // quiet for 0.4 s, and the plug-in (its state command, if it has one) has no job left and no track at work: on a slow
+            // machine the first report of an analysis can take longer than that. A track that only waits is given three seconds
+            const double t0 = Time::getMillisecondCounterHiRes();
+            auto since = [&] { return Time::getMillisecondCounterHiRes() - t0; };
+            for (bool again = true; again && since() < 60000.0;)
+            {
+                again = false;
+                settle (doc, 400, 120000);
+                while (since() < 60000.0)
+                {
+                    const auto st = pluginCommand (doc, lib, pluginPath, "state");
+                    const bool working = st.contains (":analysing:") || st.contains (":aligning:") || st.contains (":rendering:") || st.contains (":reading:")
+                                         || (st.contains (" outstanding=") && ! st.contains (" outstanding=0 "));
+                    if (! working && ! (st.contains (":waiting:") && since() < 3000.0))
+                        break;
+                    again = true;
+                    pump (doc, 20);
+                }
+            }
+            say ("INFO settled ms=" + String (since(), 1));
+        }
         else if (k == "pump")
             pump (doc, a[1].getIntValue());
         else if (k == "command")
@@ -1352,6 +1373,20 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             const String text = a.joinIntoString (" ", 1);
             lastCommandMs = Time::getMillisecondCounterHiRes();
             say ("CMD " + text + " => " + pluginCommand (doc, lib, pluginPath, text));
+        }
+        else if (k == "wait-read")
+        {
+            // until the plug-in has read the recordings of every track, whatever it has done with them so far
+            const double t0 = Time::getMillisecondCounterHiRes();
+            while (Time::getMillisecondCounterHiRes() - t0 < 60000.0)
+            {
+                const auto st = pluginCommand (doc, lib, pluginPath, "state");
+                const bool begun = st.contains (":analysing:") || st.contains (":aligning:") || st.contains (":rendering:") || st.contains (":done:");
+                if (begun && ! st.contains (":reading:") && ! st.contains (":waiting:"))
+                    break;
+                MessageManager::getInstance()->runDispatchLoopUntil (1);
+            }
+            say ("INFO read ms=" + String (Time::getMillisecondCounterHiRes() - t0, 1));
         }
         else if (k == "wait-done")
         {

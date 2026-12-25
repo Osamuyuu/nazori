@@ -3465,6 +3465,12 @@ bool NoteEditorView::keyPressed (const juce::KeyPress& k)
 
 bool NoteEditorView::keyStateChanged (bool isKeyDown)
 {
+    if (endKeyDown && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::returnKey))
+    {
+        endKeyDown = false;
+        if (! isKeyDown)
+            return true;
+    }
     if (juce::ModifierKeys::getCurrentModifiers().isAltDown())
         return false;
     const bool release = altUsed && ! isKeyDown;
@@ -5378,6 +5384,7 @@ void NoteInspector::setStrengths (double value, const juce::String& label)
 juce::PopupMenu NoteInspector::createResetMenu() const
 {
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     const bool sel = ! targets().empty() && canvas.canEdit();
     m.addSectionHeader (ko (u8"선택한 음에서 되돌리기"));
     m.addItem (1, ko (u8"음높이"), sel);
@@ -6262,6 +6269,7 @@ int ScaleChooser::idealWidth() const
 juce::PopupMenu ScaleChooser::createTypeMenu() const
 {
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     for (int t = 1; t < EditScale::kNumTypes; ++t)
         m.addItem (t, scaleTypeName ((EditScale::Type) t), true, (int) current.type == t);
     return m;
@@ -6580,6 +6588,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     snapMenuButton.onClick = [this]
     {
         juce::PopupMenu m;
+        m.setLookAndFeel (&getLookAndFeel());
         const int modes = canvas.hasFeature (feature::scale) ? kNumSnapModes : kNumSnapModes - 1;
         for (int i = 0; i < modes; ++i)
             m.addItem (i + 1, ko (kSnapNames[i]), true, (int) canvas.getSnap() == i);
@@ -6925,6 +6934,7 @@ void NoteEditorPanel::placeOverlays()
 juce::PopupMenu NoteEditorPanel::createToolMenu() const
 {
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     const bool editable = canvas.canEdit();
     if (menuTools)
         for (int i : kP2Tools)
@@ -7302,6 +7312,7 @@ void NoteEditorPanel::paint (juce::Graphics& g)
 juce::PopupMenu NoteEditorPanel::createOrphanMenu() const
 {
     juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
     const auto* e = state.edit.get();
     if (e == nullptr)
         return m;

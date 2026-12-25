@@ -270,12 +270,18 @@ public:
     void mouseExit (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
-    /** Keeps the release of an Alt key that was used here from the host: Windows would open the host window's menu bar with
-        it, and that takes the next key. */
+    /** Keeps two releases from the host: that of an Alt key that was used here (Windows would open the host window's menu
+        bar with it, and that takes the next key), and that of the Enter that ended a typed value (Studio One takes the
+        keyboard back when Enter is released in a plug-in's window: the next Ctrl+Z or Delete would be the host's). */
     bool keyStateChanged (bool isKeyDown) override;
-    /** The keyboard comes (back) to the notes: a value was typed. */
-    void takeKeyboard() { if (isShowing()) grabKeyboardFocus(); }
-    void focusLost (FocusChangeType) override { altUsed = false; }
+    /** The keyboard comes (back) to the notes: a value was typed, and the key that ended it is still down. */
+    void takeKeyboard()
+    {
+        endKeyDown = true;
+        if (isShowing())
+            grabKeyboardFocus();
+    }
+    void focusLost (FocusChangeType) override { altUsed = endKeyDown = false; }
     juce::MouseCursor getMouseCursor() override;
     /** The cursor at 'position' for the current tool, the part under it and the drag in progress (getMouseCursor
         asks it at the mouse position). Over an event that cannot be edited only the plain cursors show. */
@@ -410,6 +416,7 @@ private:
     bool accepted = false;                          // the model took the commit just sent (commitAnswered)
     EditAnswer answered = EditAnswer::refused;      // ... and its answer
     bool altUsed = false;                           // a key, a drag or the wheel took the Alt key held now
+    bool endKeyDown = false;                        // Enter (Esc) ended a typed value and is not released yet
     bool pressSplit = false;                        // the last press with 나누기 split a note (a second click there
                                                     // does not merge it again)
     /** The notes (index, input start) whose place or length the newest commit set. Notes in a row are each limited as if

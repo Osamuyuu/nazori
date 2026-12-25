@@ -5122,6 +5122,10 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
         refresh();
         const double c1 = model.state.edit->notes[2].centre;
         const bool back = ! box.cents.isBeingEdited() && canvas.hasKeyboardFocus (false);
+        const bool stays = canvas.keyStateChanged (false), once = ! canvas.keyStateChanged (false);
+        key (KeyPress::returnKey, 0);
+        const bool plain = ! canvas.keyStateChanged (false);
+        check ("the release of the Enter that ended the typing stays in the window (Studio One would take the keyboard with it), once; that of any other Enter does not", stays && once && plain);
         const bool goesOn = key (KeyPress::upKey, 0, ModifierKeys (ModifierKeys::altModifier));
         refresh();
         const double c2 = model.state.edit->notes[2].centre;

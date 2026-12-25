@@ -16,8 +16,8 @@ directly and needs no real-time capture pass.
 ## Using it in Studio One
 
 1. Select the reference event(s) and the event(s) to correct, on their tracks.
-2. Drag Nazori from the browser onto the selected events (without Alt), or right-click an event →
-   Event FX → Add Effect… → Nazori. ARA only sees events that carry the plug-in, so the reference needs it too.
+2. Right-click one of the selected events → Event FX → Nazori, or drag Nazori from the browser onto them (without Alt).
+   ARA only sees events that carry the plug-in, so the reference needs it too.
 3. In the Nazori window, the track list shows every track with Nazori on it. One track is the **기준** (reference);
    all others are **보정 대상** (targets). Until you choose, the top-most track is the reference, marked "(자동)". One
    click on [기준] or [보정 대상] changes it; the choice is stored with the song.
@@ -65,6 +65,9 @@ a view of the whole track. The host's play position runs through the view; a cli
 there. Delete takes the chosen notes' edits back, Ctrl+Delete the event's, Ctrl+Shift+Delete the track's.
 원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
 (`packaging/*/사용법.txt`, Korean).
+
+An event that the host stretches (Studio One: a Speedup other than 1.00) plays at its recorded speed with Nazori on it: the plug-in does not
+offer ARA's time-stretch transformation, and Studio One neither stretches the result nor tells the plug-in. Bounce such an event first.
 
 The window is resizable down to 900 × 330: below 440 px of height the controls show one row at a time, for Studio One's edit panel:
 
