@@ -77,8 +77,15 @@ The window is resizable down to 900 × 330: below 440 px of height the controls 
 
 - Windows: `packaging/windows/설치.bat` next to a built `Nazori.vst3` copies it to `C:\Program Files\Common Files\VST3` (asks for
   administrator rights once, then compares the installed file byte for byte); `제거.bat` removes it.
-- macOS: `bash install.command` in the unpacked `Nazori-mac.zip` copies both plug-ins into `~/Library/Audio/Plug-Ins` (no administrator
-  password) and removes the quarantine mark; `uninstall.command` removes them. The files are signed ad hoc, not notarized.
+- macOS: one line in Terminal, no administrator password:
+
+  ```
+  curl -fsSL https://raw.githubusercontent.com/Osamuyuu/nazori/main/install-mac.sh | bash
+  ```
+
+  It downloads `Nazori-mac.zip` from the latest release, copies both plug-ins into `~/Library/Audio/Plug-Ins` and removes the
+  quarantine mark (the files are signed ad hoc, not notarized). `bash install.command` in the unpacked zip does the same;
+  `uninstall.command` removes them.
 
 ## Build
 

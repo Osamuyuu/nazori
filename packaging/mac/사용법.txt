@@ -8,14 +8,17 @@ Nazori는 기준 트랙의 음정과 박자를 따라 다른 트랙을 보정하
 1. 설치
 -------
 
-1) Nazori-mac.zip을 풉니다.
-2) 터미널(Terminal) 앱을 열고  bash  를 쓰고 한 칸 띈 뒤, 풀린 폴더의 install.command를 터미널 창으로 끌어다 놓고 Enter를 누릅니다.
-   (Finder에서 install.command를 두 번 눌러도 됩니다. macOS가 막으면 시스템 설정 > 개인정보 보호 및 보안 > '그래도 열기')
-   설치 위치 (관리자 암호 필요 없음)
+1) 터미널(Terminal) 앱을 열고 아래 한 줄을 붙여 넣은 뒤 Enter를 누릅니다.
+       curl -fsSL https://raw.githubusercontent.com/Osamuyuu/nazori/main/install-mac.sh | bash
+   최신 버전의 Nazori-mac.zip을 받아 아래 위치에 복사하고, macOS가 붙이는 '인터넷에서 받음' 표시를 지웁니다. 예전 설치본은 바뀝니다.
        ~/Library/Audio/Plug-Ins/VST3/Nazori.vst3
        ~/Library/Audio/Plug-Ins/Components/Nazori.component   (AU)
-   설치 스크립트가 macOS의 '인터넷에서 받음' 표시도 지웁니다. 지울 때는 같은 방법으로 uninstall.command를 씁니다.
-3) Studio One을 다시 시작합니다. 플러그인 목록의 Osamuyuu > Nazori입니다.
+   관리자 암호는 필요 없습니다.
+2) Studio One을 다시 시작합니다. 플러그인 목록의 Osamuyuu > Nazori입니다.
+
+이 압축 파일로 설치하려면 터미널에  bash  를 쓰고 한 칸 띈 뒤, 이 폴더의 install.command를 터미널 창으로 끌어다 놓고 Enter를 누릅니다.
+(Finder에서 install.command를 두 번 눌러도 됩니다. macOS가 막으면 시스템 설정 > 개인정보 보호 및 보안 > '그래도 열기')
+지울 때는 같은 방법으로 uninstall.command를 씁니다.
 
 Apple Silicon과 Intel 맥 모두 됩니다(macOS 10.15 이상). 이 안내는 Studio One을 기준으로 썼습니다.
 

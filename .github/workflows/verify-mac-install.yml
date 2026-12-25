@@ -1,0 +1,40 @@
+name: verify-mac-install
+
+# Runs the documented one-line macOS install on a clean Mac and checks the result:
+# plug-ins in place, no quarantine flag (so Gatekeeper will not block them), signatures valid, auval passes.
+on:
+  workflow_dispatch:
+  workflow_call:   # from build.yml, right after it has published a release
+
+jobs:
+  install:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: One-line install (same script as in the README)
+        run: bash install-mac.sh
+
+      - name: Check installed plug-ins
+        run: |
+          set -e
+          V="$HOME/Library/Audio/Plug-Ins/VST3/Nazori.vst3"
+          A="$HOME/Library/Audio/Plug-Ins/Components/Nazori.component"
+          # (one command per line: set -e does not stop at a failure inside an && list)
+          test -f "$V/Contents/MacOS/Nazori"
+          test -f "$A/Contents/MacOS/Nazori"
+          if xattr -r "$V" "$A" | grep -q com.apple.quarantine; then echo "quarantine flag present"; exit 1; fi
+          echo "no quarantine flag"
+          codesign --verify --deep --strict "$V"
+          codesign --verify --deep --strict "$A"
+          echo "signatures valid"
+          lipo -info "$V/Contents/MacOS/Nazori"
+          lipo "$V/Contents/MacOS/Nazori" -verify_arch arm64 x86_64
+          lipo "$A/Contents/MacOS/Nazori" -verify_arch arm64 x86_64
+          echo "universal (arm64 + x86_64)"
+
+      - name: auval
+        run: |
+          sleep 2
+          auval -v aufx Nzr1 Rply

@@ -177,3 +177,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/Nazori-mac.zip
+
+  # The documented one-line macOS install, run on a clean Mac against the release that was just published.
+  verify-mac-install:
+    needs: release
+    uses: ./.github/workflows/verify-mac-install.yml
