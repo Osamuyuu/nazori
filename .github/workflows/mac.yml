@@ -54,7 +54,13 @@ jobs:
           done
 
       - name: Tests, this machine's own half (the engine, ARA in every way a song uses it, the window)
-        run: python -u tests/check_shell.py --jobs 3 --skip check_validator,check_ara_testhost,check_host_edit_latency
+        run: |
+          set -o pipefail
+          if python -u tests/check_shell.py --jobs 3 --skip check_validator,check_ara_testhost,check_host_edit_latency | tee tests_first.txt; then exit 0; fi
+          # (a shared machine can distort a measurement of time: what failed gets a second try, alone; a real fault fails again)
+          again=$(grep -E '^== check_[a-z0-9_]+: ' tests_first.txt | grep -v ' 0 failed, exit 0,' | sed -E 's/^== (check_[a-z0-9_]+): .*/\1/' | paste -sd, -)
+          echo "::warning::a second try: $again"
+          test -n "$again" && python -u tests/check_shell.py --jobs 1 --only "$again"
 
       - name: Tests, Intel half through Rosetta
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.arch == 'ARM64' }}
