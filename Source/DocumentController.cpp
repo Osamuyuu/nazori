@@ -2594,6 +2594,23 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
     for (const auto& o : es->report.orphans)
         v->orphans.push_back ({ o.t0, o.t1, o.centreWhenEdited, o.set });
     outputCurves (c->curves, v->length, c->manualOnly, v->curves);
+    {
+        auto sits = [] (double u0, double u1, double centre, double t0, double t1, float cents)
+        {
+            return u0 < t1 && u1 > t0 && std::abs (centre - (double) cents) < 350.0;
+        };
+        auto onNote = [&] (double t0, double t1, float cents)
+        {
+            return std::any_of (v->notes.begin(), v->notes.end(), [&] (const ui::EditNote& n) { return sits (n.u0, n.u1, n.centre, t0, t1, cents); });
+        };
+        auto& cv = v->curves;
+        ui::hideStrays (cv.original, cv.start, cv.step, onNote);
+        ui::hideStrays (cv.corrected, cv.start, cv.step, onNote);
+        ui::hideStrays (cv.reference, cv.start, cv.step, [&] (double t0, double t1, float cents)
+        {
+            return std::any_of (v->ghosts.begin(), v->ghosts.end(), [&] (const ui::EditGhost& g) { return sits (g.u0, g.u1, g.centre, t0, t1, cents); });
+        });
+    }
     // revision / previewSerial (the editor's protocol): the committed revision once the composition shows the
     // committed edits (also when they equal the drag's last preview, which is then not rendered again); a preview's
     // serial while it shows that preview
@@ -6683,6 +6700,17 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
               << " same=" << (getEditView (region) == v ? 1 : 0) << " lead=" << juce::String (v->lead, 9)
               << " song_start=" << juce::String (v->songStart, 9) << " length=" << juce::String (v->length, 9)
               << " off_by=" << juce::String (v->offBySeconds, 3);
+            for (const auto* line : { &v->curves.original, &v->curves.corrected, &v->curves.reference })     // the lowest and highest
+            {
+                float lo = std::numeric_limits<float>::infinity(), hi = -lo;
+                for (float x : *line)
+                    if (std::isfinite (x))
+                    {
+                        lo = std::min (lo, x);
+                        hi = std::max (hi, x);
+                    }
+                s << (line == &v->curves.original ? " drawn=" : ",") << (lo <= hi ? juce::String (lo, 0) + ":" + juce::String (hi, 0) : juce::String ("none"));
+            }
             s << " weights=";                       // per note: how much of the pitch correction, cents left
             for (const auto& n : v->notes)
                 if (s.length() < 60000)

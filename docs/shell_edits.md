@@ -271,6 +271,8 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 | H70 tracks of nothing but shared copies (1.1.0) | two tracks whose only event is the same modification keep a mix each, also after the song was opened again, whichever event comes first; a copy of the reference's own event plays the gain of an edited note once |
 | H71 a reference moved as a whole (1.1.0) | every note of the reference 0.3 s later by hand with a largest shift of 100 ms: the target follows, and nothing says that it is too far off |
 | H72 a phrase that is not followed (1.1.0) | the reference sings one note under a phrase of five: the phrase stays as it was sung, from its first note on; the note over the reference's says 기준 소리 적음, with its distance, and takes the reference's pitch with [기준에 맞추기] |
+| H74 strays (1.1.1) | 42 ms of 185 Hz in the gaps between the notes: the analysis hears a pitch there, the note view draws none of it (`ui::hideStrays`: shorter than about 50 ms, alone, more than seven semitones from both neighbours, without a note of its own) |
+| H73 음정 맞춤 on the reference (1.1.0) | every note of a reference 28 cents sharp put on its semitone at once: the target follows within 5 cents; undone, both as before bit for bit |
 | H69 following by patches (1.1.0) | after each edit of the reference two targets (48 and 44.1 kHz in a 48 kHz song) play patches: bit for bit as before outside them, equal to the full correction that follows, also patch on patch, after an undo and in a song that was stored and opened; a bounce is the full correction. On 15 pairs of joined singing (46 to 70 s) with 166 random edits of the reference, 156 went by patches, at most 2.8e-8 of the peak from the full correction |
 
 ## 8. Open issues

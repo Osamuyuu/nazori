@@ -419,6 +419,45 @@ struct EditCurves
     double end() const noexcept { return start + step * (double) corrected.size(); }
 };
 
+/** Takes the strays out of a pitch curve before it is drawn (never out of the analysis): a run of less than about 50 ms,
+    alone, more than seven semitones from what is sung just before and just after it, is the hum inside a consonant, not a
+    pitch anybody hears. 'noteAt (t0, t1, cents)': a note of this pitch is shown there; its line stays. */
+template <typename NoteAt>
+void hideStrays (std::vector<float>& v, double start, double step, NoteAt&& noteAt)
+{
+    constexpr double longest = 0.045, reach = 0.3;      // seconds, between the run's first and last point; to its neighbours
+    constexpr float away = 700.0f;                      // cents
+    const float none = std::numeric_limits<float>::quiet_NaN();
+    const size_t n = v.size();
+    float last = none;                                  // the end of the run before (of those that stay)
+    size_t lastEnd = 0;
+    for (size_t a = 0; a < n;)
+    {
+        if (! std::isfinite (v[a]))
+        {
+            ++a;
+            continue;
+        }
+        size_t b = a, next = 0;
+        while (b < n && std::isfinite (v[b]))
+            ++b;
+        for (next = b; next < n && ! std::isfinite (v[next]);)
+            ++next;
+        const bool before = std::isfinite (last) && (double) (a - lastEnd) * step < reach;
+        const bool after = next < n && (double) (next - b) * step < reach;
+        const float mid = v[a + (b - a) / 2];
+        if ((double) (b - a - 1) * step < longest && (before || after) && (! before || std::abs (mid - last) > away)
+            && (! after || std::abs (mid - v[next]) > away) && ! noteAt (start + (double) a * step, start + (double) b * step, mid))
+            std::fill (v.begin() + (std::ptrdiff_t) a, v.begin() + (std::ptrdiff_t) b, none);
+        else
+        {
+            last = v[b - 1];
+            lastEnd = b;
+        }
+        a = next;
+    }
+}
+
 enum class EditMode : uint8_t
 {
     editable = 0,       // the notes can be edited

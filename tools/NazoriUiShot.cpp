@@ -6102,6 +6102,34 @@ int main (int argc, char* argv[])
         check ("A/B button again -> off", model.compareCalls == 2 && ! model.state.compare);
     }
     {
+        // strays: the hum inside a consonant is not drawn (hideStrays); everything else is
+        const float no = std::numeric_limits<float>::quiet_NaN();
+        auto line = [&] (std::vector<std::pair<int, float>> runs)
+        {
+            std::vector<float> v;
+            for (const auto& [n, c] : runs)
+                v.insert (v.end(), (size_t) n, c);
+            return v;
+        };
+        auto left = [&] (std::vector<float> v, bool note = false)
+        {
+            ui::hideStrays (v, 0.0, 0.01, [&] (double, double, float) { return note; });
+            int n = 0;
+            for (float x : v)
+                n += std::isfinite (x) ? 1 : 0;
+            return n;
+        };
+        check ("strays: 40 ms an octave below the notes beside it is not drawn; beside one note only: neither",
+               left (line ({ { 30, 6400.0f }, { 2, no }, { 4, 4900.0f }, { 2, no }, { 30, 6600.0f } })) == 60
+                   && left (line ({ { 4, 4900.0f }, { 3, no }, { 30, 6600.0f } })) == 30 && left (line ({ { 30, 6600.0f }, { 3, no }, { 4, 4900.0f } })) == 30);
+        check ("strays: what stays: 60 ms, a pitch near a neighbour, one with a note of its own, one far from everything, notes without a break",
+               left (line ({ { 30, 6400.0f }, { 2, no }, { 7, 4900.0f }, { 2, no }, { 30, 6600.0f } })) == 67
+                   && left (line ({ { 30, 6400.0f }, { 2, no }, { 4, 5800.0f }, { 2, no }, { 30, 6600.0f } })) == 64
+                   && left (line ({ { 30, 6400.0f }, { 2, no }, { 4, 4900.0f }, { 2, no }, { 30, 6600.0f } }), true) == 64
+                   && left (line ({ { 30, 6400.0f }, { 40, no }, { 4, 4900.0f }, { 40, no }, { 30, 6600.0f } })) == 64
+                   && left (line ({ { 30, 6400.0f }, { 4, 4900.0f }, { 30, 6600.0f } })) == 64 && left ({}) == 0 && left (line ({ { 5, no } })) == 0);
+    }
+    {
         // the pitch view with the real engine's curves (sampleState)
         model.state = sampleState();
         refresh();
@@ -6166,6 +6194,7 @@ int main (int argc, char* argv[])
         (void) snapshot (frame);
         check ("an identity plan's corrected curve equals the original and is not drawn over it",
                ! view.curveView.lastCorrectedDrawn && view.curveView.lastStripLines == 1);
+        partly = std::make_shared<Curves> (*partly);        // (another render: other curves)
         size_t changed = 0;
         for (size_t k = 0; k < partly->size(); ++k)
         {

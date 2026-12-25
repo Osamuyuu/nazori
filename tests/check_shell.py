@@ -156,6 +156,8 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H69 following by patches                          H70 tracks of nothing but shared copies: their mixes, their gains
         H71 a whole reference moved by hand: no word about the largest shift
         H72 a phrase the reference hardly sings under stays as sung, and says so
+        H73 음정 맞춤 on the whole reference track: the target follows
+        H74 a hum inside the consonants is not drawn as a pitch
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
@@ -3224,12 +3226,13 @@ def check_host_edits_while_playing(build: Path, work: Path):
     blocks = [[float(x) for x in l[1:]] for l in rows if l[0] == "B"]
     cycles = np.array([[float(x) for x in l[2:]] for l in rows if l[0] == "C"])
     met = holes = other = stopped = 0
+    longest = min(0.5, 0.25 * 64 / 48.0)        # ms a block waits (PlaybackRenderer::render: at most a quarter of the block)
     for p0, b0, b1 in blocks:
         x, y = a[int(p0):int(p0) + 64], b[int(p0):int(p0) + 64]
         j = np.nonzero((cycles[:, 0] < b1) & (cycles[:, 1] > b0))[0]
         same = bool(bits_equal(x, y).all())
-        if len(j) and float(np.max(cycles[j, 1])) - b0 >= 0.4:
-            stopped += not same         # the machine stopped the host's thread within its edit cycle: no plug-in can play then
+        if len(j) and float(np.max(cycles[j, 1])) - b0 >= 0.95 * longest:
+            stopped += not same         # the machine stopped the host's thread within its edit cycle for longer than a block may wait
             continue
         met += len(j) > 0
         holes += len(j) > 0 and not same
@@ -3237,7 +3240,7 @@ def check_host_edits_while_playing(build: Path, work: Path):
     check("H44 every block that began within an edit cycle waits for its end and plays; the others are untouched",
           met >= 5 and holes == 0 and other == 0, f"{len(cycles)} edit cycles in 6 s (median {np.median(cycles[:, 1] - cycles[:, 0]):.3f} ms); "
           f"{met} of {len(blocks)} blocks began within one, {holes} of them with a hole, {other} others changed; {stopped} blocks lost to cycles "
-          "that ran on for 0.4 ms or more")
+          f"that ran on for {0.95 * longest:.2f} ms or more")
 
 
 def check_host_moves(build: Path, work: Path):
@@ -4594,6 +4597,62 @@ def check_host_unfollowed(build: Path, work: Path):
           and np.abs(np.array(now[:4]) - np.array(cents[:4])).max() < 3.0 and np.abs(now[5:]).max() < 3.0, f"{np.round(now, 1)}")
 
 
+def check_host_macro_follow(build: Path, work: Path):
+    print("H73 NazoriAraHost: every note of the reference put on its semitone at once (음정 맞춤): the target follows, and back with undo", flush=True)
+    d = work / "h73"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    clean, sharp = write_sung_pair(d / "a.wav", d / "b.wav", F, 6.0, 221, 1, 28.0, 0.0)              # the reference is 28 cents sharp
+    sf.write(str(d / "L1.wav"), sharp, F, subtype="FLOAT")
+    sf.write(str(d / "D1.wav"), clean, F, subtype="FLOAT")
+    rl, r1 = Region("L1", d / "L1.wav", 1.0), Region("D1", d / "D1.wav", 1.0)
+    out = fresh(d / "out")
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1])],
+                ["settle", "render a offline", "command select Lead 0", "settle", "command edit Lead 0 macro semitone 100 0 all", "settle", "render b offline",
+                 "command undo", "settle", "render c offline"])
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    if not check("H73 host ran the script", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}"):
+        return
+    off = lambda reg, p: np.array([(heard_cents(event_audio(out, reg, p), F, 0.6 * n + 0.05, 0.6 * n + 0.47) + 50.0) % 100.0 - 50.0 for n in range(9)])
+    a, b = (off(rl, "a"), off(r1, "a")), (off(rl, "b"), off(r1, "b"))
+    check("H73 before: both 28 cents above their semitones; after: both on them", all(np.abs(x - 28.0).max() < 5.0 for x in a) and all(np.abs(x).max() < 5.0 for x in b),
+          f"before {[np.round(x, 1).tolist() for x in a]}, after {[np.round(x, 1).tolist() for x in b]}")
+    check("H73 undone: both as before, bit for bit", all(differing(event_audio(out, reg, "a"), event_audio(out, reg, "c")) == "identical" for reg in (rl, r1)))
+
+
+def check_host_strays(build: Path, work: Path):
+    print("H74 NazoriAraHost: a hum inside the consonants is analysed as a pitch, but not drawn in the note view", flush=True)
+    d = work / "h74"
+    d.mkdir(exist_ok=True)
+    F = 48000
+    write_sung_pair(d / "a.wav", d / "b.wav", F, 6.0, 221, 1, 28.0, 0.0, lowest=68)
+    for k in ("a", "b"):
+        x, _ = sf.read(str(d / f"{k}.wav"), dtype="float64")
+        y = x.copy()
+        for n in range(1, 9):                                       # 42 ms of 185 Hz in the gap after every note, well below them
+            i, m = rnd((0.6 * n + 0.53) * F), rnd(0.042 * F)
+            t = np.arange(m) / F
+            y[i:i + m] += 0.06 * np.minimum(1.0, np.minimum(np.arange(m), m - np.arange(m)) / (0.004 * F)) * sum(np.sin(2 * np.pi * 185.0 * h * t) / h for h in (1, 2, 3))
+        for name, w in ((f"{k}_plain", x), (f"{k}_hum", y)):
+            sf.write(str(d / f"{name}.wav"), w, F, subtype="FLOAT")
+    got = {}
+    for kind in ("plain", "hum"):
+        rl, r1 = Region("L1", d / f"a_{kind}.wav", 1.0), Region("D1", d / f"b_{kind}.wav", 1.0)
+        out = fresh(d / f"out_{kind}")
+        script_spec(d / f"spec_{kind}.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [r1])],
+                    ["settle", "command select Double 0", "settle", "command editview Double 0", "command curves Double"])
+        code, text, r = run_host(build, d / f"spec_{kind}.txt", env=HOOKS)
+        (d / f"log_{kind}.txt").write_text(text, encoding="utf-8")
+        if not check(f"H74 host ran the script ({kind})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}"):
+            return
+        ev = cmd_replies(text, "editview Double 0")[-1]
+        got[kind] = [tuple(float(v) for v in p.split(":")) for p in ev["drawn"].split(",")], ev["notes"], cmd_replies(text, "curves Double")[-1]
+    (plain, n0, c0), (hum, n1, c1) = got["plain"], got["hum"]
+    check("H74 the analysis hears the hum (more voiced points), the view draws none of it", int(c1["tgt_voiced"]) > int(c0["tgt_voiced"]) + 8
+          and all(abs(a[0] - b[0]) < 250.0 for a, b in zip(plain, hum)), f"voiced {c0['tgt_voiced']} -> {c1['tgt_voiced']}, drawn {plain} -> {hum}, notes {n0} -> {n1}")
+
+
 def check_host_far_edit(build: Path, work: Path):
     print("H71 NazoriAraHost: a whole reference moved by hand is followed, without a word about the largest shift", flush=True)
     d = work / "h71"
@@ -4803,6 +4862,8 @@ def main():
         ("check_host_shared_mix", lambda: check_host_shared_mix(build, work)),
         ("check_host_far_edit", lambda: check_host_far_edit(build, work)),
         ("check_host_unfollowed", lambda: check_host_unfollowed(build, work)),
+        ("check_host_macro_follow", lambda: check_host_macro_follow(build, work)),
+        ("check_host_strays", lambda: check_host_strays(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),

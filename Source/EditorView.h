@@ -250,7 +250,7 @@ public:
 
 private:
     EditorActions& actions;
-    std::shared_ptr<const Curves> curves;
+    std::shared_ptr<const Curves> source, curves;       // as given, and without the strays (hideStrays): what is drawn
     double maxShiftMs = 250.0, songStart = std::numeric_limits<double>::quiet_NaN();
     bool canSeek = false;
 };

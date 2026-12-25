@@ -1231,10 +1231,21 @@ void CurveView::resized() { playhead.setBounds (getLocalBounds().reduced (10)); 
 void CurveView::setData (std::shared_ptr<const Curves> c, const juce::String& empty, double maxShift, double start)
 {
     const bool moved = start != songStart && ! (std::isnan (start) && std::isnan (songStart));
-    if (c == curves && empty == emptyText && maxShift == maxShiftMs && ! moved)
+    if (c == source && empty == emptyText && maxShift == maxShiftMs && ! moved)
         return;
     songStart = start;
-    curves = std::move (c);
+    if (c != source)
+    {
+        curves = nullptr;
+        if (c != nullptr)
+        {
+            auto shown = std::make_shared<Curves> (*c);
+            for (auto* line : { &shown->reference, &shown->target, &shown->corrected })
+                hideStrays (*line, shown->start, shown->step, [] (double, double, float) { return false; });
+            curves = std::move (shown);
+        }
+        source = std::move (c);
+    }
     emptyText = empty;
     maxShiftMs = maxShift;
     playhead.viewMoved();
