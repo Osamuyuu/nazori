@@ -136,6 +136,12 @@ using namespace juce;
 #if JUCE_WINDOWS
 extern "C" __declspec (dllimport) int __stdcall K32GetProcessMemoryInfo (void*, void*, unsigned long);
 extern "C" __declspec (dllimport) void* __stdcall GetCurrentProcess();
+struct HWND__;
+extern "C" __declspec (dllimport) unsigned long __stdcall GetCurrentThreadId();
+extern "C" __declspec (dllimport) unsigned long __stdcall GetWindowThreadProcessId (HWND__*, unsigned long*);
+extern "C" __declspec (dllimport) HWND__* __stdcall SetFocus (HWND__*);
+extern "C" __declspec (dllimport) void* __stdcall SetWindowsHookExW (int, __int64 (__stdcall*) (int, unsigned __int64, __int64), void*, unsigned long);
+extern "C" __declspec (dllimport) __int64 __stdcall CallNextHookEx (void*, int, unsigned __int64, __int64);
 extern "C" __declspec (dllimport) void* __stdcall GetCurrentThread();
 extern "C" __declspec (dllimport) int __stdcall QueryThreadCycleTime (void*, unsigned __int64*);
 #elif JUCE_MAC
@@ -683,6 +689,19 @@ struct Document
 String roleName (nazori::Role r) { return nazori::toString (r); }
 
 /** Pumps the message loop (the plug-in's timers) and lets the plug-in deliver its model updates, as a host does. */
+#if JUCE_WINDOWS
+/** Says when the keyboard goes from a window of this program to another program: one that brings its window up takes it. */
+int64 __stdcall watchKeyboard (int code, uint64 w, int64 l)
+{
+    struct Sent { int64 lParam; uint64 wParam; unsigned int message; HWND__* window; };             // (CWPSTRUCT)
+    const auto& m = *reinterpret_cast<const Sent*> (l);
+    if (code >= 0 && m.message == 8 /* WM_KILLFOCUS */
+        && GetWindowThreadProcessId (reinterpret_cast<HWND__*> (m.wParam), nullptr) != GetCurrentThreadId())
+        say ("INFO keyboard gone");
+    return CallNextHookEx (nullptr, code, w, l);
+}
+#endif
+
 void pump (Document& d, int ms)
 {
     const double end = Time::getMillisecondCounterHiRes() + ms;
@@ -1975,6 +1994,9 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             auto* own = a.size() > 2 ? findRegion (doc, a[2]) : nullptr;
             if (a.size() > 2 && own == nullptr) { error = "open-editor: unknown region"; return false; }
             auto* inst = own != nullptr ? own->inst.get() : doc.editorInstance.get();
+           #if JUCE_WINDOWS
+            [[maybe_unused]] static auto* watch = SetWindowsHookExW (4 /* WH_CALLWNDPROC */, &watchKeyboard, nullptr, GetCurrentThreadId());
+           #endif
             std::unique_ptr<AudioProcessorEditor> ed (inst->createEditorAndMakeActive());
             if (ed == nullptr) { error = "open-editor: none"; return false; }
             ed->setTopLeftPosition (-6000, -6000);
@@ -1982,6 +2004,13 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             ed->setVisible (true);
             say ("INFO editor " + a[1] + " open " + String (ed->getWidth()) + "x" + String (ed->getHeight()));
             doc.editors[a[1]] = std::move (ed);
+        }
+        else if (k == "drop-keyboard")
+        {
+            // what a window of another program does that comes up (Windows only)
+           #if JUCE_WINDOWS
+            SetFocus (nullptr);
+           #endif
         }
         else if (k == "close-editor")
         {

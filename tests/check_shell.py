@@ -3321,6 +3321,13 @@ def ui_notes(reply: str) -> list:
     return [{k: v if k == "soft" else float(v) for k, v in zip(keys, p.split(":"))} for p in reply.partition("list=")[2].split()]
 
 
+def keyboard_gone(text: str) -> bool:
+    """Whether the host's windows lost the keyboard to another program between the first and the last key typed into a field."""
+    lines = text.splitlines()
+    typed = [i for i, l in enumerate(lines) if l.startswith(("CMD ui edit ", "CMD ui typekey "))]
+    return bool(typed) and "INFO keyboard gone" in lines[typed[0]:typed[-1]]
+
+
 def check_host_window_editing(build: Path, work: Path):
     print("H47 NazoriAraHost: the real window's own controls: a value typed at normal speed, quick arrow keys, [자동] after an "
           "edit; in the track view Esc and 이 이벤트의 편집 모두 for a note of the other event", flush=True)
@@ -3345,8 +3352,13 @@ def check_host_window_editing(build: Path, work: Path):
                "command ui select 13", "command ui resetmenu 10", "pump 300", "settle", "command edit-state Double 0",
                "command edit-state Double 1", "command history", "close-editor E"]
     script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions)
-    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
-    (d / "log.txt").write_text(text, encoding="utf-8")
+    for attempt in range(1, 6):
+        code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+        (d / "log.txt").write_text(text, encoding="utf-8")
+        if not keyboard_gone(text):
+            break
+        # (several hosts run at a time; the window of another one that comes up takes the keyboard, and the field closes)
+        print(f"  ... another program took the keyboard while the value was being typed (attempt {attempt})", flush=True)
     if not check("H47 host ran the script", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}"):
         return
     get = lambda name, rid="D1": read_out(out, rid, name)
@@ -3375,6 +3387,18 @@ def check_host_window_editing(build: Path, work: Path):
     check("H47 track view: 이 이벤트의 편집 모두 clears the event of the selected note, not the one selected in the host",
           len(es) == 4 and es[0].get("source_notes") == es[2].get("source_notes") == "3" and es[1].get("source_notes") == "1"
           and es[3].get("source_notes") == "0", f"edited notes {[e.get('source_notes') for e in es]} (event 1, 2 before; 1, 2 after)")
+
+    if sys.platform == "win32":
+        script_spec(d / "spec_taken.txt", fresh(d / "out_taken"), [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])],
+                    ["open-editor E", "select-in-host - D1", "settle", "pump 800", "command ui notes 0 9", "command ui select 3", "command ui edit pitch",
+                     "pump 330"] + typing[:4] + ["drop-keyboard", "pump 300", "command ui typekey pitch 1", "pump 300", "command ui notes 0 9",
+                                                 "command history", "close-editor E"])
+        code, text, r = run_host(build, d / "spec_taken.txt", env=HOOKS)
+        keys, n, hist = ui_replies(text, "typekey"), [ui_notes(x) for x in ui_replies(text, "notes")], cmd_replies(text, "history")
+        ok = code == 0 and len(keys) == 3 and len(n) == 2 and len(hist) == 1 and keyboard_gone(text)
+        check("H47 another program takes the keyboard after '+1' was typed: the field closes and '+1' counts, as after a click elsewhere",
+              ok and keys[2] == "noeditor" and abs(n[1][3]["centre"] - n[0][3]["centre"] - 100.0) < 1.5 and hist[0].get("undo") == "1",
+              f"exit {code}, {keys}; {n[0][3]['centre']} -> {n[1][3]['centre']} cents; undo {hist[0].get('undo')}" if ok else f"exit {code}: {text[-300:]}")
 
     # one recording cut in two (both events show the edits of one modification) and a copy of it: the events' new views come
     # one after the other while the keys go on
