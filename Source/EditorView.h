@@ -1,0 +1,401 @@
+// The editor's view: built only against ViewState / EditorActions (Source/ViewState.h), so the same code runs in the
+// plug-in and in tools/NazoriUiShot. Laid out for any logical size (Studio One embeds ARA editors at arbitrary sizes);
+// the UI scale setting zooms the whole view.
+#pragma once
+
+#include <juce_gui_basics/juce_gui_basics.h>
+
+#include "NazoriLookAndFeel.h"
+#include "ViewState.h"
+
+#include <cmath>
+#include <functional>
+#include <limits>
+
+namespace nazori::ui
+{
+
+constexpr int kDefaultWidth = 1040, kDefaultHeight = 640;   // logical size of a new editor
+constexpr int kMinWidth = 900, kMinHeight = 330;            // below this the view is laid out at this size and clipped
+constexpr int kWideControls = 1000;                        // narrower: the main row's knobs closer together
+constexpr int kCompactBelowHeight = 440;                    // lower than this: one row of controls at a time
+constexpr int kEditorBothRowsHeight = kDefaultHeight;       // with the note editor: both rows of controls from this height
+                                                            // (lower: one row at a time, the editor gets the room)
+
+/** Keyboard focus (DESIGN_edit 8.5): the buttons, viewports and labels under 'root' neither take the focus nor move it
+    on a click, so the note view is the one part of the window that takes it (a click in it) and every other click
+    leaves it where it is; keys the focused view does not use go on to the host. */
+void noKeyboardFocus (juce::Component& root);
+
+class NoteEditorPanel;
+
+//==============================================================================
+class GearButton : public juce::Button
+{
+public:
+    GearButton() : juce::Button ("settings") {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+};
+
+/** A small button with a drawn icon (arrows and the like are drawn, not typed: font coverage varies); what it does is
+    in its hint. */
+class IconButton : public juce::Button
+{
+public:
+    enum class Icon { undo, redo, reset, previous, next, zoomIn, zoomOut, close, foldLeft, foldRight, menu, play, stop, minus, plus };
+    explicit IconButton (Icon);
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    Icon icon;
+};
+
+/** Mutually exclusive choice (radio buttons in a row). */
+class ChoiceButtons : public juce::Component
+{
+public:
+    explicit ChoiceButtons (const juce::StringArray& labels);
+    void setSelected (int index);
+    int getSelected() const noexcept { return selected; }
+    int getIdealWidth() const;
+    void resized() override;
+
+    std::function<void (int)> onChange;
+    juce::OwnedArray<juce::TextButton> buttons;
+
+private:
+    int selected = 0;
+};
+
+/** A labelled rotary knob with its value underneath. */
+class Knob : public juce::Component
+{
+public:
+    Knob (const juce::String& title, double min, double max, double step, double defaultValue,
+          std::function<juce::String (double)> format);
+    void resized() override;
+    bool isBeingDragged() const;
+
+    juce::Label label;
+    juce::Slider slider;
+};
+
+class TrackRow : public juce::Component
+{
+public:
+    TrackRow();
+    void update (const TrackView&, bool selected);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent&) override;
+
+    juce::TextButton refButton, targetButton;
+    juce::Label nameLabel, statusLabel;
+    juce::Label shareLabel;             // "일치도 94%": the engine's weighted matched share (targets with one)
+    std::function<void (Role)> onRole;
+    std::function<void()> onSelect;
+    TrackView view;
+    bool selected = false;
+    /** Narrow (next to the note editor): name and a short status, no role buttons; the full status in the hint. */
+    void setNarrow (bool);
+    bool isNarrow() const noexcept { return narrow; }
+
+    static juce::String selectHint();
+
+private:
+    juce::String fullStatus, shortStatus;   // the status text, and the shorter one used when the row is narrow
+    bool narrow = false;
+};
+
+/** The status of a narrow track row ("분석 42%", "완료 · 편집 12" ...). */
+juce::String narrowStateText (const TrackView&);
+
+class TrackList : public juce::Component
+{
+public:
+    TrackList();
+    void setTracks (const std::vector<TrackView>&, int selected);
+    /** Next to the note editor (DESIGN_edit 8.1): narrow (the strip) or not, with the button that switches it. */
+    void setEditorMode (bool foldable, bool narrow);
+    bool isNarrow() const noexcept { return narrow; }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+    static constexpr int kRowHeight = 58;
+    juce::Label title, emptyLabel;
+    juce::Viewport viewport;
+    juce::Component content;
+    juce::OwnedArray<TrackRow> rows;
+    IconButton foldButton { IconButton::Icon::foldLeft };
+    std::function<void (int, Role)> onRole;
+    std::function<void (int)> onSelect;
+    std::function<void()> onFold;
+
+private:
+    bool narrow = false, foldable = false;
+};
+
+/** Reference, original and corrected pitch over time, and the timing shift (min / max per pixel column). */
+/** The host's play position over a view (the note view, the curves): a line, over a ruler with a small head. It asks the
+    model for the position itself (EditorActions::playPosition), fastMs apart while the host plays, and only the strips
+    where the line was and is are painted again. It takes no clicks. The view sets its bounds and says where a song time
+    lies in it. */
+class PlayheadLine : public juce::Component,
+                     private juce::Timer
+{
+public:
+    explicit PlayheadLine (EditorActions&);
+    ~PlayheadLine() override { stopTimer(); }
+
+    /** The x (in this component) of a song time; NaN: the view shows nothing to place it on. */
+    std::function<float (double songSeconds)> xForSongTime;
+    /** The line ran (or jumped) out of the view while the host plays, or the host starts to play outside of it: the view
+        may go along. Not called when the view itself moved away from the line (viewMoved). */
+    std::function<void (double songSeconds)> onLeft;
+    /** Where the ruler begins in this component: the head is drawn there (< 0: no ruler). */
+    void setRulerTop (float y) { rulerTop = y; }
+
+    /** Asks for the position and moves the line (the timer does it; public for the tests). */
+    void update();
+    /** The view scrolled, zoomed or shows something else: the line at its new place at once. */
+    void viewMoved();
+
+    bool isKnown() const noexcept { return known; }
+    bool isPlaying() const noexcept { return playing; }
+    double songSeconds() const noexcept { return shown; }
+    /** Where the line is (in this component); NaN: not in the view. */
+    float lineX() const noexcept { return x; }
+    bool isInView() const noexcept { return std::isfinite (x); }
+    /** Strips asked to be painted again so far (tests: none while the host is stopped). */
+    int repaints() const noexcept { return numRepaints; }
+    /** Milliseconds (tests set their own). */
+    std::function<double()> clock = [] { return juce::Time::getMillisecondCounterHiRes(); };
+
+    void paint (juce::Graphics&) override;
+
+    int fastMs = kFastMs;               // (the curve view's: slower, its paint is not made for strips)
+    static constexpr int kFastMs = 16, kIdleMs = 50;
+    /** Farther than this from where the line should be: it jumps there; nearer: it leans to it (the host tells the
+        position in steps of its blocks). */
+    static constexpr double kJumpSeconds = 0.15, kLeanMs = 200.0;
+
+private:
+    void timerCallback() override { update(); }
+    void moveTo (float newX);
+    EditorActions& actions;
+    bool known = false, playing = false;
+    double shown = 0.0, lastMs = 0.0;
+    float x = std::numeric_limits<float>::quiet_NaN(), rulerTop = -1.0f;
+    int numRepaints = 0;
+};
+
+class CurveView : public juce::Component
+{
+public:
+    explicit CurveView (EditorActions&);
+    /** 'songStart': the song time of the curves' time 0 (NaN: not known, no play position is shown). */
+    void setData (std::shared_ptr<const Curves>, const juce::String& emptyText, double maxShiftMs,
+                  double songStart = std::numeric_limits<double>::quiet_NaN());
+    void resized() override;
+    PlayheadLine playhead;
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent& e) override { seekTo (e.position.x, e.getNumberOfClicks() >= 2); }
+    void mouseDrag (const juce::MouseEvent& e) override { seekTo (e.position.x, false); }
+    /** The host takes a play position: a press or a drag moves it there, a double click also starts the playback. */
+    void setCanSeek (bool);
+    void seekTo (float x, bool play);
+
+    /** Pixels drawn per curve in the last paint (tests check the decimation). */
+    int lastPointsDrawn = 0;
+    /** Pixel columns of the timing strip shaded by the alignment's confidence in the last paint (tests). */
+    int lastShadedColumns = 0;
+    /** Lines drawn in the timing strip (displacement, applied) and their pixel columns, and whether / on how many
+        columns the corrected curve was drawn (only on the spans where it differs from the original), in the last
+        paint (tests). */
+    int lastStripLines = 0;
+    int lastStripPoints = 0;
+    bool lastCorrectedDrawn = false;
+    int lastCorrectedPoints = 0;
+    juce::String emptyText;
+
+private:
+    EditorActions& actions;
+    std::shared_ptr<const Curves> curves;
+    double maxShiftMs = 250.0, songStart = std::numeric_limits<double>::quiet_NaN();
+    bool canSeek = false;
+};
+
+//==============================================================================
+/** Has the keyboard after something was changed in the window with the mouse and no part of the window has it: Ctrl+Z then
+    takes back Nazori's last step, not the host's (MainView::takeKeys). Every other key goes on to the host. */
+class HistoryKeys : public juce::Component
+{
+public:
+    HistoryKeys()
+    {
+        setInterceptsMouseClicks (false, false);
+        setWantsKeyboardFocus (true);
+        setMouseClickGrabsKeyboardFocus (false);
+    }
+    std::function<bool (const juce::KeyPress&)> onKey;
+    bool keyPressed (const juce::KeyPress& k) override { return onKey != nullptr && onKey (k); }
+};
+
+class MainView : public juce::Component,
+                 private juce::Timer,
+                 private juce::ChangeListener
+{
+public:
+    explicit MainView (EditorActions&);
+    ~MainView() override;
+
+    void setState (const ViewState&);
+    const ViewState& getState() const noexcept { return state; }
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+    // settings menu: public so the UI test can build and answer it without opening a window
+    juce::PopupMenu createSettingsMenu() const;
+    void settingsMenuChosen (int);
+    juce::String hintFor (juce::Component*) const;
+    static juce::String defaultHint();
+    void runTimerNow() { timerCallback(); }
+    /** Every control and text with a name, for the layout tests. */
+    std::vector<std::pair<juce::String, juce::Component*>> layoutParts();
+
+    juce::Label titleLabel, subtitleLabel, statusLabel;
+    juce::TextButton compareButton;
+    GearButton gearButton;
+    TrackList trackList;
+    CurveView curveView;
+    juce::Label legendRef, legendTarget, legendCorrected;
+    juce::Label mainTitle, advancedTitle;
+    Knob timingKnob, pitchKnob, detailKnob, transposeKnob, fineKnob, maxShiftKnob, timingTolKnob, pitchTolKnob;
+    juce::TextButton linkButton, protectButton;
+    juce::Label octaveLabel, matchLabel, flexLabel, protectLabel;
+    ChoiceButtons octaveChoice, matchChoice, flexChoice;
+    juce::Label hintLabel, versionLabel;
+    juce::TextButton rowToggle;         // compact layout: switches between the main and the advanced row
+    std::function<void (float)> onScaleChanged;
+
+    // the note editor (DESIGN_edit 8.1): shown in the curve view's place while the model has an event for it
+    // (ViewState::edit) and the user has not closed it; the header then has 원본 / 자동 / 최종 and undo / redo
+    ChoiceButtons compareChoice;
+    IconButton undoButton, redoButton;
+    /** ▶ / ■: the host's transport, where it takes such requests (ViewState::canSeek); with either view. */
+    IconButton playButton;
+    HistoryKeys historyKeys;
+    /** Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, and the keys that take every edit back; false: not one of them. */
+    bool historyKey (const juce::KeyPress&);
+    juce::TextButton openEditorButton;  // the curve view's layout with an event to edit: back to the note editor
+    NoteEditorPanel& getNotePanel() noexcept { return *notePanel; }
+    bool showsNoteEditor() const noexcept;
+    void setNoteEditorOpen (bool);
+    bool isNoteEditorOpen() const noexcept { return editorOpen; }
+    /** How the window is set up, for the next one (WindowState); setWindowState before the first setState. */
+    WindowState getWindowState() const;
+    void setWindowState (const WindowState&);
+
+    bool isCompact() const noexcept { return compact; }
+    bool isShowingAdvancedRow() const noexcept { return showAdvanced; }
+    /** One row of controls at a time (with the toggle): the compact layout, and the note editor below
+        kEditorBothRowsHeight. */
+    bool isShowingOneControlRow() const noexcept { return oneRow; }
+    /** The note editor was closed (x) or opened again ([음 편집]): the adapter tells the model at once. */
+    std::function<void (bool open)> onNoteEditorOpenChanged;
+
+private:
+    void timerCallback() override;
+    /** The view got (or changed) its parent, and with it the plug-in's look and feel: the parts JUCE colours when it
+        makes them (the knobs' value boxes) were made with the default one, white on Sakura. */
+    void parentHierarchyChanged() override { applyTheme(); }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void applyTheme();
+    /** gesture: values with the same one are one step of the history (0: a step of its own). */
+    void sendParams (const Params&, const juce::String& what, int gesture = 0);
+    void refreshControls();
+    void refreshStatus();
+    void refreshEditorHeader();
+    void refreshPlayButton();
+    /** Something was changed here: the keyboard comes to the window if it is elsewhere (HistoryKeys). */
+    void takeKeys();
+    /** level 0: everything; 1: the gated state in its short form; 2: also the reference's name shortened; 3: also
+        without the selected track's edit count (its row shows it). */
+    juce::String statusText (int level = 0) const;
+
+    EditorActions& actions;
+    ViewState state;
+    Params shown;                       // what the controls show (the user's last edit wins until the model agrees)
+    juce::SharedResourcePointer<ThemeManager> theme;
+    float lastScale = 0.0f;
+    juce::Rectangle<int> headerArea, controlsArea, barArea;
+    bool compact = false, showAdvanced = false, oneRow = false;
+    std::unique_ptr<NoteEditorPanel> notePanel;
+    bool editorOpen = true, listExpanded = false;
+    bool hasState = false;              // the model's first state came
+    // the knob being turned: its values are one step (a wheel's notches too, less than kGestureMs apart)
+    int gesture = 0;
+    const void* gestureKnob = nullptr;
+    double gestureMs = 0.0;
+    static constexpr double kGestureMs = 600.0;
+};
+
+//==============================================================================
+/** Shown when the plug-in is not bound to ARA (an ordinary insert): explains how to add it as an Event FX. */
+class NoticeView : public juce::Component,
+                   private juce::ChangeListener
+{
+public:
+    NoticeView();
+    ~NoticeView() override;
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    std::vector<std::pair<juce::String, juce::Component*>> layoutParts();
+
+    juce::Label titleLabel, bodyLabel, hintLabel, versionLabel;
+    GearButton gearButton;
+    std::function<void (float)> onScaleChanged;
+    std::function<juce::PopupMenu()> makeMenu;        // the same settings menu as the main view
+
+private:
+    void parentHierarchyChanged() override { applyTheme(); }        // (as MainView)
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    void applyTheme();
+    juce::SharedResourcePointer<ThemeManager> theme;
+    float lastScale = 0.0f;
+};
+
+/** 'follow': 재생 위치 따라가기, on (1) or off (0); -1: not offered (no note view). */
+juce::PopupMenu createSettingsMenu (float currentScale, int follow = -1);
+void settingsMenuChosen (ThemeManager&, int);
+
+juce::String stateText (const TrackView&);
+/** The take-level states in Korean: the row / status line text, a shorter one for narrow rows, and the hint. */
+juce::String takeStateText (TakeState);
+juce::String takeStateShortText (TakeState);
+juce::String takeStateHint (TakeState);
+/** The same for a gated take with manual edits (DESIGN_edit 3.4): the automatic correction is off, the edits apply
+    ("기준과 맞지 않아 자동 보정 안 함 · 수동 편집만 적용"); the silent states as above (no notes to edit). */
+juce::String takeStateManualText (TakeState);
+juce::String takeStateManualShortText (TakeState);
+juce::String takeStateManualHint (TakeState);
+/** A target without a reference whose events are corrected by hand only (TrackView::manualOnly, DESIGN_edit 3.5). */
+juce::String manualOnlyText();
+juce::String manualOnlyHint();
+/** "일치도 94%" (empty when the share is not known). */
+juce::String shareText (float share);
+/** Content cut at an event edge (TrackView::headLostSeconds / tailLostSeconds) is shown from this many seconds. */
+constexpr float kLostShownSeconds = 0.005f;
+bool hasLostContent (const TrackView&);
+/** "앞 0.12초 잘림" / "뒤 ..." / "앞뒤 잘림" ("잘림" short; empty when nothing is lost) and its hint. */
+juce::String lostText (const TrackView&, bool shortForm);
+juce::String lostHint (const TrackView&);
+/** The error states (error, readError, tooLong, longEvent, memoryLimit, refused). */
+bool isErrorState (TrackState);
+/** What an error state means and what to do about it: tooLong (cut away what is not used), longEvent (split the event;
+    the length that is corrected), memoryLimit (how much memory the event needs, the limit), refused (why the engine
+    does not take the event's audio). Empty for the other states. */
+juce::String errorHint (const TrackView&);
+/** Events of a finished track with no reference under them (TrackView::uncoveredRegions). */
+juce::String uncoveredHint (const TrackView&);
+
+} // namespace nazori::ui

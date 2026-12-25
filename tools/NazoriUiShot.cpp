@@ -1,0 +1,6111 @@
+// Renders the real Nazori editor view (the same sources as the plug-in, Source/EditorView.cpp) with a fake model to
+// PNG, for both themes and every UI scale, and runs layout and interaction checks on it, so the GUI can be checked
+// without a DAW (idea from kanna/plugin/tools/KannaUiShot.cpp).
+//
+// usage: NazoriUiShot out_prefix
+// exit code 0 = every check passed and every PNG was written (and read back)
+#include <juce_gui_basics/juce_gui_basics.h>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <tuple>
+#include <iostream>
+
+#include "../Source/EditorView.h"
+#include "../Source/NoteEditorView.h"
+
+using namespace juce;
+using namespace nazori;
+using namespace nazori::ui;
+
+static void say (const String& s) { std::cout << s.toStdString() << std::endl; }
+
+//==============================================================================
+/** The note editor's selected event (DESIGN_edit 8.8: UiShot runs the editor on a fake model). A recording (notes in
+    input time), the reference's notes, the knobs and the user's pins; build () composes the EditView as the engine's
+    layers would, simplified: the automatic layer moves each note's onset / end / centre toward its ghost by the
+    strengths (identity when gated or without a reference, strength 0 in a protected area), pins replace values,
+    and a note moved by hand makes its unedited neighbours give up room (owner decision 5: the facing neighbour's
+    near edge moves, its far edge stays; a legato neighbour on the other side stretches after it). The free room
+    of every note comes from the same rule (planner bounds 0.67 .. 1.5 x the recording's length, silence 0.02). */
+struct FakeEvent
+{
+    struct Rec { double t0 = 0.0, t1 = 0.0, leadIn = 0.0, tail = 0.0; float centre = 0.0f; bool softAfter = false; int ghost = -1;
+                 double levelDb = 0.0;
+                 // the attack speeds the note can meet (the engine's attackRange; [1, 1]: no attack anchor)
+                 double attackMin = 0.5, attackMax = 2.0; };
+    struct Pin
+    {
+        uint32_t set = 0;
+        double centre = 0.0, drift = 100.0, vibrato = 100.0, onset = 0.0, end = 0.0, ps = 1.0, ts = 1.0;
+        // P2: gain, formant, the transition into the note and the attack (speeds), 디테일; time handles as (take time,
+        // place in the note's output span 0..1): they move and stretch with the note
+        double gain = 0.0, formant = 0.0, transition = 1.0, attack = 1.0, detail = 0.0;
+        std::vector<std::pair<double, double>> handles;
+    };
+    std::vector<Rec> rec;
+    std::vector<Pin> pins;
+    std::vector<EditGhost> ghosts;
+    std::vector<EditArea> areas;
+    std::vector<EditOrphan> orphans;
+    EditScale scale;                                // F5 (the model keeps one per track: setScale sets every event's)
+    uint64_t id = 7;
+    int index = 1, count = 5;
+    double length = 6.0, songStart = 12.0;
+    double pitchAmount = 0.7, timingAmount = 0.8;
+    TakeState takeState = TakeState::ok;
+    bool noReference = false;
+    EditMode mode = EditMode::editable;
+
+    static constexpr double kMinLen = 0.67, kMaxLen = 1.5;   // the planner's bounds for unedited voiced notes (보통)
+
+    bool timePinned (size_t i) const { return (pins[i].set & (prop::onsetOut | prop::endOut)) != 0; }
+    double minGap (size_t i) const
+    {
+        const auto& a = rec[i];
+        const auto& b = rec[i + 1];
+        if (a.softAfter)
+            return 0.0;
+        const double rigid = a.tail + b.leadIn;
+        return rigid + 0.02 * jmax (0.0, (b.t0 - a.t1) - rigid);
+    }
+    bool inArea (size_t i) const
+    {
+        for (const auto& a : areas)
+            if (a.t0 < rec[i].t1 && a.t1 > rec[i].t0)
+                return true;
+        return false;
+    }
+
+    bool matches (const NoteChange& ch) const
+    {
+        return ch.index >= 0 && ch.index < (int) pins.size() && std::abs (rec[(size_t) ch.index].t0 - ch.t0) <= 1.0e-9;
+    }
+
+    void apply (const EditCommand& c)
+    {
+        using K = EditCommand::Kind;
+        switch (c.kind)
+        {
+            case K::notes:
+            case K::correctPitch:           // (the macro's pins, made by the editor)
+                for (const auto& ch : c.changes)
+                {
+                    if (! matches (ch))
+                        continue;
+                    auto& p = pins[(size_t) ch.index];
+                    p.set = (p.set | ch.set) & ~ch.reset;
+                    if (ch.set & prop::centre)         p.centre = ch.centre;
+                    if (ch.set & prop::drift)          p.drift = ch.driftPct;
+                    if (ch.set & prop::vibrato)        p.vibrato = ch.vibratoPct;
+                    if (ch.set & prop::onsetOut)       p.onset = ch.onsetOut;
+                    if (ch.set & prop::endOut)         p.end = ch.endOut;
+                    if (ch.set & prop::pitchStrength)  p.ps = ch.pitchStrength;
+                    if (ch.set & prop::timingStrength) p.ts = ch.timingStrength;
+                    if (ch.set & prop::gain)           p.gain = ch.gainDb;
+                    if (ch.set & prop::formant)        p.formant = ch.formantCents;
+                    if (ch.set & prop::transitionIn)   p.transition = ch.transitionIn;
+                    if (ch.set & prop::attack)         p.attack = ch.attack;
+                    if (ch.set & prop::detail)         p.detail = ch.detail;
+                    // the macro's flag (proto edit_note_command / reset_note): a pitch pin set by hand clears it, and
+                    // it goes with the last pitch pin
+                    if (c.kind == K::notes && (ch.set & (prop::centre | prop::drift | prop::vibrato)) != 0)
+                        p.set &= ~prop::macroPitch;
+                    if ((p.set & (prop::centre | prop::drift | prop::vibrato)) == 0)
+                        p.set &= ~prop::macroPitch;
+                    // a time pin holds both edges (a move pins the end as well)
+                    if ((p.set & prop::onsetOut) && ! (p.set & prop::endOut)) { p.set |= prop::endOut; p.end = ch.endOut; }
+                    if ((p.set & prop::endOut) && ! (p.set & prop::onsetOut)) { p.set |= prop::onsetOut; p.onset = ch.onsetOut; }
+                    if (ch.reset & (prop::onsetOut | prop::endOut))
+                        p.handles.clear();          // a timing reset takes the time handles too
+                }
+                break;
+            case K::timeHandle:
+            {
+                const auto now = build();
+                for (const auto& ch : c.changes)
+                {
+                    if (! matches (ch))
+                        continue;
+                    const auto& n = now->notes[(size_t) ch.index];
+                    auto& pin = pins[(size_t) ch.index];
+                    auto& h = pin.handles;
+                    h.clear();
+                    for (const auto& x : ch.timeHandles)
+                        h.push_back ({ x.first, (x.second - n.u0) / jmax (1.0e-9, n.u1 - n.u0) });
+                    // the note's ends pinned where they play (proto time_handle_command)
+                    if (ch.set & prop::onsetOut) { pin.set |= prop::onsetOut; pin.onset = ch.onsetOut; }
+                    if (ch.set & prop::endOut)   { pin.set |= prop::endOut; pin.end = ch.endOut; }
+                }
+                break;
+            }
+            case K::setScale: scale = c.scale; break;
+            case K::split:
+            {
+                const auto i = (size_t) c.changes[0].index;
+                auto right = rec[i];
+                rec[i].t1 = right.t0 = c.time;
+                rec[i].tail = right.leadIn = 0.0;
+                rec[i].softAfter = true;
+                rec.insert (rec.begin() + (long) i + 1, right);
+                pins[i].set &= ~(prop::onsetOut | prop::endOut);
+                pins[i].handles.clear();
+                pins.insert (pins.begin() + (long) i + 1, Pin {});
+                break;
+            }
+            case K::merge:
+            {
+                const auto i = (size_t) c.changes[0].index;
+                rec[i].t1 = rec[i + 1].t1;
+                rec[i].tail = rec[i + 1].tail;
+                rec[i].softAfter = rec[i + 1].softAfter;
+                rec.erase (rec.begin() + (long) i + 1);
+                pins.erase (pins.begin() + (long) i + 1);
+                pins[i].set &= ~(prop::onsetOut | prop::endOut);
+                pins[i].handles.clear();
+                break;
+            }
+            case K::separation: rec[(size_t) c.changes[0].index].softAfter = c.soft; break;
+            case K::protect:
+                areas.push_back ({ c.t0, c.t1, c.u0, c.u1 });
+                std::sort (areas.begin(), areas.end(), [] (const EditArea& a, const EditArea& b) { return a.u0 < b.u0; });
+                break;
+            case K::resizeArea: if (c.area >= 0 && c.area < (int) areas.size()) areas[(size_t) c.area] = { c.t0, c.t1, c.u0, c.u1 }; break;
+            case K::unprotect:  if (c.area >= 0 && c.area < (int) areas.size()) areas.erase (areas.begin() + c.area); break;
+            case K::resetEvent:
+            case K::resetTrack:
+                for (auto& p : pins) p = {};
+                areas.clear();
+                break;
+            case K::clearOrphans: orphans.clear(); break;
+            case K::resetBoundaries:
+            case K::none: break;
+        }
+    }
+
+    std::shared_ptr<EditView> build() const
+    {
+        auto e = std::make_shared<EditView>();
+        e->eventId = id;
+        e->eventIndex = index;
+        e->eventCount = count;
+        e->length = length;
+        e->songStart = songStart;
+        e->mode = mode;
+        e->takeState = takeState;
+        e->noReference = noReference;
+        e->ghosts = noReference ? std::vector<EditGhost>() : ghosts;
+        e->protectedAreas = areas;
+        e->orphans = orphans;
+        e->scale = scale;
+        const size_t n = rec.size();
+        e->notes.resize (n);
+        const bool automatic = takeState == TakeState::ok && ! noReference;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto& r = rec[i];
+            const auto& p = pins[i];
+            auto& en = e->notes[i];
+            en.t0 = r.t0;
+            en.t1 = r.t1;
+            en.leadIn = r.leadIn;
+            en.tail = r.tail;
+            en.originalCentre = r.centre;
+            en.softAfter = r.softAfter;
+            en.softBefore = i > 0 && rec[i - 1].softAfter;
+            const bool off = ! automatic || inArea (i) || r.ghost < 0;
+            const double ps = off ? 0.0 : (p.set & prop::pitchStrength) ? p.ps : pitchAmount;
+            const double ts = off ? 0.0 : (p.set & prop::timingStrength) ? p.ts : timingAmount;
+            const auto* g = r.ghost >= 0 && ! noReference ? &ghosts[(size_t) r.ghost] : nullptr;
+            en.autoCentre = r.centre + ps * ((g != nullptr ? g->centre : (double) r.centre) - r.centre);
+            en.autoU0 = r.t0 + ts * ((g != nullptr ? g->u0 : r.t0) - r.t0);
+            en.autoU1 = r.t1 + ts * ((g != nullptr ? g->u1 : r.t1) - r.t1);
+            en.pinned = p.set;
+            en.centre = (p.set & prop::centre) ? p.centre : en.autoCentre;
+            en.driftStartPct = 100.0 * (1.0 - 0.8 * ps);
+            en.vibratoStartPct = 100.0;
+            en.driftPct = (p.set & prop::drift) ? p.drift : en.driftStartPct;
+            en.vibratoPct = (p.set & prop::vibrato) ? p.vibrato : 100.0;
+            en.pitchStrength = (p.set & prop::pitchStrength) ? p.ps : pitchAmount;
+            en.timingStrength = (p.set & prop::timingStrength) ? p.ts : timingAmount;
+            // P2
+            en.levelDb = r.levelDb;
+            en.muted = (p.set & prop::mute) != 0;
+            en.gainDb = (p.set & prop::gain) ? p.gain : 0.0;
+            en.formantCents = (p.set & prop::formant) ? p.formant : 0.0;
+            en.transitionIn = (p.set & prop::transitionIn) ? p.transition : 1.0;
+            en.attack = (p.set & prop::attack) ? p.attack : 1.0;
+            en.detail = (p.set & prop::detail) ? p.detail : 0.0;
+            en.attackMin = r.attackMin;            // (EditView fills them where cheap, as the shell does)
+            en.attackMax = r.attackMax;
+        }
+        for (size_t i = 0; i + 1 < n; ++i)         // a legato boundary is one point
+            if (rec[i].softAfter)
+                e->notes[i + 1].autoU0 = e->notes[i].autoU1;
+        for (auto& en : e->notes)
+        {
+            en.u0 = en.autoU0;
+            en.u1 = en.autoU1;
+        }
+        auto placeHandles = [&]
+        {
+            for (size_t i = 0; i < n; ++i)
+            {
+                auto& en = e->notes[i];
+                en.timeHandles.clear();
+                for (const auto& h : pins[i].handles)
+                    en.timeHandles.push_back ({ h.first, en.u0 + h.second * (en.u1 - en.u0) });
+            }
+        };
+        // pins, then their unedited neighbours make room (decision 5)
+        for (size_t i = 0; i < n; ++i)
+            if (timePinned (i))
+            {
+                e->notes[i].u0 = pins[i].onset;
+                e->notes[i].u1 = pins[i].end;
+            }
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (! timePinned (i))
+                continue;
+            const auto& pn = e->notes[i];
+            if (i + 1 < n && ! timePinned (i + 1))
+            {
+                auto& r = e->notes[i + 1];
+                r.u0 = rec[i].softAfter ? pn.u1 : jmax (r.u0, pn.u1 + minGap (i));
+                r.u0 = jmin (r.u0, r.u1 - 0.01);
+            }
+            if (i > 0 && ! timePinned (i - 1))
+            {
+                auto& l = e->notes[i - 1];
+                l.u1 = rec[i - 1].softAfter ? pn.u0 : jmin (l.u1, pn.u0 - minGap (i - 1));
+                l.u1 = jmax (l.u1, l.u0 + 0.01);
+            }
+        }
+        // free room of every note (the same rule)
+        for (size_t i = 0; i < n; ++i)
+        {
+            auto& en = e->notes[i];
+            auto len = [&] (size_t k) { return e->notes[k].u1 - e->notes[k].u0; };
+            auto recLen = [&] (size_t k) { return rec[k].t1 - rec[k].t0; };
+            if (i + 1 < n)
+            {
+                const bool rp = timePinned (i + 1);
+                en.endFree = rec[i].softAfter ? en.u1 : jmax (en.u1, e->notes[i + 1].u0 - minGap (i));
+                en.endMax = en.endFree + (rp ? 0.0 : jmax (0.0, len (i + 1) - kMinLen * recLen (i + 1)));
+                en.endMaxWhy = rp ? RoomLimit::neighbourPinned : RoomLimit::neighbourFull;
+                if (rec[i].softAfter)
+                {
+                    en.endMin = rp ? en.u1 : en.u1 - jmax (0.0, kMaxLen * recLen (i + 1) - len (i + 1));
+                    en.endMinWhy = rp ? RoomLimit::neighbourPinned : RoomLimit::neighbourFull;
+                }
+            }
+            else
+            {
+                en.endFree = en.endMax = length + 0.5;
+                en.endMaxWhy = RoomLimit::none;
+            }
+            if (i > 0)
+            {
+                const bool lp = timePinned (i - 1);
+                en.onsetFree = rec[i - 1].softAfter ? en.u0 : jmin (en.u0, e->notes[i - 1].u1 + minGap (i - 1));
+                en.onsetMin = en.onsetFree - (lp ? 0.0 : jmax (0.0, len (i - 1) - kMinLen * recLen (i - 1)));
+                en.onsetMinWhy = lp ? RoomLimit::neighbourPinned : RoomLimit::neighbourFull;
+                if (rec[i - 1].softAfter)
+                {
+                    en.onsetMax = lp ? en.u0 : en.u0 + jmax (0.0, kMaxLen * recLen (i - 1) - len (i - 1));
+                    en.onsetMaxWhy = lp ? RoomLimit::neighbourPinned : RoomLimit::neighbourFull;
+                }
+            }
+            else
+            {
+                en.onsetFree = en.onsetMin = -0.5;
+                en.onsetMinWhy = RoomLimit::none;
+            }
+        }
+        placeHandles();
+        // curves in output time: each note's content mapped into its output span (through its time handles)
+        auto& cv = e->curves;
+        cv.start = 0.0;
+        cv.step = 0.005;
+        const auto points = (size_t) (length / cv.step) + 1;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        cv.reference.assign (points, nan);
+        cv.original.assign (points, nan);
+        cv.corrected.assign (points, nan);
+        cv.offset.assign (points, nan);
+        cv.confidence.assign (points, 0.0f);
+        for (const auto& g : e->ghosts)
+            for (size_t k = (size_t) std::ceil (g.u0 / cv.step); k < points && (double) k * cv.step <= g.u1; ++k)
+                cv.reference[k] = (float) (g.centre + 15.0 * std::sin (2.0 * MathConstants<double>::pi * 5.2 * (double) k * cv.step));
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto& en = e->notes[i];
+            const auto& p = pins[i];
+            const double driftF = (p.set & prop::drift) ? p.drift / 100.0 : en.driftStartPct / 100.0;
+            const double vibF = (p.set & prop::vibrato) ? p.vibrato / 100.0 : 1.0;
+            const auto* g = rec[i].ghost >= 0 && ! noReference ? &ghosts[(size_t) rec[i].ghost] : nullptr;
+            // the output -> take mapping inside the note: linear, through its time handles (F6)
+            std::vector<std::pair<double, double>> warp { { en.u0, en.t0 } };
+            for (const auto& h : en.timeHandles)
+                warp.push_back ({ h.second, h.first });
+            warp.push_back ({ en.u1, en.t1 });
+            const double attackF = (p.set & prop::attack) ? p.attack : 1.0;
+            // a pinned transition (F3): a glide from the legato predecessor's centre, 60 ms at 100 %
+            const double glide = (p.set & prop::transitionIn) && en.softBefore && i > 0 ? 0.06 / jmax (0.25, p.transition) : 0.0;
+            const double glideFrom = glide > 0.0 ? e->notes[i - 1].centre - en.centre : 0.0;
+            for (size_t k = (size_t) std::ceil (jmax (0.0, en.u0) / cv.step); k < points && (double) k * cv.step <= en.u1; ++k)
+            {
+                const double u = (double) k * cv.step;
+                size_t seg = 0;
+                while (seg + 2 < warp.size() && u > warp[seg + 1].first)
+                    ++seg;
+                const double x = (u - warp[seg].first) / jmax (1.0e-9, warp[seg + 1].first - warp[seg].first);
+                const double tIn = warp[seg].second + x * (warp[seg + 1].second - warp[seg].second);
+                const double vib = 28.0 * std::sin (2.0 * MathConstants<double>::pi * 5.6 * tIn);
+                const double drift = 22.0 * std::sin (2.0 * MathConstants<double>::pi * 0.9 * tIn + (double) i);
+                const double scoop = -45.0 * std::exp (-(tIn - en.t0) / 0.04);
+                const double scoopNow = -45.0 * std::exp (-(tIn - en.t0) * attackF / 0.04);
+                double glideNow = 0.0;
+                if (glide > 0.0)
+                {
+                    const double w = jlimit (0.0, 1.0, (u - en.u0) / glide);
+                    glideNow = glideFrom * (1.0 - w * w * (3.0 - 2.0 * w));
+                }
+                // 디테일 (F7): the reference's vibrato in place of the note's own, by the amount
+                const double detailF = (p.set & prop::detail) && g != nullptr ? p.detail : 0.0;
+                const double refVib = 15.0 * std::sin (2.0 * MathConstants<double>::pi * 5.2 * u);
+                cv.original[k] = (float) (en.originalCentre + drift + vib + scoop);
+                cv.corrected[k] = (float) (en.centre + driftF * drift + (1.0 - detailF) * vibF * vib + detailF * refVib + scoopNow + glideNow);
+                if (g != nullptr)
+                {
+                    cv.offset[k] = (float) ((g->u0 - en.u0) * (1.0 - x) + (g->u1 - en.u1) * x);
+                    cv.confidence[k] = 0.9f;
+                }
+                else
+                    cv.confidence[k] = 0.3f;
+            }
+        }
+        return e;
+    }
+};
+
+/** The event of the main note-editor scene: eight notes in four legato pairs sung 40-80 ms off and 10-40 cents off
+    the reference's, an ad-lib note past the reference, knobs at 70 % / 80 %; four notes edited by hand. */
+static FakeEvent sampleEvent()
+{
+    FakeEvent ev;
+    const double g[][3] = { { 0.30, 0.82, 6900 }, { 0.82, 1.35, 7100 }, { 1.60, 2.12, 7300 }, { 2.12, 2.75, 7400 },
+                            { 3.00, 3.42, 7600 }, { 3.42, 3.95, 7400 }, { 4.20, 4.72, 7300 }, { 4.72, 5.60, 7100 } };
+    for (const auto& x : g)
+        ev.ghosts.push_back ({ x[0], x[1], (float) x[2] });
+    //                         t0    t1    leadIn tail  centre  legato ghost
+    const FakeEvent::Rec r[] = { { 0.36, 0.86, 0.05, 0.00, 6922.0f, true, 0 },  { 0.86, 1.31, 0.00, 0.05, 7065.0f, false, 1 },
+                                 { 1.68, 2.16, 0.04, 0.00, 7314.0f, true, 2 },  { 2.16, 2.70, 0.00, 0.03, 7382.0f, false, 3 },
+                                 { 3.07, 3.47, 0.06, 0.00, 7631.0f, true, 4 },  { 3.47, 3.89, 0.00, 0.04, 7388.0f, false, 5 },
+                                 { 4.25, 4.69, 0.03, 0.00, 7326.0f, true, 6 },  { 4.69, 5.52, 0.00, 0.06, 7072.0f, false, 7 },
+                                 { 5.76, 5.95, 0.04, 0.03, 7038.0f, false, -1 } };
+    for (const auto& x : r)
+        ev.rec.push_back (x);
+    ev.pins.resize (ev.rec.size());
+    ev.pins[1].set = prop::centre;                                  // pitch pinned on the semitone
+    ev.pins[1].centre = 7100.0;
+    ev.pins[3].set = prop::onsetOut | prop::endOut;                 // moved 30 ms later by hand
+    ev.pins[3].onset = 2.16 + 0.8 * (2.12 - 2.16) + 0.03;
+    ev.pins[3].end = 2.70 + 0.8 * (2.75 - 2.70) + 0.03;
+    ev.pins[4].set = prop::vibrato | prop::drift;                   // vibrato 140 %, drift flat
+    ev.pins[4].vibrato = 140.0;
+    ev.pins[4].drift = 0.0;
+    ev.pins[6].set = prop::pitchStrength;                           // pitch strength 50 %
+    ev.pins[6].ps = 0.5;
+    return ev;
+}
+
+/** Every text a scene holds (labels, buttons, hints, tooltips), looked through at each picture: UTF-8 that was taken for
+    Latin-1 leaves its bytes as letters, a lead byte with its trailing ones (" · " becomes " Â· "). */
+struct SeenTexts
+{
+    int texts = 0;
+    StringArray garbled;
+
+    void add (const String& t)
+    {
+        ++texts;
+        juce_wchar last = 0;
+        for (auto p = t.getCharPointer(); ! p.isEmpty();)
+        {
+            const auto ch = p.getAndAdvance();
+            if (last >= 0xc2 && last <= 0xf4 && ch >= 0x80 && ch <= 0xbf)
+            {
+                garbled.addIfNotAlreadyThere (t);
+                return;
+            }
+            last = ch;
+        }
+    }
+    void look (Component& c)
+    {
+        if (auto* l = dynamic_cast<Label*> (&c))
+            add (l->getText());
+        if (auto* b = dynamic_cast<Button*> (&c))
+            add (b->getButtonText());
+        if (auto* tip = dynamic_cast<TooltipClient*> (&c))
+            add (tip->getTooltip());
+        if (c.getProperties().contains ("hint"))
+            add (c.getProperties()["hint"].toString());
+        for (auto* child : c.getChildren())
+            look (*child);
+    }
+};
+static SeenTexts seenTexts;
+
+static Image snapshot (Component& c)
+{
+    seenTexts.look (c);
+    return c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+}
+
+static bool savePng (Component& c, const File& f, String& error)
+{
+    const auto img = snapshot (c);
+    f.deleteFile();
+    {
+        FileOutputStream os (f);
+        if (! os.openedOk()) { error = "cannot open the file"; return false; }
+        PNGImageFormat png;
+        if (! png.writeImageToStream (img, os)) { error = "PNG encoder"; return false; }
+        os.flush();
+    }
+    const auto back = ImageFileFormat::loadFrom (f);
+    if (back.getWidth() != img.getWidth() || back.getHeight() != img.getHeight())
+    {
+        error = "the file does not read back";
+        return false;
+    }
+    return true;
+}
+
+//==============================================================================
+/** The editor model a document controller would be, in memory: applies the same role rule (one reference). */
+struct FakeModel : EditorActions
+{
+    void setTrackRole (int i, Role r) override
+    {
+        ++roleCalls;
+        lastRoleTrack = i;
+        lastRole = r;
+        for (int k = 0; k < (int) state.tracks.size(); ++k)
+        {
+            auto& t = state.tracks[(size_t) k];
+            if (r == Role::reference)
+                t.role = k == i ? Role::reference : Role::target;
+            else if (k == i)
+                t.role = Role::target;
+            t.automatic = false;
+        }
+        state.hasReference = false;
+        for (const auto& t : state.tracks)
+            state.hasReference = state.hasReference || t.role == Role::reference;
+    }
+    void setParams (const Params& p) override { ++paramCalls; state.params = p; }
+    void changeParams (const Params& p, const String& what, int gesture) override { setParams (p); changes.push_back ({ what, gesture }); }
+    std::vector<std::pair<String, int>> changes;
+    void setCompare (bool b) override { ++compareCalls; state.compare = b; }
+    void selectTrack (int i) override { ++selectCalls; state.selectedTrack = i; }
+
+    // the host's transport
+    bool playKnown = false, playing = false;
+    double playAt = 0.0;
+    std::vector<double> seeks;
+    int starts = 0, stops = 0;
+    bool playPosition (double& s, bool& p) override { s = playAt; p = playing; return playKnown; }
+    bool setPlayPosition (double s) override { seeks.push_back (s); playAt = s; return true; }
+    bool setPlaying (bool b) override { ++(b ? starts : stops); playing = b; return true; }
+
+    /** The selected track's events: the edited one (ev) and the others (the track view, P2 F8). */
+    struct Snapshot { FakeEvent ev; std::vector<FakeEvent> others; };
+    Snapshot snap() const { return { ev, others }; }
+    void restore (const Snapshot& s) { ev = s.ev; others = s.others; }
+    FakeEvent* eventById (Snapshot& s, uint64_t id)
+    {
+        if (id == 0 || id == s.ev.id)
+            return &s.ev;
+        for (auto& o : s.others)
+            if (o.id == id)
+                return &o;
+        return nullptr;
+    }
+    /** A command on the events (each note change on its own event: the track view's commands carry them). */
+    void applyTo (Snapshot& s, const EditCommand& c)
+    {
+        using K = EditCommand::Kind;
+        if (c.kind == K::setScale)
+        {
+            s.ev.scale = c.scale;                       // one scale per track
+            for (auto& o : s.others)
+                o.scale = c.scale;
+            return;
+        }
+        if (c.kind == K::notes || c.kind == K::correctPitch || c.kind == K::timeHandle)
+        {
+            std::vector<uint64_t> ids;
+            for (const auto& ch : c.changes)
+            {
+                const uint64_t id = ch.eventId != 0 ? ch.eventId : c.eventId;
+                if (std::find (ids.begin(), ids.end(), id) == ids.end())
+                    ids.push_back (id);
+            }
+            for (auto id : ids)
+                if (auto* e = eventById (s, id))
+                {
+                    auto part = c;
+                    part.changes.clear();
+                    for (const auto& ch : c.changes)
+                        if ((ch.eventId != 0 ? ch.eventId : c.eventId) == id)
+                            part.changes.push_back (ch);
+                    e->apply (part);
+                }
+            return;
+        }
+        if (auto* e = eventById (s, c.eventId))
+            e->apply (c);
+    }
+
+    // the note editor: commands change the fake event, previews are composed at once (the worker of 10.2 returning)
+    void applyEdit (const EditCommand& c) override
+    {
+        ++applyCalls;
+        lastApplied = c;
+        applied.push_back (c);
+        if (! editing || readOnlyModel)             // (no answer: a test gives it itself)
+            return;
+        if (answerUnchanged)
+        {
+            if (onAnswer)
+                onAnswer (EditAnswer::unchanged);
+            return;
+        }
+        history.push_back (snap());
+        labels.push_back (c.label);
+        redoStack.clear();
+        redoLabels.clear();
+        auto now = snap();
+        applyTo (now, c);
+        restore (now);
+        ++revision;
+        if (onAnswer)
+            onAnswer (EditAnswer::applied);
+        publishCommit();
+    }
+    void previewEdit (const EditCommand& c) override
+    {
+        ++previewCalls;
+        lastPreview = c;
+        previewSerials.push_back (c.serial);
+        if (! editing)
+            return;
+        if (c.kind == EditCommand::Kind::none)
+        {
+            ++dropCalls;
+            publish();
+            return;
+        }
+        auto tmp = snap();
+        applyTo (tmp, c);
+        publish (&tmp, c.serial);
+    }
+    void undo() override
+    {
+        ++undoCalls;
+        if (history.empty())
+            return;
+        redoStack.push_back (snap());
+        redoLabels.push_back (labels.back());
+        restore (history.back());
+        history.pop_back();
+        labels.pop_back();
+        ++revision;
+        publishCommit();
+    }
+    void redo() override
+    {
+        ++redoCalls;
+        if (redoStack.empty())
+            return;
+        history.push_back (snap());
+        labels.push_back (redoLabels.back());
+        restore (redoStack.back());
+        redoStack.pop_back();
+        redoLabels.pop_back();
+        ++revision;
+        publish();
+    }
+    /** 기준에서 찾기 (F5): the keys of the reference's notes as proto edit.py suggest_key finds them (the notes' lengths
+        per pitch class against Temperley's major / minor key profiles, Pearson; the tuning as the lengths' circular
+        mean of the centres modulo 100 c); the best three. At once, or when answerSuggestion () is called
+        (suggestDeferred). */
+    void suggestScale() override
+    {
+        ++suggestCalls;
+        if (suggestDeferred)
+            suggesting = true;
+        else
+            findKey();
+        publish();
+    }
+    void answerSuggestion()
+    {
+        suggesting = false;
+        findKey();
+        publish();
+    }
+    void findKey()
+    {
+        static const double major[] = { 0.748, 0.060, 0.488, 0.082, 0.670, 0.460, 0.096, 0.715, 0.104, 0.366, 0.057, 0.400 };
+        static const double minor[] = { 0.712, 0.084, 0.474, 0.618, 0.049, 0.460, 0.105, 0.747, 0.404, 0.067, 0.133, 0.330 };
+        double s = 0.0, c = 0.0, total = 0.0;
+        for (const auto& g : ev.ghosts)
+        {
+            const double w = g.u1 - g.u0;
+            const double a = 2.0 * MathConstants<double>::pi / 100.0 * (g.centre - 100.0 * std::floor (g.centre / 100.0));
+            s += w * std::sin (a);
+            c += w * std::cos (a);
+            total += w;
+        }
+        const double tuning = std::hypot (s, c) <= 1.0e-9 * total ? 0.0 : 100.0 * std::atan2 (s, c) / (2.0 * MathConstants<double>::pi);
+        double hist[12] = {};
+        for (const auto& g : ev.ghosts)
+            hist[(((int) std::floor ((g.centre - tuning) / 100.0 + 0.5) % 12) + 12) % 12] += g.u1 - g.u0;
+        auto pearson = [&] (const double* prof, int key)
+        {
+            double mh = 0.0, mp = 0.0;
+            for (int k = 0; k < 12; ++k) { mh += hist[k] / 12.0; mp += prof[k] / 12.0; }
+            double sxy = 0.0, sxx = 0.0, syy = 0.0;
+            for (int k = 0; k < 12; ++k)
+            {
+                const double x = hist[k] - mh, y = prof[((k - key) % 12 + 12) % 12] - mp;
+                sxy += x * y; sxx += x * x; syy += y * y;
+            }
+            return sxx > 0.0 && syy > 0.0 ? sxy / std::sqrt (sxx * syy) : 0.0;
+        };
+        struct Row { double r; int key, mode; };
+        std::vector<Row> rows;
+        for (int mode = 0; mode < 2; ++mode)
+            for (int key = 0; key < 12; ++key)
+                rows.push_back ({ pearson (mode == 0 ? major : minor, key), key, mode });
+        std::sort (rows.begin(), rows.end(), [] (const Row& a, const Row& b)
+                   { return a.r != b.r ? a.r > b.r : a.key != b.key ? a.key < b.key : a.mode < b.mode; });
+        suggestions.clear();
+        for (size_t i = 0; i < 3 && i < rows.size() && total > 0.0; ++i)
+        {
+            ui::KeySuggestion k;
+            k.scale.type = rows[i].mode == 0 ? EditScale::Type::major : EditScale::Type::naturalMinor;
+            k.scale.key = rows[i].key;
+            k.scale.tuningCents = tuning;
+            k.score = rows[i].r;
+            suggestions.push_back (k);
+        }
+    }
+    void setTrackView (bool b) override
+    {
+        ++trackViewCalls;
+        trackViewOn = b;
+        publish();
+    }
+    void setCompareMode (int m) override { ++compareModeCalls; lastCompareMode = m; state.compareMode = m; state.compare = m == 0; }
+    void stepEvent (int d) override { ++stepCalls; lastStep = d; }
+    /** The room of a note on request (a long take: EditView left it out): the fake's own rule, as build () fills it. */
+    bool noteRoom (int note, EditNote& out) override
+    {
+        ++roomCalls;
+        if (! roomsKnown || ! editing)
+            return false;
+        const auto full = ev.build();
+        if (note < 0 || note >= (int) full->notes.size())
+            return false;
+        const auto& n = full->notes[(size_t) note];
+        out.onsetMin = n.onsetMin;
+        out.onsetFree = n.onsetFree;
+        out.onsetMax = n.onsetMax;
+        out.endMin = n.endMin;
+        out.endFree = n.endFree;
+        out.endMax = n.endMax;
+        out.onsetMinWhy = n.onsetMinWhy;
+        out.onsetMaxWhy = n.onsetMaxWhy;
+        out.endMinWhy = n.endMinWhy;
+        out.endMaxWhy = n.endMaxWhy;
+        return true;
+    }
+    /** The attack speeds a note can reach, on request (EditView left them out). */
+    bool attackRange (int note, EditNote& out) override
+    {
+        ++attackCalls;
+        if (! editing || note < 0 || note >= (int) ev.rec.size())
+            return false;
+        out.attackMin = ev.rec[(size_t) note].attackMin;
+        out.attackMax = ev.rec[(size_t) note].attackMax;
+        return true;
+    }
+    /** A view of a long take: no note carries its room (the editor asks noteRoom). */
+    static void dropRooms (EditView& v)
+    {
+        for (auto& n : v.notes)
+        {
+            const EditNote blank;
+            n.onsetMin = blank.onsetMin;
+            n.onsetFree = blank.onsetFree;
+            n.onsetMax = blank.onsetMax;
+            n.endMin = blank.endMin;
+            n.endFree = blank.endFree;
+            n.endMax = blank.endMax;
+            n.onsetMinWhy = n.onsetMaxWhy = n.endMinWhy = n.endMaxWhy = RoomLimit::none;
+        }
+    }
+
+    /** The committed edits changed: their view, or (holdBack: the render takes its time) the notes as they were, marked
+        pending, with how far the edits put each of them from there. */
+    void publishCommit()
+    {
+        if (! holdBack)
+        {
+            publish();
+            return;
+        }
+        auto now = snap();
+        auto late = [&] (std::shared_ptr<const EditView>& shown)
+        {
+            const auto next = eventById (now, shown->eventId)->build();
+            auto v = std::make_shared<EditView> (*shown);
+            v->pending = true;
+            for (size_t i = 0; i < v->notes.size(); ++i)
+            {
+                v->notes[i].aheadCents = next->notes[i].centre - v->notes[i].centre;
+                v->notes[i].aheadOnset = next->notes[i].u0 - v->notes[i].u0;
+                v->notes[i].aheadEnd = next->notes[i].u1 - v->notes[i].u1;
+            }
+            shown = v;
+        };
+        late (state.edit);
+        for (auto& e : state.trackEdits)
+            late (e);
+    }
+    /** The fake event as the view's EditView (from 'from' when previewing); the track's events too in the track view. */
+    void publish (const Snapshot* from = nullptr, uint32_t previewSerial = 0)
+    {
+        if (! editing)
+        {
+            state.edit = nullptr;
+            state.trackEdits.clear();
+            return;
+        }
+        const auto all = from != nullptr ? *from : snap();
+        auto finish = [&] (EditView& v)
+        {
+            v.revision = revision;
+            v.previewSerial = previewSerial;
+            v.pending = previewSerial != 0;                 // (as the model says it: this is not what is committed)
+            v.suggestions = suggestions;
+            v.suggesting = suggesting;
+        };
+        auto v = all.ev.build();
+        finish (*v);
+        if (decorate)
+            decorate (*v);
+        state.edit = v;
+        state.trackEdits.clear();
+        if (trackViewOn)
+        {
+            std::vector<const FakeEvent*> order { &all.ev };
+            for (const auto& o : all.others)
+                order.push_back (&o);
+            std::sort (order.begin(), order.end(), [] (const FakeEvent* a, const FakeEvent* b) { return a->songStart < b->songStart; });
+            for (const auto* e : order)
+            {
+                if (e == &all.ev)
+                {
+                    state.trackEdits.push_back (v);
+                    continue;
+                }
+                auto o = e->build();
+                finish (*o);
+                state.trackEdits.push_back (o);
+            }
+        }
+        state.canUndo = ! history.empty();
+        state.canRedo = ! redoStack.empty();
+        state.undoLabel = labels.empty() ? String() : labels.back();
+        state.redoLabel = redoLabels.empty() ? String() : redoLabels.back();
+        int edited = 0;
+        for (const auto& p : ev.pins)
+            edited += p.set != 0 ? 1 : 0;
+        for (const auto& o : others)
+            for (const auto& p : o.pins)
+                edited += p.set != 0 ? 1 : 0;
+        if (state.selectedTrack >= 0 && state.selectedTrack < (int) state.tracks.size())
+            state.tracks[(size_t) state.selectedTrack].editedNotes = edited;
+    }
+    void startEditing (const FakeEvent& e, std::vector<FakeEvent> otherEvents = {})
+    {
+        editing = true;
+        ev = e;
+        others = std::move (otherEvents);
+        trackViewOn = false;
+        suggestions.clear();
+        suggesting = false;
+        history.clear();
+        redoStack.clear();
+        labels.clear();
+        redoLabels.clear();
+        publish();
+    }
+    void stopEditing()
+    {
+        editing = false;
+        decorate = nullptr;
+        others.clear();
+        trackViewOn = false;
+        state.trackEdits.clear();
+        state.edit = nullptr;
+        state.canUndo = state.canRedo = false;
+        for (auto& t : state.tracks)
+            t.editedNotes = 0;
+    }
+
+    ViewState state;
+    int roleCalls = 0, paramCalls = 0, compareCalls = 0, selectCalls = 0, lastRoleTrack = -1;
+    Role lastRole = Role::automatic;
+    // note editor
+    FakeEvent ev;
+    std::vector<FakeEvent> others;                      // the track's other events (the track view)
+    bool answerUnchanged = false;       // every commit asks for what is there already
+    bool editing = false, readOnlyModel = false;
+    bool holdBack = false;                              // a commit's view comes only with publish () (publishCommit)
+    std::function<void (EditAnswer)> onAnswer;          // the answer to a commit, as the adapter passes it to the note view
+    std::function<void (EditView&)> decorate;           // a scene's extra state (banner flags, mode ...)
+    std::vector<Snapshot> history, redoStack;
+    std::vector<EditCommand> applied;                   // every committed command, in order
+    std::vector<ui::KeySuggestion> suggestions;
+    bool suggesting = false, suggestDeferred = false, trackViewOn = false;
+    int suggestCalls = 0, trackViewCalls = 0, attackCalls = 0;
+    std::vector<String> labels, redoLabels;
+    uint64_t revision = 1;
+    EditCommand lastApplied, lastPreview;
+    int applyCalls = 0, previewCalls = 0, dropCalls = 0, undoCalls = 0, redoCalls = 0, compareModeCalls = 0,
+        stepCalls = 0, lastCompareMode = -1, lastStep = 0;
+    int roomCalls = 0;
+    bool roomsKnown = true;
+    std::vector<uint32_t> previewSerials;               // every preview's serial (drops too), in order
+};
+
+static std::shared_ptr<Curves> makeCurves (double seconds)
+{
+    auto c = std::make_shared<Curves>();
+    c->step = 0.01;
+    const auto n = (size_t) (seconds / c->step);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    c->reference.resize (n);
+    c->target.resize (n);
+    c->corrected.resize (n);
+    c->displacement.resize (n);
+    c->confidence.resize (n);
+    const float notes[] = { 6000.0f, 6200.0f, 6400.0f, 6500.0f, 6700.0f, 6500.0f, 6400.0f, 6200.0f };
+    for (size_t k = 0; k < n; ++k)
+    {
+        const double t = (double) k * c->step;
+        const double inNote = std::fmod (t, 1.5);
+        const int note = (int) (t / 1.5) % 8;
+        const bool voiced = inNote > 0.15 && inNote < 1.35;
+        const float vib = (float) (30.0 * std::sin (2.0 * MathConstants<double>::pi * 5.5 * t));
+        const float drift = (float) (40.0 * std::sin (0.7 * t + note));
+        c->reference[k] = voiced ? notes[note] : nan;
+        c->target[k] = voiced && inNote > 0.2 ? notes[note] + drift + vib : nan;
+        c->corrected[k] = voiced && inNote > 0.2 ? notes[note] + vib * 0.9f : nan;
+        c->displacement[k] = (float) (0.03 * std::sin (0.9 * t));
+        c->confidence[k] = voiced ? 0.9f : 0.0f;
+    }
+    return c;
+}
+
+/** Curves as the real engine makes them (analysis, alignment, plan and render: the corrected curve and the applied
+    displacement are the plan's): a synthetic sung reference (eight notes with vibrato) and a target with its own
+    vibrato, note-centre drift, onsets 40-90 ms early or late and one phrase sung to other notes (low confidence),
+    through nazori::correct () with the default parameters. */
+static std::shared_ptr<const Curves> engineCurves (String& info)
+{
+    const double sr = 44100.0, seconds = 12.0;
+    const auto n = (size_t) (sr * seconds);
+    std::vector<float> ref (n, 0.0f), tgt (n, 0.0f);
+    const double notes[] = { 57.0, 59.0, 61.0, 62.0, 64.0, 62.0, 61.0, 59.0 };
+    const double onsetShift[] = { 0.06, -0.04, 0.08, -0.07, 0.05, -0.09, 0.04, 0.07 };
+    auto sing = [&] (std::vector<float>& x, double shiftSign, bool isTarget)
+    {
+        double ph = 0.0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const double t = (double) i / sr;
+            const int k = juce::jlimit (0, 7, (int) (t / 1.5));
+            const double t0 = 1.5 * k + 0.15 + (isTarget ? onsetShift[k] * shiftSign : 0.0);
+            const double t1 = 1.5 * k + 1.35 + (isTarget ? onsetShift[(k + 3) % 8] * shiftSign : 0.0);
+            double midi = notes[k];
+            if (isTarget)
+                midi += (k == 5 ? 3.0 : 0.3 * std::sin (0.7 * t + k));     // phrase 6: other notes
+            const double vib = (isTarget ? 0.25 : 0.35) * std::sin (2.0 * MathConstants<double>::pi * (isTarget ? 6.1 : 5.4) * t);
+            const double f = 440.0 * std::pow (2.0, (midi + vib - 69.0) / 12.0);
+            ph += 2.0 * MathConstants<double>::pi * f / sr;
+            double env = 0.0;
+            if (t > t0 && t < t1)
+                env = jmin (1.0, (t - t0) / 0.03, (t1 - t) / 0.05);
+            double v = 0.0;
+            for (int h = 1; h <= 12; ++h)
+                v += std::sin (h * ph) / (double) (h * h > 4 ? h : 2);
+            x[i] = (float) (0.25 * env * v);
+        }
+    };
+    sing (ref, 0.0, false);
+    sing (tgt, 1.0, true);
+    const float* rp[1] = { ref.data() };
+    const float* tp[1] = { tgt.data() };
+    Job job;
+    job.reference = { rp, 1, (int64_t) n, sr };
+    job.target = { tp, 1, (int64_t) n, sr };
+    JobResult r;
+    const Status st = correct (job, r);
+    info = String (toString (st)) + ", " + String ((int) r.curves.size()) + " points, alignment "
+           + (r.alignment.reason.empty() ? String ("matched") : String (r.alignment.reason)) + ", state "
+           + toString (r.state) + ", plan " + (r.plan.isIdentity() ? "identity" : "corrects");
+    if (st != Status::ok)
+        return nullptr;
+    return std::make_shared<const Curves> (std::move (r.curves));
+}
+
+static String engineCurvesInfo;
+static std::shared_ptr<const Curves> sampleCurves()
+{
+    static const std::shared_ptr<const Curves> c = engineCurves (engineCurvesInfo);
+    return c != nullptr ? c : makeCurves (12.0);
+}
+
+static ViewState sampleState()
+{
+    ViewState s;
+    s.araBound = true;
+    TrackView lead, d1, d2;
+    lead.name = "Lead Vocal";
+    lead.colour = Colour (0xff3a7bd5);
+    lead.hasColour = true;
+    lead.role = Role::reference;
+    lead.automatic = true;
+    lead.numRegions = 3;
+    d1.name = "Double L";
+    d1.colour = Colour (0xffe0457b);
+    d1.hasColour = true;
+    d1.role = Role::target;
+    d1.state = TrackState::done;
+    d1.progress = 1.0f;
+    d1.numRegions = 3;
+    d1.doneRegions = 3;
+    d1.matchedShare = 0.94f;
+    d2.name = ko (u8"더블 오른쪽 (아주 긴 트랙 이름이 잘리는지 보기)");
+    d2.role = Role::target;
+    d2.state = TrackState::analysing;
+    d2.progress = 0.42f;
+    d2.numRegions = 2;
+    s.tracks = { lead, d1, d2 };
+    s.selectedTrack = 1;
+    s.hasReference = true;
+    s.engineIsStub = false;
+    s.curves = sampleCurves();
+    return s;
+}
+
+static void collect (Component& c, Array<Component*>& out)
+{
+    for (auto* ch : c.getChildren())
+    {
+        out.add (ch);
+        collect (*ch, out);
+    }
+}
+
+/** Problems in the layout of 'view': parts outside, overlapping parts, text that does not fit, text below the
+    minimum size. In the view's logical coordinates. */
+static StringArray layoutProblems (Component& view, const std::vector<std::pair<String, Component*>>& parts, int& checkedTexts)
+{
+    StringArray problems;
+    const auto area = view.getLocalBounds();
+    for (const auto& [name, c] : parts)
+        if (c->isVisible() && ! area.contains (c->getBounds()))
+            problems.add (name + " outside the view " + c->getBounds().toString());
+    for (size_t i = 0; i < parts.size(); ++i)
+        for (size_t j = i + 1; j < parts.size(); ++j)
+            if (parts[i].second->isVisible() && parts[j].second->isVisible()
+                && parts[i].second->getBounds().intersects (parts[j].second->getBounds()))
+                problems.add (parts[i].first + " overlaps " + parts[j].first);
+
+    // every text: its own width inside its box, never smaller than the minimum font, siblings never overlapping
+    Array<Component*> all;
+    collect (view, all);
+    checkedTexts = 0;
+    for (auto* c : all)
+    {
+        if (! c->isShowing() && ! c->isVisible())
+            continue;
+        if (auto* l = dynamic_cast<Label*> (c))
+        {
+            if (l->getText().isEmpty() || l->getProperties().getWithDefault ("userText", false))
+                continue;
+            const auto font = l->getLookAndFeel().getLabelFont (*l);
+            if (font.getHeight() < kMinFontHeight - 0.01f)
+                problems.add ("\"" + l->getText().substring (0, 20) + "\" font " + String (font.getHeight(), 1));
+            StringArray lines;
+            lines.addLines (l->getText());
+            for (const auto& line : lines)
+                if (GlyphArrangement::getStringWidth (font, line) > (float) l->getWidth() + 0.5f && ! l->getText().contains ("\n"))
+                    problems.add ("\"" + line.substring (0, 24) + "\" does not fit (" + String (GlyphArrangement::getStringWidth (font, line), 0)
+                                  + " > " + String (l->getWidth()) + ")");
+            ++checkedTexts;
+        }
+        else if (auto* b = dynamic_cast<TextButton*> (c))
+        {
+            const auto font = b->getLookAndFeel().getTextButtonFont (*b, b->getHeight());
+            if (GlyphArrangement::getStringWidth (font, b->getButtonText()) > (float) b->getWidth() - 6.0f)
+                problems.add ("button \"" + b->getButtonText() + "\" does not fit");
+            ++checkedTexts;
+        }
+    }
+    // siblings inside the track rows, the knobs and the choices must not overlap either (a part marked "overlay", the
+    // note editor's modal panels and their shade, covers the others by design)
+    auto overlay = [] (const Component* k) { return (bool) k->getProperties().getWithDefault ("overlay", false); };
+    for (auto* c : all)
+    {
+        auto kids = c->getChildren();
+        for (int i = 0; i < kids.size(); ++i)
+            for (int j = i + 1; j < kids.size(); ++j)
+                if (kids[i]->isVisible() && kids[j]->isVisible() && kids[i]->getBounds().intersects (kids[j]->getBounds())
+                    && ! overlay (kids[i]) && ! overlay (kids[j])
+                    && dynamic_cast<Viewport*> (c) == nullptr && dynamic_cast<ScrollBar*> (kids[i]) == nullptr
+                    && dynamic_cast<ScrollBar*> (kids[j]) == nullptr && c != &view)
+                    problems.add ("inside " + c->getComponentID() + String (typeid (*c).name()) + ": children overlap");
+    }
+    return problems;
+}
+
+//==============================================================================
+// the note editor (DESIGN_edit.md 8, 11.3): every state on the fake model, gestures through the gesture API, keys,
+// the inspector, the compare control, at the sizes and scales of the rest of the suite
+
+using CheckFn = std::function<void (const String&, bool, const String&)>;
+
+/** The note view's painted texts: each at its own width inside its box, inside the view, not on top of another. */
+static StringArray canvasTextProblems (const NoteEditorView& canvas)
+{
+    StringArray out;
+    const auto& st = canvas.lastPaint();
+    const auto area = canvas.getLocalBounds().toFloat().expanded (0.5f);
+    for (size_t i = 0; i < st.texts.size(); ++i)
+    {
+        const auto& t = st.texts[i];
+        if (t.width > t.box.getWidth() + 0.5f)
+            out.add ("note view text \"" + t.text + "\" does not fit (" + String (t.width, 1) + " > " + String (t.box.getWidth(), 1) + ")");
+        if (! area.contains (t.box))
+            out.add ("note view text \"" + t.text + "\" outside the view");
+        for (size_t j = i + 1; j < st.texts.size(); ++j)
+            if (t.box.intersects (st.texts[j].box))
+                out.add ("note view texts overlap: \"" + t.text + "\" / \"" + st.texts[j].text + "\"");
+    }
+    return out;
+}
+
+static void noteEditorTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                             const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                             const CheckFn& checkFn, bool editing, bool states)
+{
+    say ("note editor");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto begin = [&] (const FakeEvent& e)
+    {
+        model.startEditing (e);
+        refresh();
+        canvas.fitEvent();
+        refresh();
+    };
+    // what the hint bar shows while the mouse is on the note view (the PNGs of drags show it)
+    auto showCanvasHint = [&] { view.hintLabel.setText (view.hintFor (&canvas), dontSendNotification); };
+    auto png = [&] (const String& name, bool withCanvasHint = false)
+    {
+        // a synthetic click leaves its button pressed until it has been painted once and its 100 ms timer has run
+        // (JUCE's flash; offscreen nothing paints in between): one paint, the wait, then the picture (with the
+        // drag's hint if asked)
+        (void) snapshot (frame);
+        MessageManager::getInstance()->runDispatchLoopUntil (150);
+        if (withCanvasHint)
+            showCanvasHint();
+        String err;
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    // everything laid out: the main view's parts, the editor's parts, every text, the note view's painted texts
+    auto problemsNow = [&] () -> StringArray
+    {
+        int texts = 0;
+        auto p = layoutProblems (view, view.layoutParts(), texts);
+        p.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+        (void) snapshot (frame);
+        if (canvas.isShowing())         // (a hidden note view is not painted: its last texts are old)
+            p.addArray (canvasTextProblems (canvas));
+        return p;
+    };
+    auto checkLayoutNow = [&] (const String& what)
+    {
+        const auto p = problemsNow();
+        for (int k = 0; k < jmin (6, p.size()); ++k)
+            say ("      " + p[k]);
+        check (what + ": nothing outside, overlapping or cut off (the note view's texts too)", p.isEmpty(),
+               String (p.size()) + " problems");
+    };
+    const std::tuple<int, int, float> sizes[] = { { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f }, { kMinWidth, 560, 1.0f },
+                                                  { kDefaultWidth, kDefaultHeight, 0.75f }, { kDefaultWidth, kDefaultHeight, 1.0f },
+                                                  { kDefaultWidth, kDefaultHeight, 2.0f }, { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } };
+    auto checkSizes = [&] (const String& what)
+    {
+        int bad = 0;
+        String first;
+        for (auto [w, h, sc] : sizes)
+        {
+            applySize (w, h, sc);
+            refresh();
+            const auto p = problemsNow();
+            if (! p.isEmpty() && first.isEmpty())
+                first = String (w) + "x" + String (h) + " " + String (roundToInt (sc * 100.0f)) + "%: " + p[0];
+            bad += p.size();
+        }
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check (what + ": laid out at 8 sizes / scales without clipping or overlap", bad == 0, first);
+    };
+    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true)
+    {
+        canvas.beginGesture (a, mods);
+        for (int s = 1; s <= 8; ++s)
+            canvas.dragGesture (a + (b - a) * ((float) s / 8.0f), mods);
+        if (finish)
+            canvas.endGesture (b, mods);
+    };
+    auto clickNote = [&] (int i, ModifierKeys mods = {})
+    {
+        const auto c = canvas.noteBox (i).getCentre();
+        canvas.beginGesture (c, mods);
+        canvas.endGesture (c, mods);
+    };
+    auto shown = [&] () -> const EditView& { return *canvas.shownEdit(); };
+    const ModifierKeys none, alt (ModifierKeys::altModifier), shift (ModifierKeys::shiftModifier),
+                       ctrl (ModifierKeys::commandModifier);
+
+    //------------------------------------------------------------------ the main scene: notes, ghosts, pins, a selection
+    theme->setTheme (ThemeId::Sakura);
+    model.state = sampleState();
+    model.state.params.pitchAmount = 0.7;
+    model.state.params.timingAmount = 0.8;
+    model.state.params.link = false;
+    model.startEditing (sampleEvent());
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+    if (editing)
+    {
+    check ("note editor: shown in the curve view's place for the selected event, the 3-way compare and undo / redo in the header",
+           view.showsNoteEditor() && panel.isVisible() && ! view.curveView.isVisible() && view.compareChoice.isVisible()
+               && ! view.compareButton.isVisible() && view.undoButton.isVisible() && view.redoButton.isVisible()
+               && view.trackList.isNarrow() && view.trackList.foldButton.isVisible());
+    clickNote (2);
+    refresh();
+    (void) snapshot (frame);
+    {
+        const auto& st = canvas.lastPaint();
+        const auto& e = shown();
+        check ("main scene: every note (9) and ghost (8) drawn, the reference / original / final curves drawn",
+               st.notes == (int) e.notes.size() && e.notes.size() == 9 && st.ghosts == 8 && st.correctedColumns > 100
+                   && st.originalColumns > 100 && st.referenceColumns > 100,
+               String (st.notes) + " notes, " + String (st.ghosts) + " ghosts, columns " + String (st.correctedColumns) + " / "
+                   + String (st.originalColumns) + " / " + String (st.referenceColumns));
+        check ("main scene: the selected note has its 2 px outline, the pinned properties their badges (5 badges: pitch, "
+               "timing, drift + vibrato, strength)",
+               canvas.getSelection() == std::vector<int> { 2 } && st.selected == 1 && st.badges == 5
+                   && st.badgeKinds == (prop::centre | prop::onsetOut | prop::endOut | prop::drift | prop::vibrato | prop::pitchStrength),
+               String (st.selected) + " outlines, " + String (st.badges) + " badges, kinds " + String::toHexString ((int) st.badgeKinds));
+        check ("main scene: the note names of the lanes and the ruler's song-time labels drawn",
+               std::any_of (st.texts.begin(), st.texts.end(), [] (const NoteEditorView::DrawnText& t) { return t.text == "C5" || t.text == "C6"; })
+                   && std::any_of (st.texts.begin(), st.texts.end(), [] (const NoteEditorView::DrawnText& t) { return t.text.startsWith ("0:1"); }),
+               String ((int) st.texts.size()) + " texts");
+        check ("main scene: paint time at 1040 x 640 (budget 8 ms with 300 notes, DESIGN_edit 10.2)", st.ms < 50.0, String (st.ms, 2) + " ms");
+        check ("main scene: the status line names the track's edits (Double L 4음 편집)",
+               view.statusLabel.getText().contains (ko (u8"4음 편집")), view.statusLabel.getText());
+        check ("main scene: the narrow track row shows the short status with the edit count", view.trackList.rows[1]->statusLabel.getText()
+                   == ko (u8"완료 · 편집 4"), view.trackList.rows[1]->statusLabel.getText());
+    }
+    checkLayoutNow ("main scene 1040x640");
+    png ("note_sakura_100");
+    // hit testing
+    {
+        const auto b = canvas.noteBox (2);
+        const auto body = canvas.hitAt (b.getCentre());
+        const auto front = canvas.hitAt ({ b.getX() + 2.0f, b.getCentreY() });
+        const auto back = canvas.hitAt ({ b.getRight() - 2.0f, b.getCentreY() });
+        const auto plot = canvas.plotArea();
+        const auto emptySpot = canvas.hitAt ({ plot.getX() + 4.0f, plot.getY() + 4.0f });
+        check ("hit test: a note's middle -> body, its edges -> front / back (select tool), empty space -> nothing",
+               body.part == NoteEditorView::Part::body && body.note == 2 && front.part == NoteEditorView::Part::front && front.note == 2
+                   && back.part == NoteEditorView::Part::back && back.note == 2 && emptySpot.part == NoteEditorView::Part::none);
+        canvas.setTool (EditTool::split);
+        const auto b0 = canvas.noteBox (0), b1 = canvas.noteBox (1);
+        const auto sep = canvas.hitAt ({ b0.getRight(), 0.5f * (b0.getCentreY() + b1.getCentreY()) });
+        const auto splitBody = canvas.hitAt (b.getCentre());
+        check ("hit test, split tool: the legato boundary of notes 1 / 2 -> separation, a note's middle -> body",
+               sep.part == NoteEditorView::Part::separation && sep.note == 0 && splitBody.part == NoteEditorView::Part::body);
+        canvas.setTool (EditTool::pitch);
+        check ("hit test, pitch tool: no edges (a note's edge is its body)",
+               canvas.hitAt ({ b.getX() + 2.0f, b.getCentreY() }).part == NoteEditorView::Part::body);
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ both themes and every scale
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        for (float sc : kScales)
+        {
+            applySize (kDefaultWidth, kDefaultHeight, sc);
+            refresh();
+            const String name = "note_" + String (themeName (themeId)).toLowerCase() + "_" + String (roundToInt (sc * 100.0f));
+            png (name);
+            checkLayoutNow (name);
+        }
+    }
+    theme->setTheme (ThemeId::Sakura);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+    checkSizes ("main scene");
+
+    //------------------------------------------------------------------ pitch drags in each snap mode
+    {
+        const int k = 5;                    // D5 -4¢ (automatic, no pin), ghost D5
+        const auto start = shown().notes[k];
+        const double c0 = start.centre;
+        const auto from = canvas.noteBox (k).getCentre();
+        const auto to = from - Point<float> (0.0f, 100.0f);
+        const double delta = 100.0 / canvas.laneHeight() * 100.0;
+        struct Case { int mode; const char* name; ModifierKeys mods; };
+        const Case cases[] = { { 0, "semitone", none }, { 0, "semitone_alt", alt }, { 1, "relative", none }, { 3, "free", none } };
+        for (const auto& cs : cases)
+        {
+            begin (sampleEvent());
+            click (*panel.snapChoice.buttons[cs.mode]);
+            const int previewsBefore = model.previewCalls, appliedBefore = model.applyCalls;
+            gesture (from, to, cs.mods, false);
+            (void) snapshot (frame);
+            const bool local = canvas.shownEdit() != model.state.edit.get();
+            refresh();                                        // the composed preview arrives
+            const bool composed = canvas.shownEdit() == model.state.edit.get() && model.state.edit->previewSerial != 0;
+            canvas.endGesture (to, cs.mods);
+            refresh();
+            const auto cmd = model.lastApplied;
+            {
+                // the picture: the same mode, a drag of about two semitones (the note stays on screen)
+                begin (sampleEvent());
+                const auto picTo = from - Point<float> (0.0f, 2.35f * canvas.laneHeight());
+                gesture (from, picTo, cs.mods, false);
+                refresh();
+                png ("note_drag_" + String (cs.name), true);
+                checkLayoutNow ("note_drag_" + String (cs.name) + " (as pictured)");
+                canvas.cancelGesture();
+                refresh();
+            }
+            const double got = cmd.changes.empty() ? 0.0 : cmd.changes[0].centre;
+            bool ok = model.applyCalls == appliedBefore + 1 && model.previewCalls > previewsBefore && cmd.kind == EditCommand::Kind::notes
+                      && cmd.changes.size() == 1 && cmd.changes[0].index == k && cmd.changes[0].set == prop::centre && local && composed;
+            String expect;
+            if (cs.mode == 0 && cs.mods.isAltDown())
+            {
+                ok = ok && got == (double) roundToInt (c0 + delta);
+                expect = "1-cent value " + String (roundToInt (c0 + delta));
+            }
+            else if (cs.mode == 0)
+            {
+                ok = ok && std::fmod (got, 100.0) == 0.0 && got == 100.0 * roundToInt ((c0 + delta) / 100.0);
+                expect = "whole semitone " + String (100 * roundToInt ((c0 + delta) / 100.0));
+            }
+            else if (cs.mode == 1)
+            {
+                ok = ok && std::abs (std::fmod (got - c0, 100.0)) < 1.0e-9 && got != c0;
+                expect = "whole semitones from " + String (c0, 1) + ", the cents kept";
+            }
+            else
+            {
+                ok = ok && got == (double) roundToInt (c0 + delta);
+                expect = "1-cent value " + String (roundToInt (c0 + delta));
+            }
+            check ("pitch drag 100 px up, " + String (cs.name) + ": " + expect + "; previews while dragging (local first, then the "
+                   "composed result), one applied command",
+                   ok, "centre " + String (got, 2) + ", delta " + String (delta, 1) + ", local " + String ((int) local) + ", composed " + String ((int) composed));
+        }
+        // 기준 음: onto the ghost's centre near it; a note without a ghost falls back to semitones
+        begin (sampleEvent());
+        click (*panel.snapChoice.buttons[2]);
+        const double ghostC = 7400.0;
+        const float dy = (float) ((ghostC + 30.0 - c0) / 100.0 * canvas.laneHeight());
+        gesture (from, from - Point<float> (0.0f, dy), none, false);
+        refresh();
+        png ("note_drag_reference", true);
+        canvas.endGesture (from - Point<float> (0.0f, dy), none);
+        refresh();
+        const double onGhost = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        const auto adlib = canvas.noteBox (8).getCentre();
+        const double adlibC = shown().notes[8].centre;
+        gesture (adlib, adlib - Point<float> (0.0f, 2.3f * canvas.laneHeight()), none);
+        refresh();
+        const double fallback = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        check (ko (u8"pitch drag, 기준 음: lands on the ghost's centre (D5 = 7400), a note without a ghost on a semitone"),
+               onGhost == ghostC && std::fmod (fallback, 100.0) == 0.0 && fallback != adlibC,
+               String (onGhost, 1) + " / " + String (fallback, 1));
+        click (*panel.snapChoice.buttons[0]);
+        // the limit: +-1200 cents from the recording's centre
+        begin (sampleEvent());
+        canvas.zoomPitch (0.2, canvas.plotArea().getCentreY());
+        const auto f2 = canvas.noteBox (k).getCentre();
+        gesture (f2, f2 - Point<float> (0.0f, 30.0f * canvas.laneHeight()), alt, false);
+        const bool clampedNow = canvas.wasClamped() && canvas.getFeedback().contains ("1200");
+        const auto limitHint = canvas.getFeedback();
+        canvas.endGesture (f2 - Point<float> (0.0f, 30.0f * canvas.laneHeight()), alt);
+        refresh();
+        check ("pitch drag 30 semitones up: clamped at the recording's centre + 1200 cents, the hint says why and fits",
+               clampedNow && model.lastApplied.changes.size() == 1
+                   && std::abs (model.lastApplied.changes[0].centre - (start.originalCentre + 1200.0)) < 1.0e-6 && fitsHintBar (limitHint),
+               limitHint);
+        canvas.fitEvent();
+    }
+
+    //------------------------------------------------------------------ double-click snaps
+    {
+        begin (sampleEvent());
+        const int k = 6;                    // pitch strength 50 %: off the semitone
+        const double c0 = shown().notes[k].centre;
+        canvas.beginGesture (canvas.noteBox (k).getCentre(), none, 2);
+        refresh();
+        const double snapped = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        click (*panel.snapChoice.buttons[2]);
+        canvas.beginGesture (canvas.noteBox (0).getCentre(), none, 2);
+        refresh();
+        const double toGhost = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        click (*panel.snapChoice.buttons[0]);
+        check (ko (u8"double-click: 반음 snaps the centre to the nearest semitone, 기준 음 onto the ghost (A4 = 6900)"),
+               snapped == 100.0 * roundToInt (c0 / 100.0) && toGhost == 6900.0, String (c0, 1) + " -> " + String (snapped, 1) + ", "
+                   + String (toGhost, 1));
+    }
+
+    //------------------------------------------------------------------ time drags: the neighbours make room (decision 5)
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::time);
+        const int k = 8;                    // the ad-lib note: a gap before it, note 8 unedited
+        const auto n8 = shown().notes[k];
+        const auto n7 = shown().notes[k - 1];
+        const double freeRoom = n8.u0 - n8.onsetFree, fullRoom = n8.u0 - n8.onsetMin;
+        check ("free room of the ad-lib note: the gap absorbs " + String (freeRoom * 1000.0, 0) + " ms, then the previous note can "
+               "give up " + String ((fullRoom - freeRoom) * 1000.0, 0) + " ms (its far edge stays)",
+               freeRoom > 0.03 && fullRoom > freeRoom + 0.1 && n8.onsetMinWhy == RoomLimit::neighbourFull, {});
+        const auto from = canvas.noteBox (k).getCentre();
+        const double move = freeRoom + 0.12;            // past the free room, inside the neighbour's
+        const auto to = from - Point<float> ((float) (move * canvas.pixelsPerSecond()), 0.0f);
+        const auto before = model.state.edit;           // the event before the drag
+        gesture (from, to, alt, false);                 // Alt: no snapping to a ghost onset
+        (void) snapshot (frame);
+        const auto& st = canvas.lastPaint();
+        const auto spans = canvas.neighbourSpans (*before, { { k, n8.u0 - move, n8.u1 - move } });
+        const bool neighbourShown = st.neighbourPreviews == 1 && st.roomBar && ! canvas.wasClamped();
+        const bool farEdgeStays = spans.size() == 1 && spans[0].note == k - 1 && std::abs (spans[0].u0 - n7.u0) < 1.0e-9
+                                  && std::abs (spans[0].u1 - (n7.u1 - (move - freeRoom))) < 2.0e-3;
+        const auto localNeighbour = canvas.shownEdit()->notes[(size_t) k - 1];
+        refresh();
+        const auto composedNeighbour = model.state.edit->notes[(size_t) k - 1];
+        png ("note_time_room", true);
+        checkLayoutNow ("note_time_room (as pictured)");
+        const auto roomHintNow = canvas.getFeedback();
+        canvas.endGesture (to, alt);
+        refresh();
+        const auto& cmd = model.lastApplied;
+        check ("time drag past the free room: the previous note's new span is previewed (near edge moves, far edge stays), the room "
+               "bar is drawn, no clamp; the composed result agrees with the local preview",
+               neighbourShown && farEdgeStays && std::abs (localNeighbour.u1 - composedNeighbour.u1) < 2.0e-3
+                   && std::abs (localNeighbour.u0 - composedNeighbour.u0) < 1.0e-9,
+               String (st.neighbourPreviews) + " neighbour previews, neighbour " + String (localNeighbour.u0, 3) + " .. "
+                   + String (localNeighbour.u1, 3) + " (composed " + String (composedNeighbour.u1, 3) + ")");
+        check ("time drag in the neighbour's room: the hint bar says the neighbour gives way, and fits",
+               roomHintNow.contains (ko (u8"옆 음이 자리를")) && fitsHintBar (roomHintNow), roomHintNow);
+        check ("time drag: one command pins the note's onset and end at the moved output span",
+               cmd.changes.size() == 1 && cmd.changes[0].set == (prop::onsetOut | prop::endOut)
+                   && std::abs (cmd.changes[0].onsetOut - (n8.u0 - move)) < 2.0e-3 && std::abs ((cmd.changes[0].endOut - cmd.changes[0].onsetOut) - (n8.u1 - n8.u0)) < 1.0e-9,
+               String (cmd.changes.empty() ? 0.0 : cmd.changes[0].onsetOut, 4) + ", hint: " + roomHintNow);
+        {
+            // which notes give way, by the composition's rules (DESIGN_edit 7.4): A | B split C, a gap, D
+            EditView e;
+            const double spans4[4][2] = { { 0.0, 0.4 }, { 0.4, 0.7 }, { 0.7, 1.0 }, { 1.3, 1.6 } };
+            for (const auto& s : spans4)
+            {
+                EditNote x;
+                x.t0 = x.u0 = s[0];
+                x.t1 = x.u1 = s[1];
+                x.onsetFree = s[0];
+                x.endFree = s[1];
+                e.notes.push_back (x);
+            }
+            e.notes[2].splitBefore = true;
+            e.notes[3].onsetFree = 1.1;                 // (the gap gives 0.2 s)
+            auto say = [&canvas] (const EditView& v, std::vector<NoteEditorView::Span> moved)
+            {
+                String s;
+                for (const auto& x : canvas.neighbourSpans (v, moved))
+                    s << (s.isEmpty() ? "" : " ") << x.note << ":" << String (x.u0, 3) << "-" << String (x.u1, 3);
+                return s;
+            };
+            const auto later = say (e, { { 0, 0.0, 0.46 } }), away = say (e, { { 0, 0.0, 0.34 } }), before = say (e, { { 3, 1.04, 1.34 } }),
+                       free = say (e, { { 3, 1.2, 1.5 } });
+            auto p = e;
+            p.notes[2].pinned = prop::onsetOut | prop::endOut;
+            const auto partPlaced = say (p, { { 0, 0.0, 0.46 } });
+            p = e;
+            p.notes[1].timeHandles = { { 0.5, 0.52 } };
+            const auto touching = say (p, { { 0, 0.0, 0.46 } }) + " / " + say (p, { { 0, 0.0, 0.34 } }) + " / " + say (p, { { 2, 0.75, 1.0 } });
+            p = e;
+            p.notes[2].pinned = prop::onsetOut;
+            const auto apart = say (p, { { 3, 1.04, 1.34 } });
+            check ("the notes that give way in a drag: the parts of a split note go as one, up to a placed part; of a placed note that touches "
+                   "only the shared separation goes along; one across a gap keeps its place",
+                   later == "1:0.460-0.730 2:0.730-1.000" && away == "1:0.340-0.670 2:0.670-1.000" && before == "1:0.400-0.670 2:0.670-0.940"
+                       && free.isEmpty() && partPlaced == "1:0.460-0.700" && touching == "1:0.460-0.700 / 1:0.340-0.700 / 1:0.400-0.750"
+                       && apart.isEmpty(),
+                   later + " | " + away + " | " + before + " | " + partPlaced + " | " + touching + " | '" + apart + "'");
+        }
+        // saturated: past the neighbour's stretch limit -> clamped, the hint says the neighbour cannot shrink further
+        begin (sampleEvent());
+        const auto far = from - Point<float> ((float) ((fullRoom + 0.25) * canvas.pixelsPerSecond()), 0.0f);
+        gesture (from, far, alt, false);
+        const auto satHint = canvas.getFeedback();
+        const bool satClamped = canvas.wasClamped();
+        canvas.endGesture (far, alt);
+        refresh();
+        check ("time drag past the neighbour's limit: clamped at the room's end (true saturation), the hint says the neighbour "
+               "cannot shrink further, it fits the hint bar",
+               satClamped && std::abs (model.lastApplied.changes[0].onsetOut - n8.onsetMin) < 1.0e-9 && satHint.contains (ko (u8"줄이거나"))
+                   && fitsHintBar (satHint),
+               satHint);
+        // a pinned neighbour is never moved: clamped at the free room
+        auto pinned = sampleEvent();
+        pinned.pins[7].set = prop::onsetOut | prop::endOut;
+        pinned.pins[7].onset = n7.u0;
+        pinned.pins[7].end = n7.u1;
+        begin (pinned);
+        const auto p8 = shown().notes[k];
+        gesture (from, to, alt, false);
+        (void) snapshot (frame);
+        const auto pinHint = canvas.getFeedback();
+        const bool pinClamped = canvas.wasClamped() && canvas.lastPaint().clampMark && canvas.lastPaint().neighbourPreviews == 0;
+        png ("note_time_clamp", true);
+        checkLayoutNow ("note_time_clamp (as pictured)");
+        canvas.endGesture (to, alt);
+        refresh();
+        check ("time drag toward a pinned neighbour: clamped where the gap ends (the neighbour is not moved), the clamp is marked, "
+               "the hint says the neighbour is fixed and fits",
+               pinClamped && p8.onsetMinWhy == RoomLimit::neighbourPinned && std::abs (p8.onsetMin - p8.onsetFree) < 1.0e-12
+                   && std::abs (model.lastApplied.changes[0].onsetOut - p8.onsetFree) < 1.0e-9 && pinHint.contains (ko (u8"고정"))
+                   && fitsHintBar (pinHint),
+               pinHint);
+        // the room ends at a protected area or a note with its own timing strength (the engine's 'held')
+        {
+            model.decorate = [k] (EditView& v)
+            {
+                auto& n = v.notes[k];
+                n.onsetMin = n.onsetFree = n.frontMin = n.u0 - 0.02;
+                n.onsetMinWhy = n.frontMinWhy = RoomLimit::held;
+            };
+            begin (sampleEvent());
+            const auto h8 = shown().notes[k];
+            gesture (from, to, alt, false);
+            (void) snapshot (frame);
+            const auto heldHint = canvas.getFeedback();
+            const bool heldClamped = canvas.wasClamped();
+            canvas.endGesture (to, alt);
+            model.decorate = nullptr;
+            refresh();
+            check ("time drag toward a protected area: clamped where it would begin to give way, the hint says so and fits",
+                   heldClamped && std::abs (model.lastApplied.changes[0].onsetOut - (h8.u0 - 0.02)) < 1.0e-9
+                       && heldHint.contains (ko (u8"보호 구간")) && fitsHintBar (heldHint),
+                   heldHint + " | " + String (model.lastApplied.changes[0].onsetOut - h8.u0, 4));
+        }
+        // a time drag snaps to the ghost's onset within 30 ms (without Alt): a note 60 ms late (timing knob 0 %)
+        auto late = sampleEvent();
+        late.timingAmount = 0.0;
+        begin (late);
+        const int j = 0;
+        const auto nj = shown().notes[(size_t) j];
+        const double ghostOnset = 0.30;
+        const auto fj = canvas.noteBox (j).getCentre();
+        gesture (fj, fj + Point<float> ((float) ((ghostOnset - nj.u0 + 0.012) * canvas.pixelsPerSecond()), 0.0f), none);
+        refresh();
+        check ("time drag of a note 60 ms late, ending 12 ms after the ghost's onset: snapped onto it",
+               nj.u0 - ghostOnset > 0.05 && model.lastApplied.changes.size() == 1
+                   && std::abs (model.lastApplied.changes[0].onsetOut - ghostOnset) < 1.0e-9,
+               String (nj.u0, 4) + " -> " + String (model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].onsetOut, 4));
+        // stretch: the back edge, limited to 2 x the recording's length
+        begin (sampleEvent());
+        canvas.setTool (EditTool::select);
+        const auto bb = canvas.noteBox (8);
+        gesture ({ bb.getRight() - 2.0f, bb.getCentreY() }, { bb.getRight() + 300.0f, bb.getCentreY() }, alt);
+        refresh();
+        const auto& sc = model.lastApplied.changes;
+        check ("back-edge drag of the ad-lib note: the onset stays, the end stops at 2 x the recording's length, the hint says so",
+               sc.size() == 1 && std::abs (sc[0].onsetOut - n8.u0) < 1.0e-12
+                   && std::abs (sc[0].endOut - (n8.u0 + 2.0 * (n8.t1 - n8.t0))) < 1.0e-9 && canvas.getFeedback().contains (ko (u8"2배")),
+               canvas.getFeedback());
+        // the select tool decides by the first direction: horizontal = time
+        begin (sampleEvent());
+        const auto f5 = canvas.noteBox (5).getCentre();
+        gesture (f5, f5 + Point<float> (14.0f, 1.0f), alt);
+        refresh();
+        check ("select tool: a mostly horizontal drag moves time, not pitch",
+               model.lastApplied.changes.size() == 1 && model.lastApplied.changes[0].set == (prop::onsetOut | prop::endOut));
+    }
+
+    //------------------------------------------------------------------ a drag that ends where it started: no step
+    {
+        begin (sampleEvent());
+        const int applied = model.applyCalls, drops = model.dropCalls;
+        const auto c = canvas.noteBox (5).getCentre();
+        canvas.setTool (EditTool::pitch);
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c - Point<float> (0.0f, 60.0f), alt);
+        canvas.dragGesture (c, alt);
+        canvas.endGesture (c, alt);
+        refresh();
+        const bool back = model.applyCalls == applied && model.dropCalls == drops + 1;
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c - Point<float> (0.0f, 60.0f), alt);
+        canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        refresh();
+        check ("a drag back to its start sends no command and drops the preview; Esc during a drag cancels it the same way",
+               back && model.applyCalls == applied && model.dropCalls == drops + 2 && ! canvas.isDragging());
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ drift / vibrato: drags and double-click 자동 <-> 0 %
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::vibrato);
+        const auto c = canvas.noteBox (2).getCentre();
+        gesture (c, c - Point<float> (0.0f, 40.0f), none, false);
+        refresh();
+        png ("note_vibrato_drag", true);
+        checkLayoutNow ("note_vibrato_drag (as pictured)");
+        canvas.endGesture (c - Point<float> (0.0f, 40.0f), none);
+        refresh();
+        const auto vib = model.lastApplied;
+        canvas.beginGesture (canvas.noteBox (2).getCentre(), none, 2);
+        refresh();
+        const auto toAuto = model.lastApplied;
+        canvas.setTool (EditTool::drift);
+        canvas.beginGesture (canvas.noteBox (5).getCentre(), none, 2);
+        refresh();
+        const auto toZero = model.lastApplied;
+        gesture (canvas.noteBox (5).getCentre(), canvas.noteBox (5).getCentre() - Point<float> (0.0f, 400.0f), none);
+        refresh();
+        const auto top = model.lastApplied;
+        check ("vibrato drag 40 px up: 100 % -> 140 %; double-click on a set value -> 자동; drift double-click on 자동 -> 0 %; "
+               "dragged far up: 200 % (the limit)",
+               vib.changes.size() == 1 && vib.changes[0].set == prop::vibrato && vib.changes[0].vibratoPct == 140.0
+                   && toAuto.changes.size() == 1 && toAuto.changes[0].reset == prop::vibrato && toZero.changes.size() == 1
+                   && toZero.changes[0].set == prop::drift && toZero.changes[0].driftPct == 0.0 && top.changes[0].driftPct == 200.0,
+               String (vib.changes.empty() ? -1.0 : vib.changes[0].vibratoPct) + ", " + String (top.changes.empty() ? -1.0 : top.changes[0].driftPct));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ split, merge, separation
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::split);
+        const auto b = canvas.noteBox (8);
+        canvas.beginGesture ({ b.getX() + b.getWidth() * 0.55f, b.getCentreY() }, none);
+        canvas.endGesture ({ b.getX() + b.getWidth() * 0.55f, b.getCentreY() }, none);
+        refresh();
+        const auto split = model.lastApplied;
+        const auto n = model.state.edit->notes.size();
+        const auto e0 = model.state.edit;                       // held: later refreshes replace the model's view
+        canvas.beginGesture ({ b.getX() + 2.0f, b.getCentreY() }, none);
+        canvas.endGesture ({ b.getX() + 2.0f, b.getCentreY() }, none);
+        const auto tooClose = canvas.getFeedback();
+        const auto b0 = canvas.noteBox (0), b1 = canvas.noteBox (1);
+        const Point<float> sep (b0.getRight(), 0.5f * (b0.getCentreY() + b1.getCentreY()));
+        canvas.beginGesture (sep, alt);
+        canvas.endGesture (sep, alt);
+        refresh();
+        const auto separation = model.lastApplied;
+        const auto b2 = canvas.noteBox (2), b3 = canvas.noteBox (3);
+        canvas.beginGesture ({ b2.getRight(), 0.5f * (b2.getCentreY() + b3.getCentreY()) }, none, 2);
+        refresh();
+        const auto merge = model.lastApplied;
+        check ("split tool: a click inside a note splits it there (input time inside its span), one too near its end is refused "
+               "with a hint; Alt-click on a legato boundary makes it hard; double-click on a boundary merges",
+               split.kind == EditCommand::Kind::split && n == 10 && split.time > e0->notes[8].t0 && split.time < e0->notes[9].t1
+                   && tooClose.contains ("60 ms") && separation.kind == EditCommand::Kind::separation && ! separation.soft
+                   && merge.kind == EditCommand::Kind::merge && merge.changes.size() == 2 && merge.changes[0].index == 2,
+               String ((int) n) + " notes; " + tooClose);
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ protected areas
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::protect);
+        const auto plot = canvas.plotArea();
+        const float x0 = canvas.xForTime (4.85), x1 = canvas.xForTime (5.30);
+        gesture ({ x0, plot.getY() + 20.0f }, { x1, plot.getY() + 60.0f }, none);
+        refresh();
+        const auto made = model.lastApplied;
+        (void) snapshot (frame);
+        const bool drawn = canvas.lastPaint().areas == 1;
+        png ("note_protect");
+        const auto edge = canvas.hitAt ({ canvas.xForTime (model.state.edit->protectedAreas[0].u1), plot.getY() + 30.0f });
+        gesture ({ canvas.xForTime (model.state.edit->protectedAreas[0].u1), plot.getY() + 30.0f },
+                 { canvas.xForTime (5.45), plot.getY() + 30.0f }, none);
+        refresh();
+        const auto resized = model.lastApplied;
+        const float mid = canvas.xForTime (0.5 * (model.state.edit->protectedAreas[0].u0 + model.state.edit->protectedAreas[0].u1));
+        canvas.beginGesture ({ mid, plot.getY() + 30.0f }, none);
+        canvas.endGesture ({ mid, plot.getY() + 30.0f }, none);
+        const bool selectedArea = canvas.getSelectedArea() == 0;
+        canvas.keyCommand (KeyPress (KeyPress::deleteKey));
+        refresh();
+        const auto removed = model.lastApplied;
+        check ("protect tool: a drag makes a protected area (drawn hatched), its edge drags resize it, Delete removes the selected one",
+               made.kind == EditCommand::Kind::protect && std::abs (made.u0 - 4.85) < 0.01 && std::abs (made.u1 - 5.30) < 0.01 && drawn
+                   && edge.part == NoteEditorView::Part::areaEnd && resized.kind == EditCommand::Kind::resizeArea
+                   && std::abs (resized.u1 - 5.45) < 0.01 && selectedArea && removed.kind == EditCommand::Kind::unprotect
+                   && model.state.edit->protectedAreas.empty(),
+               String (made.u0, 3) + " .. " + String (made.u1, 3) + ", resized to " + String (resized.u1, 3));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ rubber band, Ctrl / Shift clicks
+    {
+        begin (sampleEvent());
+        const auto plot = canvas.plotArea();
+        const float x0 = canvas.xForTime (1.5), x1 = canvas.xForTime (3.2);
+        gesture ({ x0, plot.getY() + 2.0f }, { x1, plot.getBottom() - 2.0f }, none);
+        const auto band = canvas.getSelection();
+        clickNote (8, ctrl);
+        const auto withCtrl = canvas.getSelection();
+        clickNote (0);
+        clickNote (3, shift);
+        const auto range = canvas.getSelection();
+        check ("rubber band selects the notes it touches; Ctrl+click adds one; Shift+click selects the range",
+               band == std::vector<int> { 2, 3, 4 } && withCtrl == std::vector<int> { 2, 3, 4, 8 } && range == std::vector<int> { 0, 1, 2, 3 },
+               String (band.size()) + " / " + String (withCtrl.size()) + " / " + String (range.size()));
+    }
+
+    //------------------------------------------------------------------ keys (8.5)
+    {
+        begin (sampleEvent());
+        clickNote (5);
+        struct K { int key; EditTool tool; };
+        const K tools[] = { { 'p', EditTool::pitch }, { 'd', EditTool::drift }, { 'm', EditTool::vibrato }, { 't', EditTool::time },
+                            { 's', EditTool::split }, { 'r', EditTool::protect }, { 'v', EditTool::select } };
+        bool toolsOk = true;
+        for (const auto& k : tools)
+            toolsOk = toolsOk && canvas.keyCommand (KeyPress (k.key)) && canvas.getTool() == k.tool
+                      && panel.toolButtons[(int) k.tool]->getToggleState();
+        const bool spaceFree = ! canvas.keyCommand (KeyPress (KeyPress::spaceKey)) && ! canvas.keyCommand (KeyPress ('q'))
+                               && ! canvas.keyCommand (KeyPress (KeyPress::F5Key));
+        const int u = model.undoCalls, rd = model.redoCalls;
+        canvas.keyCommand (KeyPress ('z', ModifierKeys::commandModifier, 0));
+        canvas.keyCommand (KeyPress ('z', ModifierKeys (ModifierKeys::commandModifier | ModifierKeys::shiftModifier), 0));
+        canvas.keyCommand (KeyPress ('y', ModifierKeys::commandModifier, 0));
+        const bool undoKeys = model.undoCalls == u + 1 && model.redoCalls == rd + 2;
+        canvas.keyCommand (KeyPress ('1'));
+        const int m1 = model.lastCompareMode;
+        canvas.keyCommand (KeyPress ('2'));
+        const int m2 = model.lastCompareMode;
+        canvas.keyCommand (KeyPress ('3'));
+        const int m3 = model.lastCompareMode;
+        check ("keys: V P D M T S R pick the tools (and the toolbar follows); Space, Q and F5 are not used (the host gets them); "
+               "Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo; 1 / 2 / 3 compare 원본 / 자동 / 최종",
+               toolsOk && spaceFree && undoKeys && m1 == 0 && m2 == 1 && m3 == 2);
+        refresh();
+        clickNote (5);
+        const double c5 = shown().notes[5].centre;
+        canvas.keyCommand (KeyPress (KeyPress::upKey));
+        refresh();
+        const double up = model.lastApplied.changes[0].centre;
+        canvas.keyCommand (KeyPress (KeyPress::downKey, ModifierKeys::altModifier, 0));
+        refresh();
+        const double altDown = model.lastApplied.changes[0].centre;
+        const double u5 = shown().notes[5].u0;
+        canvas.keyCommand (KeyPress (KeyPress::leftKey));
+        refresh();
+        const double left = model.lastApplied.changes[0].onsetOut;
+        const bool a = canvas.keyCommand (KeyPress ('a', ModifierKeys::commandModifier, 0));
+        const auto all = canvas.getSelection().size();
+        canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        const bool cleared = canvas.getSelection().empty();
+        const bool escUnused = ! canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        clickNote (1);
+        canvas.keyCommand (KeyPress (KeyPress::deleteKey));
+        refresh();
+        const auto del = model.lastApplied;
+        check ("keys: up = +1 semitone, Alt+down = -1 cent, left = -10 ms (clamped to the room); Ctrl+A all notes, Esc deselects (a "
+               "second Esc is not used), Delete resets the selection to automatic",
+               up == c5 + 100.0 && altDown == up - 1.0 && std::abs (left - (u5 - 0.010)) < 1.0e-9 && a && all == 9 && cleared && escUnused
+                   && del.changes.size() == 1 && del.changes[0].reset == prop::editable,
+               String (up, 1) + " / " + String (altDown, 1) + " / " + String (left, 4));
+        // the real key path: the component's keyPressed is the gesture API's keyCommand
+        const bool viaComponent = canvas.keyPressed (KeyPress ('t')) && canvas.getTool() == EditTool::time
+                                  && ! canvas.keyPressed (KeyPress (KeyPress::spaceKey));
+        canvas.setTool (EditTool::select);
+        check ("keys through the component (keyPressed): the same; Space returned to the host", viaComponent);
+        check ("the note view takes keyboard focus on a click", canvas.getWantsKeyboardFocus());
+    }
+
+    //------------------------------------------------------------------ what the hint bar says over each part of the view
+    {
+        auto far = sampleEvent();
+        far.rec[5].centre = 7000.0f;           // sung a major third under its ghost (D5): the ghost shows on its own
+        begin (far);
+        auto hintAt = [&] (Point<float> p) { return canvas.hoverHintAt (p); };
+        const auto onNote = hintAt (canvas.noteBox (4).getCentre());
+        const auto plot = canvas.plotArea();
+        const auto& g0 = model.state.edit->ghosts[5];
+        const auto ghostSpot = Point<float> (canvas.xForTime (0.5 * (g0.u0 + g0.u1)), canvas.yForCents (g0.centre));
+        const auto onGhost = canvas.hitAt (ghostSpot).note < 0 ? hintAt (ghostSpot) : String();
+        const auto onStrip = hintAt (canvas.stripArea().getCentre());
+        const auto onRuler = hintAt (canvas.rulerArea().getCentre());
+        const auto onLanes = hintAt ({ plot.getX() + 3.0f, plot.getY() + 3.0f });
+        bool fits = true;
+        for (const auto& h : { onNote, onGhost, onStrip, onRuler })
+            fits = fits && fitsHintBar (h);
+        check ("hover hints: a note (its pitch, the recording's, what the colours mean), a ghost (the reference's note), the "
+               "박자 띠, the ruler; nothing over empty lanes; all fit the hint bar",
+               onNote.contains (pitchText (shown().notes[4].centre)) && onNote.contains (ko (u8"회색")) && onGhost.contains (ko (u8"기준 음"))
+                   && onStrip.contains (ko (u8"박자 띠")) && onRuler.contains (ko (u8"휠")) && onLanes.isEmpty() && fits,
+               onNote + " | " + onGhost);
+        (void) snapshot (frame);
+        const auto& texts = canvas.lastPaint().texts;
+        check ("the 박자 띠 is labelled in the gutter", std::any_of (texts.begin(), texts.end(),
+               [] (const NoteEditorView::DrawnText& t) { return t.text == ko (u8"박자"); }));
+        // wheel: Ctrl = zoom time, Alt = zoom pitch, Shift = scroll time, plain = scroll pitch; H fits, Z zooms to the selection
+        auto src = Desktop::getInstance().getMainMouseSource();
+        auto wheel = [&] (ModifierKeys mods, float dy)
+        {
+            const auto c = canvas.plotArea().getCentre();
+            MouseWheelDetails w;
+            w.deltaX = 0.0f;
+            w.deltaY = dy;
+            w.isReversed = false;
+            w.isSmooth = false;
+            w.isInertial = false;
+            const Time t (Time::currentTimeMillis());
+            canvas.mouseWheelMove (MouseEvent (src, c, mods, MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation,
+                                               MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX,
+                                               MouseInputSource::defaultTiltY, &canvas, &canvas, t, c, t, 1, false), w);
+        };
+        const double pps = canvas.pixelsPerSecond(), lane = canvas.laneHeight(), top = canvas.topCents(), start = canvas.viewStart();
+        wheel (ctrl, 0.25f);
+        const bool zoomed = canvas.pixelsPerSecond() > pps * 1.2;
+        wheel (shift, -0.25f);
+        const bool scrolled = canvas.viewStart() > start;
+        wheel (none, 0.25f);
+        const bool pitchScrolled = canvas.topCents() > top;
+        wheel (alt, 0.25f);
+        const bool pitchZoomed = canvas.laneHeight() > lane;
+        canvas.keyCommand (KeyPress ('h'));
+        const bool fitAgain = std::abs (canvas.pixelsPerSecond() - pps) < 1.0e-6 && std::abs (canvas.laneHeight() - lane) < 1.0e-4f;
+        clickNote (4);
+        canvas.keyCommand (KeyPress ('z'));
+        const auto box = canvas.noteBox (4);
+        const bool zoomSel = canvas.pixelsPerSecond() > pps * 3.0 && canvas.plotArea().contains (box);
+        canvas.keyCommand (KeyPress ('h'));
+        check ("wheel: Ctrl zooms time, Shift scrolls time, plain scrolls pitch, Alt zooms pitch; H fits the event again; Z zooms "
+               "to the selected note (it stays in view)",
+               zoomed && scrolled && pitchScrolled && pitchZoomed && fitAgain && zoomSel);
+        // the time tool's double-click: the note's onset onto its ghost's onset
+        auto late = sampleEvent();
+        late.timingAmount = 0.0;
+        begin (late);
+        canvas.setTool (EditTool::time);
+        canvas.beginGesture (canvas.noteBox (0).getCentre(), none, 2);
+        refresh();
+        canvas.setTool (EditTool::select);
+        check ("time tool, double-click: the note's onset onto its ghost's onset (0.30 s), its length kept",
+               model.lastApplied.changes.size() == 1 && std::abs (model.lastApplied.changes[0].onsetOut - 0.30) < 1.0e-9
+                   && std::abs ((model.lastApplied.changes[0].endOut - model.lastApplied.changes[0].onsetOut) - (0.86 - 0.36)) < 1.0e-9,
+               String (model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].onsetOut, 4));
+    }
+
+    //------------------------------------------------------------------ the mouse path: real mouse events reach the gesture API
+    {
+        begin (sampleEvent());
+        auto src = Desktop::getInstance().getMainMouseSource();
+        int64 clock = Time::currentTimeMillis();
+        auto ev = [&] (Point<float> pos, Point<float> down, ModifierKeys mods, int clicks, bool dragged)
+        {
+            const Time t (++clock);
+            return MouseEvent (src, pos, mods.withFlags (ModifierKeys::leftButtonModifier), MouseInputSource::defaultPressure,
+                               MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX,
+                               MouseInputSource::defaultTiltY, &canvas, &canvas, t, down, t, clicks, dragged);
+        };
+        canvas.setTool (EditTool::pitch);
+        const auto a = canvas.noteBox (3).getCentre(), b = a - Point<float> (0.0f, 3.0f * canvas.laneHeight());
+        const int before = model.applyCalls;
+        canvas.mouseDown (ev (a, a, none, 1, false));
+        for (int s = 1; s <= 6; ++s)
+            canvas.mouseDrag (ev (a + (b - a) * ((float) s / 6.0f), a, none, 1, true));
+        canvas.mouseUp (ev (b, a, none, 1, true));
+        refresh();
+        check ("mouse events: a drag with the pitch tool sends one pitch command (+3 semitones)",
+               model.applyCalls == before + 1 && model.lastApplied.changes.size() == 1
+                   && std::abs (model.lastApplied.changes[0].centre - 100.0 * roundToInt ((sampleEvent().build()->notes[3].centre + 300.0) / 100.0)) < 1.0e-9,
+               String (model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre, 1));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ the inspector (8.4)
+    {
+        begin (sampleEvent());
+        clickNote (4);
+        refresh();
+        check ("inspector, one note (vibrato 140 %, drift 0 %): its values, 원래 / 자동 under the pitch, ↺ only where edited",
+               panel.inspectorTitle.getText() == ko (u8"1음 선택") && insp.vibratoValue.getText() == "140 %" && insp.driftValue.getText() == "0 %"
+                   && insp.pitchValue.getText() == pitchText (shown().notes[4].centre) && insp.originalLabel.getText() == ko (u8"원래 ") + pitchText (7631.0)
+                   && insp.timingValue.getText() == "0 ms" && insp.lengthValue.getText() == "100 %" && insp.pitchStrengthValue.getText() == ko (u8"자동")
+                   && insp.vibratoReset.isEnabled() && ! insp.pitchReset.isEnabled(),
+               insp.pitchValue.getText() + " | " + insp.originalLabel.getText() + " | " + insp.autoLabel.getText() + " | "
+                   + insp.vibratoValue.getText() + " | " + insp.timingValue.getText());
+        png ("note_inspector");
+        checkLayoutNow ("inspector, one note");
+        {
+            // at the default size every row and button of the inspector shows without scrolling
+            auto inView = [&] (Component& c) { return panel.inspectorView.getViewArea().contains (c.getBounds()); };
+            check ("inspector at 1040x640: every value and button visible without scrolling",
+                   inView (insp.timingStrengthValue) && inView (insp.resetButton) && inView (insp.matchButton) && inView (insp.offButton),
+                   panel.inspectorView.getViewArea().toString() + " / " + insp.offButton.getBounds().toString());
+        }
+        clickNote (3);
+        clickNote (5, shift);
+        refresh();
+        check ("inspector, three notes: mixed values show —, equal ones their value",
+               panel.inspectorTitle.getText() == ko (u8"3음 선택") && insp.pitchValue.getText() == ko (u8"—")
+                   && insp.vibratoValue.getText() == ko (u8"—") && insp.pitchStrengthValue.getText() == ko (u8"자동"),
+               insp.pitchValue.getText() + " | " + insp.vibratoValue.getText());
+        png ("note_inspector_multi");
+        // typed values
+        clickNote (0);
+        refresh();
+        auto type = [&] (ValueField& f, const String& text)
+        {
+            // what a user does: double-click (the editor opens), type, Return / click elsewhere (the editor closes)
+            f.showEditor();
+            if (auto* ed = f.getCurrentTextEditor())
+                ed->setText (text, false);
+            f.hideEditor (false);
+            settle();
+            refresh();
+        };
+        type (insp.pitchValue, "A4 +3");
+        const double typedAbs = model.lastApplied.changes[0].centre;
+        type (insp.pitchValue, "+2");
+        const double typedRel = model.lastApplied.changes[0].centre;
+        type (insp.pitchValue, "-30c");
+        const double typedCents = model.lastApplied.changes[0].centre;
+        type (insp.pitchValue, "a#4+12");
+        const double typedNoSpace = model.lastApplied.changes[0].centre;
+        type (insp.pitchValue, "Bb4 -5");
+        const double typedFlat = model.lastApplied.changes[0].centre;
+        type (insp.vibratoValue, "60");
+        const auto vib = model.lastApplied.changes[0];
+        type (insp.timingValue, "+25");
+        const auto tim = model.lastApplied.changes[0];
+        const auto n0 = shown().notes[0];
+        check ("inspector typing: A4 +3 = 6903, +2 = two semitones up, -30c = 30 cents down, a#4+12 = 7012, Bb4 -5 = 6995, "
+               "vibrato 60 %, 박자 +25 ms from the automatic onset",
+               typedAbs == 6903.0 && typedRel == 7103.0 && typedCents == 7073.0 && typedNoSpace == 7012.0 && typedFlat == 6995.0
+                   && vib.set == prop::vibrato && vib.vibratoPct == 60.0
+                   && tim.set == (prop::onsetOut | prop::endOut) && std::abs (tim.onsetOut - (n0.autoU0 + 0.025)) < 1.0e-9,
+               String (typedAbs, 1) + " / " + String (typedRel, 1) + " / " + String (typedCents, 1) + " / " + String (tim.onsetOut, 4));
+        // drags on a value: previews, then one command
+        const int previews = model.previewCalls, applies = model.applyCalls;
+        insp.pitchStrengthValue.onDrag (-40.0f, false);
+        insp.pitchStrengthValue.onDrag (-50.0f, false);
+        const bool previewed = model.previewCalls == previews + 2 && canvas.isDragging();
+        insp.pitchStrengthValue.onDragEnd();
+        refresh();
+        const auto ps = model.lastApplied.changes[0];
+        check ("inspector drag on 음정 강도 (연동 off): previews while dragging, one command at the end: 70 % - 50 = 20 %",
+               previewed && model.applyCalls == applies + 1 && ps.set == prop::pitchStrength && std::abs (ps.pitchStrength - 0.2) < 1.0e-9,
+               String (ps.pitchStrength, 3));
+        click (insp.linkButton);
+        insp.timingStrengthValue.onDrag (20.0f, false);
+        insp.timingStrengthValue.onDragEnd();
+        refresh();
+        const auto linked = model.lastApplied.changes[0];
+        click (insp.linkButton);
+        check ("inspector 연동 on: a strength drag moves both strengths by the same amount",
+               linked.set == (prop::pitchStrength | prop::timingStrength) && std::abs (linked.pitchStrength - 0.4) < 1.0e-9
+                   && std::abs (linked.timingStrength - 1.0) < 1.0e-9,
+               String (linked.pitchStrength, 3) + " / " + String (linked.timingStrength, 3));
+        click (insp.matchButton);
+        refresh();
+        const auto match = model.lastApplied.changes[0];
+        click (insp.offButton);
+        refresh();
+        const auto offC = model.lastApplied.changes[0];
+        click (insp.vibratoReset);
+        refresh();
+        const auto rowReset = model.lastApplied.changes[0];
+        click (insp.resetButton);
+        refresh();
+        const auto all = model.lastApplied.changes[0];
+        check (ko (u8"inspector buttons: [기준에 맞추기] strengths 100 %, [보정 끄기] 0 %, ↺ of 비브라토 resets only it, "
+                   "[자동으로 되돌리기] every property"),
+               match.set == (prop::pitchStrength | prop::timingStrength) && match.pitchStrength == 1.0 && match.timingStrength == 1.0
+                   && offC.pitchStrength == 0.0 && offC.timingStrength == 0.0 && rowReset.reset == prop::vibrato && rowReset.set == 0
+                   && all.reset == prop::editable);
+        {
+            const auto menu = insp.createResetMenu();
+            int items = 0;
+            for (PopupMenu::MenuItemIterator it (menu); it.next();)
+                items += it.getItem().itemID > 0 ? 1 : 0;
+            insp.resetMenuChosen (6);
+            const auto boundaries = model.lastApplied;
+            insp.resetMenuChosen (10);
+            const auto event = model.lastApplied;
+            insp.resetMenuChosen (11);
+            const auto track = model.lastApplied;
+            refresh();
+            check (ko (u8"inspector menu 종류별로 되돌리기: 6 kinds + 이 이벤트 / 이 트랙; 나눔·합침, event and track resets"),
+                   items == 8 && boundaries.kind == EditCommand::Kind::resetBoundaries && event.kind == EditCommand::Kind::resetEvent
+                       && track.kind == EditCommand::Kind::resetTrack,
+                   String (items) + " items");
+        }
+        // hints of the inspector and the toolbar fit the hint bar
+        bool hintsFit = true;
+        String longHint;
+        Array<Component*> all2;
+        std::function<void (Component&)> walk = [&] (Component& c) { for (auto* ch : c.getChildren()) { all2.add (ch); walk (*ch); } };
+        walk (panel);
+        for (auto* c : all2)
+            if (c->getProperties().contains ("hint") && ! fitsHintBar (view.hintFor (c)))
+            {
+                hintsFit = false;
+                longHint = view.hintFor (c);
+            }
+        check ("every hint of the note editor fits the hint bar at 100 %", hintsFit, longHint);
+    }
+
+    //------------------------------------------------------------------ compare 원본 / 자동 / 최종 (8.6), undo / redo, events
+    {
+        begin (sampleEvent());
+        const char* names[] = { "note_compare_original", "note_compare_auto", "note_compare_final" };
+        bool ok = true;
+        String texts;
+        for (int m = 0; m < 3; ++m)
+        {
+            model.decorate = [m] (EditView& e) { e.automaticPending = m == 1; };
+            model.publish();
+            click (*view.compareChoice.buttons[m]);
+            refresh();
+            ok = ok && model.lastCompareMode == m && view.compareChoice.getSelected() == m;
+            texts << view.statusLabel.getText() << " | ";
+            png (names[m]);
+        }
+        check ("compare buttons send 0 / 1 / 2; the status line says 원본 재생 중 / 자동 보정만 (준비 중) / nothing",
+               ok && texts.contains (ko (u8"원본 재생 중 ·")) && texts.contains (ko (u8"자동 보정만 (준비 중)")),
+               texts);
+        model.decorate = nullptr;
+        model.publish();
+        refresh();
+        const bool startDisabled = ! view.undoButton.isEnabled() && ! view.redoButton.isEnabled();
+        clickNote (5);
+        canvas.keyCommand (KeyPress (KeyPress::upKey));
+        refresh();
+        const bool afterEdit = view.undoButton.isEnabled() && ! view.redoButton.isEnabled()
+                               && view.hintFor (&view.undoButton).contains (ko (u8"음높이"));
+        click (view.undoButton);
+        refresh();
+        const bool afterUndo = ! view.undoButton.isEnabled() && view.redoButton.isEnabled();
+        click (view.redoButton);
+        refresh();
+        check ("undo / redo buttons: disabled with no history, enabled after an edit (the hint names it), redo after undo",
+               startDisabled && afterEdit && afterUndo && view.undoButton.isEnabled() && model.undoCalls > 0 && model.redoCalls > 0);
+        // events: 이전 / 다음
+        click (panel.prevButton);
+        click (panel.nextButton);
+        const bool steps = model.stepCalls >= 2 && model.lastStep == 1 && panel.eventLabel.getText() == "2/5";
+        auto first = sampleEvent();
+        first.index = 0;
+        begin (first);
+        const bool firstDisabled = ! panel.prevButton.isEnabled() && panel.nextButton.isEnabled() && panel.eventLabel.getText() == "1/5";
+        check ("이전 / 다음: send -1 / +1, the event's place shows (2/5), 이전 disabled on the first event", steps && firstDisabled,
+               panel.eventLabel.getText());
+    }
+
+    }   // editing
+
+    //------------------------------------------------------------------ states and messages (8.7), each at 8 sizes
+    if (states)
+    {
+    struct Scene
+    {
+        const char* png;
+        std::function<void (FakeEvent&)> event;
+        std::function<void (EditView&)> view;
+        const char* banner;
+        bool editable;
+        std::function<void (ViewState&)> tracks;        // the track rows as the model would show them in that state
+    };
+    const Scene scenes[] = {
+        { "note_gated", [] (FakeEvent& e) { e.takeState = TakeState::referenceMismatch; }, nullptr,
+          u8"기준과 맞지 않아 자동 보정 안 함 · 수동 편집만 적용", true,
+          [] (ViewState& s) { s.tracks[1].gatedRegions = 1; s.tracks[1].doneRegions = 1; s.tracks[1].takeState = TakeState::referenceMismatch;
+                              s.tracks[1].matchedShare = 0.31f; } },
+        { "note_manual_only", [] (FakeEvent& e) { e.noReference = true; }, nullptr, u8"기준 없음 · 수동 편집만", true },
+        { "note_shared", nullptr, [] (EditView& v) { v.shared = true; }, u8"공유 이벤트: 편집이 복사본에도 적용됩니다", true },
+        { "note_orphans", [] (FakeEvent& e)
+          {
+              e.orphans = { { 1.02, 1.30, 7071.0f, prop::centre }, { 2.40, 2.66, 7380.0f, prop::onsetOut | prop::endOut },
+                            { 4.95, 5.20, 7090.0f, prop::gain | prop::formant | prop::transitionIn | prop::attack | prop::detail } };
+          }, nullptr, u8"편집 3개를 이 이벤트의 음에 다시 붙이지 못했습니다", true },
+        { "note_apply_failed", nullptr, [] (EditView& v) { v.applyFailed = true; }, u8"편집 반영 실패 · 다시 시도 중", true },
+        { "note_unreadable", nullptr, [] (EditView& v) { v.editsUnreadable = true; }, u8"편집 기록을 읽지 못했습니다", true },
+        { "note_lost", nullptr, [] (EditView& v) { v.headLostSeconds = 0.12f; }, u8"앞 0.12초 잘림", true },
+        { "note_readonly", [] (FakeEvent& e) { e.mode = EditMode::readOnly; }, nullptr, u8"읽기 전용", false },
+        { "note_reference", [] (FakeEvent& e) { e.mode = EditMode::reference; e.rec.clear(); e.pins.clear(); }, nullptr,
+          u8"기준 트랙은 편집하지 않습니다", false },
+        { "note_analysing", [] (FakeEvent& e) { e.mode = EditMode::analysing; e.rec.clear(); e.pins.clear(); e.ghosts.clear(); },
+          [] (EditView& v) { v.progress = 0.42f; }, u8"분석 중 42%", false,
+          [] (ViewState& s) { s.tracks[1].state = TrackState::analysing; s.tracks[1].progress = 0.42f; } },
+        { "note_waiting", [] (FakeEvent& e) { e.mode = EditMode::analysing; e.rec.clear(); e.pins.clear(); e.ghosts.clear(); },
+          [] (EditView& v) { v.message = ko (u8"오디오 대기 중"); }, u8"오디오 대기 중 — 분석이 끝나면", false,
+          [] (ViewState& s) { s.tracks[1].state = TrackState::waiting; } },
+        { "note_error", [] (FakeEvent& e) { e.mode = EditMode::unavailable; e.rec.clear(); e.pins.clear(); e.ghosts.clear(); },
+          [] (EditView& v) { v.message = ko (u8"오류 — 오디오를 읽지 못해 편집할 수 없습니다"); }, u8"오디오를 읽지 못해", false,
+          [] (ViewState& s) { s.tracks[1].state = TrackState::readError; } },
+        { "note_empty", [] (FakeEvent& e) { e.rec.clear(); e.pins.clear(); }, nullptr, nullptr, true } };
+    const auto plainTracks = sampleState().tracks;
+    for (const auto& sc : scenes)
+    {
+        auto e = sampleEvent();
+        if (sc.event)
+            sc.event (e);
+        auto setup = [&]
+        {
+            model.decorate = sc.view;
+            model.state.tracks = plainTracks;
+            model.state.selectedTrack = String (sc.png) == "note_reference" ? 0 : 1;
+            model.startEditing (e);
+            if (sc.tracks)
+                sc.tracks (model.state);
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            refresh();
+            canvas.fitEvent();
+            if (! e.rec.empty())
+                clickNote (2);
+            refresh();
+        };
+        setup();
+        (void) snapshot (frame);
+        const auto bannerText = panel.bannerLabel.isVisible() ? panel.bannerLabel.getText() : String();
+        const String want = sc.banner != nullptr ? ko (sc.banner) : String();
+        const bool bannerOk = want.isEmpty() ? bannerText.isEmpty() : bannerText.contains (want);
+        const auto bannerHint = view.hintFor (&panel.bannerLabel);
+        // an edit attempt: allowed where editable, refused with the reason elsewhere
+        const int applies = model.applyCalls;
+        if (! e.rec.empty())
+        {
+            canvas.setTool (EditTool::select);
+            const auto c = canvas.noteBox (2).getCentre();
+            gesture (c, c - Point<float> (0.0f, 40.0f), none);
+            refresh();
+        }
+        const bool edited = model.applyCalls > applies;
+        const bool editOk = e.rec.empty() || (sc.editable ? edited : ! edited && canvas.getFeedback().isNotEmpty());
+        const auto& st = canvas.lastPaint();
+        String extra;
+        bool extraOk = true;
+        const String name (sc.png);
+        if (name == "note_gated")
+            extraOk = insp.gatedNote.isVisible() && st.ghosts == 8;
+        else if (name == "note_manual_only")
+            extraOk = st.ghosts == 0 && insp.gatedNote.isVisible();
+        else if (name == "note_orphans")
+        {
+            const auto menu = panel.createOrphanMenu();
+            int items = 0;
+            String lastEdit;
+            for (PopupMenu::MenuItemIterator it (menu); it.next();)
+            {
+                items += it.getItem().itemID != 0 ? 1 : 0;
+                if (it.getItem().itemID >= 100)
+                    lastEdit = it.getItem().text;
+            }
+            panel.orphanMenuChosen (1);
+            extraOk = panel.bannerButton.isVisible() && items == 4 && model.lastApplied.kind == EditCommand::Kind::clearOrphans
+                      && lastEdit.endsWith (ko (u8": 볼륨, 포먼트, 전환 속도, 어택, 디테일"));
+            extra = String (items) + " menu items, " + lastEdit;
+        }
+        else if (name == "note_readonly" || name == "note_analysing" || name == "note_waiting" || name == "note_error" || name == "note_reference")
+        {
+            extraOk = ! panel.toolButtons[(int) EditTool::pitch]->isEnabled() && panel.toolButtons[(int) EditTool::select]->isEnabled();
+            if (name == "note_reference")
+                extraOk = extraOk && st.ghosts == 8 && st.notes == 0;
+            if (name == "note_analysing" || name == "note_error")
+                extraOk = extraOk && st.emptyText;
+        }
+        else if (name == "note_empty")
+            extraOk = st.emptyText && st.notes == 0;
+        check (String (sc.png) + ": the banner says \"" + want + "\"" + (want.isNotEmpty() ? ", its hint explains it and fits" : String())
+                   + (sc.editable ? ", edits still apply" : ", edits are refused with the reason"),
+               bannerOk && editOk && extraOk && (want.isEmpty() || (bannerHint != MainView::defaultHint() && fitsHintBar (bannerHint))),
+               bannerText + " | " + bannerHint + " | " + extra);
+        // the state's own PNG with the edit undone (a clean picture of the state), checked as pictured
+        setup();
+        png (sc.png);
+        checkLayoutNow (String (sc.png) + " (as pictured)");
+        checkSizes (sc.png);
+    }
+    model.decorate = nullptr;
+    model.state.tracks = plainTracks;
+    model.state.selectedTrack = 1;
+
+    //------------------------------------------------------------------ the compact layout (height < 440)
+    {
+        model.startEditing (sampleEvent());
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1000, 380 } })
+        {
+            applySize (w, h, 1.0f);
+            refresh();
+            clickNote (4);
+            refresh();
+            const auto hint = view.hintFor (&canvas);
+            check ("compact " + String (w) + "x" + String (h) + ": toolbar in one row, the snap choice as a menu, the inspector hidden "
+                   "(the selection's values in the hint bar, fitting), the knob row as before",
+                   panel.isCompact() && ! panel.inspectorView.isVisible() && panel.snapMenuButton.isVisible() && ! panel.snapChoice.isVisible()
+                       && panel.toolButtons[0]->getY() == panel.prevButton.getY() && view.timingKnob.isVisible() && ! view.maxShiftKnob.isVisible()
+                       && hint.contains ("140 %") && fitsHintBar (hint) && canvas.getHeight() >= 60,
+                   hint + " | note view " + String (canvas.getHeight()) + " px");
+            checkLayoutNow ("compact " + String (w) + "x" + String (h));
+            if (w == kMinWidth)
+                png ("note_compact");
+        }
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+    }
+
+    //------------------------------------------------------------------ folding: the track list widens, the inspector hides
+    {
+        begin (sampleEvent());
+        clickNote (2);
+        click (view.trackList.foldButton);
+        click (panel.inspectorFold);
+        refresh();
+        const bool wide = ! view.trackList.isNarrow() && view.trackList.rows[1]->refButton.isVisible() && ! panel.inspectorView.isVisible();
+        png ("note_folds");
+        checkLayoutNow ("track list wide, inspector hidden");
+        checkSizes ("track list wide, inspector hidden");
+        click (view.trackList.foldButton);
+        click (panel.inspectorFold);
+        refresh();
+        check ("folds: « widens the track list (role buttons back), » hides the inspector; both back again",
+               wide && view.trackList.isNarrow() && ! view.trackList.rows[1]->refButton.isVisible() && panel.inspectorView.isVisible());
+    }
+
+    //------------------------------------------------------------------ the editor closed: the curve view as before
+    {
+        begin (sampleEvent());
+        click (panel.closeButton);
+        refresh();
+        const bool classic = ! view.showsNoteEditor() && ! panel.isVisible() && view.curveView.isVisible() && view.compareButton.isVisible()
+                             && ! view.compareChoice.isVisible() && view.openEditorButton.isVisible() && ! view.trackList.isNarrow()
+                             && view.trackList.rows[1]->refButton.isVisible() && ! view.trackList.foldButton.isVisible();
+        png ("note_closed");
+        checkLayoutNow ("editor closed");
+        click (view.openEditorButton);
+        refresh();
+        check ("× closes the note editor: the track list and curve view come back as before, with [음 편집] to reopen it",
+               classic && view.showsNoteEditor() && panel.isVisible());
+        model.stopEditing();
+        refresh();
+        check ("no event selected: the classic layout, no [음 편집] button",
+               ! view.showsNoteEditor() && view.curveView.isVisible() && ! view.openEditorButton.isVisible());
+    }
+
+    //------------------------------------------------------------------ 300 notes on screen: paint time (10.2: 8 ms)
+    {
+        FakeEvent big;
+        big.id = 99;                        // another event: the view fits it
+        big.length = 60.0;
+        for (int i = 0; i < 300; ++i)
+        {
+            const double t = 0.1 + 0.2 * i;
+            big.rec.push_back ({ t, t + 0.15, 0.0, 0.0, (float) (6000 + 100 * ((i * 7) % 15)), false, -1 });
+            big.ghosts.push_back ({ t, t + 0.16, (float) (6000 + 100 * ((i * 7) % 15)) });
+        }
+        for (size_t i = 0; i < big.rec.size(); ++i)
+            big.rec[i].ghost = (int) i;
+        big.pins.resize (big.rec.size());
+        begin (big);
+        double worst = 0.0;
+        for (int k = 0; k < 5; ++k)
+        {
+            (void) snapshot (frame);
+            worst = jmax (worst, canvas.lastPaint().ms);
+        }
+        check ("300 notes and 300 ghosts visible at 1040 x 640: all drawn; paint time (budget 8 ms, DESIGN_edit 10.2)",
+               canvas.lastPaint().notes == 300 && canvas.lastPaint().ghosts == 300 && worst < 8.0,
+               String (canvas.lastPaint().notes) + " notes, " + String (canvas.lastPaint().ghosts) + " ghosts, worst of 5: "
+                   + String (worst, 2) + " ms");
+        model.stopEditing();
+        refresh();
+    }
+
+    //================================================================== phase E2: the glue's pure parts, the refinements
+    say ("note editor, phase E2 (glue and refinements)");
+    model.decorate = nullptr;
+    model.state = sampleState();
+    model.state.params.pitchAmount = 0.7;
+    model.state.params.timingAmount = 0.8;
+    model.state.params.link = false;
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    //------------------------------------------------------------------ the free-room mapping (ui::setNoteRoom)
+    {
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-12; };
+        EditNote n;
+        n.u0 = 2.0;
+        n.u1 = 2.5;
+        const bool blank = ! hasNoteRoom (n) && ! hasEdgeRoom (n);
+        NoteRoom r;
+        r.onset = 2.0;
+        r.end = 2.5;
+        r.ownEarliest = 1.9;
+        r.ownLatest = 2.05;
+        r.releasedEarliest = 1.7;
+        r.releasedLatest = 2.2;
+        r.hasPrevious = r.hasNext = true;
+        r.nextPinned = true;
+        r.earliestWhy = RoomKind::neighbourFull;
+        r.latestWhy = RoomKind::neighbourPinned;
+        r.onsetEarliest = 1.75;
+        r.onsetEarliestWhy = RoomKind::neighbourFull;
+        r.onsetLatest = 2.2;
+        r.onsetLatestWhy = RoomKind::stretch;
+        r.endEarliest = 2.3;
+        r.endEarliestWhy = RoomKind::neighbourFull;
+        r.endLatest = 2.6;
+        r.endLatestWhy = RoomKind::neighbourPinned;
+        setNoteRoom (n, r);
+        const bool whole = near (n.onsetFree, 1.9) && near (n.onsetMin, 1.7) && near (n.endFree, 2.55) && near (n.endMax, 2.7)
+                           && n.onsetMinWhy == RoomLimit::neighbourFull && n.endMaxWhy == RoomLimit::neighbourPinned;
+        const bool trailing = n.onsetMax == 1.0e9 && n.onsetMaxWhy == RoomLimit::none
+                              && near (n.endMin, 2.3) && n.endMinWhy == RoomLimit::neighbourFull;
+        const bool edges = near (n.frontMin, 1.75) && near (n.frontMax, 2.2) && near (n.backMin, 2.3) && near (n.backMax, 2.6)
+                           && n.frontMinWhy == RoomLimit::neighbourFull && n.frontMaxWhy == RoomLimit::stretch
+                           && n.backMinWhy == RoomLimit::neighbourFull && n.backMaxWhy == RoomLimit::neighbourPinned;
+        check ("free-room mapping (NoteRoom -> EditNote): onsetFree / onsetMin = own / released earliest, endFree / endMax = own / "
+               "released latest + the length, why from the engine; a block's trailing sides from the stretch limits where a "
+               "neighbour ends them (not where the note's own stretch does); the stretch limits (front / back) as they are",
+               blank && whole && trailing && edges && hasNoteRoom (n) && hasEdgeRoom (n),
+               String (n.onsetMin, 3) + " " + String (n.onsetFree, 3) + " " + String (n.endFree, 3) + " " + String (n.endMax, 3) + " | "
+                   + String (n.onsetMax) + " " + String (n.endMin, 3));
+        // values out of order are ordered around the note, NaN is no limit, no neighbour is RoomLimit::none
+        EditNote m;
+        m.u0 = 1.0;
+        m.u1 = 1.4;
+        NoteRoom q;
+        q.onset = 1.0;
+        q.end = 1.4;
+        q.ownEarliest = 1.05;                           // after the onset
+        q.releasedEarliest = 1.02;
+        q.ownLatest = std::numeric_limits<double>::quiet_NaN();
+        q.releasedLatest = 0.0;
+        q.onsetEarliest = std::numeric_limits<double>::quiet_NaN();
+        q.onsetLatest = 0.5;                            // before the onset
+        q.onsetLatestWhy = RoomKind::neighbourPinned;
+        q.endEarliest = 2.0;                            // after the end
+        q.endLatest = std::numeric_limits<double>::infinity();
+        setNoteRoom (m, q);
+        const double inf = std::numeric_limits<double>::infinity();
+        check ("free-room mapping: limits on the wrong side of the note are clamped to it, NaN means no limit, an edge "
+               "without a neighbour says none",
+               m.onsetFree == 1.0 && m.onsetMin == 1.0 && m.endFree == inf && m.endMax == inf && m.onsetMax == 1.0
+                   && m.onsetMaxWhy == RoomLimit::neighbourPinned && m.endMin == 1.4 && m.frontMin == -inf && m.backMin == 1.4
+                   && m.backMax == inf && m.onsetMinWhy == RoomLimit::none && m.endMaxWhy == RoomLimit::none && hasNoteRoom (m),
+               String (m.onsetFree) + " " + String (m.onsetMin) + " " + String (m.onsetMax) + " " + String (m.endMin));
+    }
+
+    //------------------------------------------------------------------ the free room asked on request (long takes)
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::time);
+        const int k = 8;                                // the ad-lib note: a gap before it, the previous note unedited
+        const auto filled = shown().notes[k];
+        const auto from = canvas.noteBox (k).getCentre();
+        const double fullRoom = filled.u0 - filled.onsetMin;
+        const auto far = from - Point<float> ((float) ((fullRoom + 0.25) * canvas.pixelsPerSecond()), 0.0f);
+        int asks = canvas.roomRequests();
+        gesture (from, far, alt);
+        refresh();
+        const double withRoom = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].onsetOut;
+        const bool noAsk = canvas.roomRequests() == asks;
+        // the same event without the rooms (EditView leaves them out on long takes)
+        model.decorate = FakeModel::dropRooms;
+        begin (sampleEvent());
+        canvas.setTool (EditTool::time);
+        const bool dropped = ! hasNoteRoom (shown().notes[k]);
+        asks = canvas.roomRequests();
+        const int calls = model.roomCalls;
+        canvas.beginGesture (from, alt);
+        for (int s = 1; s <= 8; ++s)
+            canvas.dragGesture (from + (far - from) * ((float) s / 8.0f), alt);
+        const auto hint = canvas.getFeedback();
+        const int asked = canvas.roomRequests() - asks;
+        canvas.endGesture (far, alt);
+        refresh();
+        const double onRequest = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].onsetOut;
+        check ("free room on request: an event without the notes' room (a long take) has the dragged note's room asked once per "
+               "drag (EditorActions::noteRoom), and the drag clamps exactly as with the room in the event (not asked then)",
+               noAsk && dropped && asked == 1 && model.roomCalls == calls + 1 && onRequest == withRoom && hint.contains (ko (u8"줄이거나")),
+               String (asked) + " asked, " + String (withRoom, 4) + " / " + String (onRequest, 4) + ", " + hint);
+        // what is asked: the ends of each run of consecutive notes, once per state of the event
+        canvas.setSelection ({ 2, 3, 4, 7 });
+        asks = canvas.roomRequests();
+        canvas.prepareRooms (canvas.getSelection());
+        const int runEnds = canvas.roomRequests() - asks;
+        canvas.prepareRooms (canvas.getSelection());
+        const bool kept = canvas.roomRequests() - asks == runEnds;
+        // keys: the arrow asks too (and clamps with the answer)
+        clickNote (k);
+        asks = canvas.roomRequests();
+        canvas.keyCommand (KeyPress (KeyPress::leftKey));
+        const bool keyAsked = canvas.roomRequests() > asks;
+        refresh();
+        // many runs at once: at most kMaxRoomRequests asked (each costs the model a few ms)
+        FakeEvent many;
+        many.id = 77;
+        many.length = 30.0;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double t = 0.1 + 0.45 * i;
+            many.rec.push_back ({ t, t + 0.3, 0.0, 0.0, (float) (6000 + 100 * (i % 12)), false, -1 });
+        }
+        many.pins.resize (many.rec.size());
+        begin (many);
+        std::vector<int> every;
+        for (int i = 0; i < 60; i += 2)
+            every.push_back (i);
+        asks = canvas.roomRequests();
+        canvas.prepareRooms (every);
+        const int capped = canvas.roomRequests() - asks;
+        check ("free room on request: the first and last note of each run are asked (2..4 and 7: 3 notes), kept until the "
+               "event changes; the arrow keys ask before they move; 30 single notes at once: " + String (NoteEditorView::kMaxRoomRequests)
+                   + " asked (the limit)",
+               runEnds == 3 && kept && keyAsked && capped == NoteEditorView::kMaxRoomRequests,
+               String (runEnds) + " asked, " + String (capped) + " of 30");
+        // a model that does not know the room: the editor's own limits only (+-1 s from the automatic onset)
+        model.roomsKnown = false;
+        begin (sampleEvent());
+        canvas.setTool (EditTool::time);
+        const auto n8 = shown().notes[k];
+        const auto farther = from - Point<float> ((float) (1.6 * canvas.pixelsPerSecond()), 0.0f);
+        gesture (from, farther, alt, false);
+        const auto secondHint = canvas.getFeedback();
+        canvas.endGesture (farther, alt);
+        refresh();
+        check ("free room unknown (the model answers false): the drag is clamped by the editor's own +-1 s rule only, the hint "
+               "says so",
+               ! model.lastApplied.changes.empty() && std::abs (model.lastApplied.changes[0].onsetOut - (n8.autoU0 - 1.0)) < 1.0e-9
+                   && secondHint.contains (ko (u8"1초")),
+               secondHint);
+        model.roomsKnown = true;
+        // the engine's stretch limits replace the editor's own 0.5 - 2 x where the event has them
+        model.decorate = [] (EditView& v)
+        {
+            auto& e8 = v.notes[8];
+            e8.frontMin = e8.u1 - 2.5 * (e8.t1 - e8.t0);    // looser than the editor's own 2 x
+            e8.frontMax = e8.u0 + 0.05;
+            e8.backMin = e8.u1 - 0.05;
+            e8.backMax = e8.u0 + 1.2 * (e8.t1 - e8.t0);     // tighter
+            e8.frontMinWhy = e8.backMaxWhy = RoomLimit::stretch;
+            e8.frontMaxWhy = e8.backMinWhy = RoomLimit::neighbourFull;
+        };
+        begin (sampleEvent());
+        canvas.setTool (EditTool::select);
+        const auto e8 = shown().notes[8];
+        const auto box = canvas.noteBox (8);
+        gesture ({ box.getX() + 2.0f, box.getCentreY() }, { box.getX() - 260.0f, box.getCentreY() }, alt, false);
+        const auto frontHint = canvas.getFeedback();
+        canvas.endGesture ({ box.getX() - 260.0f, box.getCentreY() }, alt);
+        refresh();
+        const double frontTo = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].onsetOut;
+        begin (sampleEvent());
+        const auto box2 = canvas.noteBox (8);
+        gesture ({ box2.getRight() - 2.0f, box2.getCentreY() }, { box2.getRight() + 260.0f, box2.getCentreY() }, alt, false);
+        const auto backHint = canvas.getFeedback();
+        canvas.endGesture ({ box2.getRight() + 260.0f, box2.getCentreY() }, alt);
+        refresh();
+        const double backTo = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].endOut;
+        check ("stretch limits from the engine (front / back): the front edge stops at the engine's limit (past the editor's own "
+               "2 x), the back edge at its tighter one; the hint names the note's own stretch",
+               std::abs (frontTo - jmax (e8.frontMin, e8.autoU0 - 1.0)) < 1.0e-9 && std::abs (backTo - e8.backMax) < 1.0e-9
+                   && frontHint.contains ("0.5") && backHint.contains ("0.5"),
+               String (frontTo, 4) + " / " + String (backTo, 4) + " | " + frontHint);
+        model.decorate = nullptr;
+    }
+
+    //------------------------------------------------------------------ serials: a drag's commit ends its preview, drops
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        const auto c = canvas.noteBox (5).getCentre();
+        model.previewSerials.clear();
+        gesture (c, c - Point<float> (0.0f, 2.2f * canvas.laneHeight()), alt);
+        refresh();
+        const auto previewsSent = model.previewSerials;
+        const uint32_t committed = model.lastApplied.serial;
+        bool rising = ! previewsSent.empty();
+        for (size_t i = 1; i < previewsSent.size(); ++i)
+            rising = rising && previewsSent[i] > previewsSent[i - 1];
+        // back where it started: the drop has a serial of its own, newer than the preview it drops
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c - Point<float> (0.0f, 60.0f), alt);
+        const uint32_t moved = model.lastPreview.serial;
+        canvas.dragGesture (c, alt);
+        const bool dropNewer = model.lastPreview.kind == EditCommand::Kind::none && model.lastPreview.serial > moved;
+        canvas.endGesture (c, alt);
+        // Esc: the same
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c - Point<float> (0.0f, 60.0f), alt);
+        const uint32_t moved2 = model.lastPreview.serial;
+        canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        const bool escNewer = model.lastPreview.kind == EditCommand::Kind::none && model.lastPreview.serial > moved2;
+        refresh();
+        // a command without a preview (a key) gets a new serial
+        clickNote (5);
+        canvas.keyCommand (KeyPress (KeyPress::upKey));
+        const bool keyNew = model.lastApplied.serial > moved2;
+        refresh();
+        canvas.setTool (EditTool::select);
+        check ("serials: previews rise, the commit of a drag carries its newest preview's serial (the model ends that preview "
+               "with it), a drop (drag back to its start, Esc) gets a newer serial than the preview it drops, a key its own",
+               rising && committed == previewsSent.back() && committed != 0 && dropNewer && escNewer && keyNew,
+               String ((int) previewsSent.size()) + " previews, last " + String ((int) (previewsSent.empty() ? 0 : previewsSent.back()))
+                   + ", committed " + String ((int) committed));
+    }
+
+    //------------------------------------------------------------------ the adapter's preview throttle (100 ms)
+    {
+        PreviewThrottle t (100.0);
+        EditCommand a, b, c, drop;
+        a.kind = b.kind = c.kind = EditCommand::Kind::notes;
+        a.serial = 1;
+        b.serial = 2;
+        c.serial = 3;
+        drop.serial = 4;
+        EditCommand out;
+        const bool first = t.offer (a, 0.0);
+        const bool early = ! t.offer (b, 30.0) && ! t.offer (c, 60.0);
+        const bool notYet = ! t.due (80.0, out) && std::abs (t.wait (80.0) - 20.0) < 1.0e-9;
+        const bool newest = t.due (100.0, out) && out.serial == 3 && ! t.hasWaiting();
+        const bool spaced = ! t.offer (b, 150.0) && std::abs (t.wait (150.0) - 50.0) < 1.0e-9;
+        const bool dropNow = t.offer (drop, 160.0) && ! t.hasWaiting() && ! t.due (300.0, out);
+        const bool afterDrop = ! t.offer (a, 170.0);
+        EditCommand taken;
+        const bool takeNow = t.take (taken) && taken.serial == 1 && ! t.hasWaiting() && ! t.take (taken);
+        t.offer (c, 180.0);
+        t.clear();                                      // a commit
+        const bool commitClears = ! t.hasWaiting() && ! t.due (400.0, out) && t.wait (400.0) < 0.0;
+        const bool later = t.offer (b, 400.0);
+        check ("preview throttle (the adapter sends the controller at most one preview per 100 ms): the first goes at once, "
+               "the next ones within 100 ms wait and the newest of them goes when its time comes; a drop goes at once and "
+               "discards the waiting one, as a commit does; a commit can take the waiting one first (to send it before itself)",
+               first && early && notYet && newest && spaced && dropNow && afterDrop && takeNow && commitClears && later);
+    }
+
+    //------------------------------------------------------------------ the model's answer to a commit
+    {
+        begin (sampleEvent());
+        model.readOnlyModel = true;                     // it takes nothing: no newer revision comes
+        canvas.setTool (EditTool::pitch);
+        const auto c = canvas.noteBox (5).getCentre();
+        gesture (c, c - Point<float> (0.0f, 2.2f * canvas.laneHeight()), alt);
+        refresh();
+        const bool waiting = canvas.shownEdit() != model.state.edit.get();
+        canvas.commitAnswered (EditAnswer::applied);
+        refresh();
+        const bool stillWaiting = canvas.shownEdit() != model.state.edit.get();
+        canvas.commitAnswered (EditAnswer::refused);
+        const auto said = canvas.getFeedback();
+        const bool dropped = canvas.shownEdit() == model.state.edit.get() && said.contains (ko (u8"반영하지")) && fitsHintBar (said);
+        model.readOnlyModel = false;
+        canvas.setTool (EditTool::select);
+        check ("commit answer: the local preview stays until the model's next revision (accepted: also past 1.5 s); refused, it "
+               "is dropped at once and the hint says so",
+               waiting && stillWaiting && dropped, said);
+    }
+
+    //------------------------------------------------------------------ auto-scroll while dragging past an edge
+    {
+        double now = 1000.0;
+        canvas.clock = [&now] { return now; };
+        auto step = [&] (Point<float> p, ModifierKeys m) { now += 40.0; canvas.dragGesture (p, m); };
+        // pitch: past the top edge the view scrolls up; the note keeps following the pointer
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        const int k = 4;                                // E5, the highest note
+        const double c0 = shown().notes[k].centre;
+        const auto from = canvas.noteBox (k).getCentre();
+        auto plot = canvas.plotArea();
+        const double top0 = canvas.topCents(), startC = canvas.centsForY (from.y);
+        const Point<float> past (from.x, plot.getY() - 10.0f), inside (from.x, plot.getY() + 6.0f);
+        canvas.beginGesture (from, none);
+        for (int s = 1; s <= 4; ++s)
+            step (from + (past - from) * ((float) s / 4.0f), none);
+        float scrolledUp = 0.0f;
+        for (int s = 0; s < 2; ++s)
+        {
+            step (past, none);
+            scrolledUp += -canvas.lastAutoScroll().y;
+        }
+        const double topPast = canvas.topCents();
+        for (int s = 0; s < 2; ++s)
+            step (inside, none);                        // back inside the edge's margin: it keeps scrolling (slower)
+        const bool insideScrolls = canvas.topCents() > topPast;
+        const double topNow = canvas.topCents();
+        const Point<float> settled (from.x, plot.getY() + 24.0f);  // out of the margin: it stops, the note shows whole
+        step (settled, none);
+        const bool stops = canvas.topCents() == topNow;
+        refresh();
+        png ("note_autoscroll", true);
+        checkLayoutNow ("note_autoscroll (as pictured)");
+        const double topAtRelease = canvas.topCents(), underPointer = canvas.centsForY (settled.y);
+        canvas.endGesture (settled, none);
+        const bool releaseStill = canvas.topCents() == topAtRelease;
+        refresh();
+        const double applied = model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        const double expected = 100.0 * roundToInt ((c0 + (underPointer - startC)) / 100.0);
+        check ("auto-scroll, pitch: dragged past the top edge the view scrolls up (time-based steps), also inside the edge's "
+               "margin, and stops out of it; the release does not scroll; the note lands where the pointer is (whole semitones)",
+               topNow > top0 + 300.0 && scrolledUp > 20.0f && insideScrolls && stops && releaseStill && std::abs (applied - expected) < 1.0e-6
+                   && applied > c0 + 300.0 && applied < shown().notes[k].originalCentre + 1200.0,
+               "top " + String (top0, 0) + " -> " + String (topNow, 0) + " cents, applied " + String (applied, 1) + " (pointer "
+                   + String (expected, 1) + ")");
+        // at a limit (an octave above the recording) the view stops scrolling: nothing more there is reachable
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        plot = canvas.plotArea();
+        const auto f4 = canvas.noteBox (k).getCentre();
+        const Point<float> high (f4.x, plot.getY() - 40.0f);
+        canvas.beginGesture (f4, alt);
+        for (int s = 1; s <= 4; ++s)
+            step (f4 + (high - f4) * ((float) s / 4.0f), alt);
+        double lastTop = canvas.topCents();
+        int still = 0, steps = 0;
+        for (; steps < 60 && still < 2; ++steps)
+        {
+            step (high, alt);
+            still = canvas.topCents() == lastTop ? still + 1 : 0;
+            lastTop = canvas.topCents();
+        }
+        const bool limitStops = still >= 2 && canvas.wasClamped() && steps < 60;
+        canvas.cancelGesture();
+        // a protected area drawn past the right edge: the view scrolls later, the area's end follows the pointer
+        begin (sampleEvent());
+        canvas.zoomTime (2.0, canvas.plotArea().getCentreX());
+        canvas.setTool (EditTool::protect);
+        plot = canvas.plotArea();
+        const double view0 = canvas.viewStart(), rightEdge0 = canvas.timeForX (plot.getRight());
+        const Point<float> areaFrom (plot.getCentreX(), plot.getY() + 40.0f), right (plot.getRight() + 24.0f, plot.getY() + 40.0f);
+        canvas.beginGesture (areaFrom, none);
+        for (int s = 1; s <= 4; ++s)
+            step (areaFrom + (right - areaFrom) * ((float) s / 4.0f), none);
+        for (int s = 0; s < 8; ++s)
+            step (right, none);
+        const double viewNow = canvas.viewStart(), pointerU = canvas.timeForX (right.x);
+        canvas.endGesture (right, none);
+        refresh();
+        const auto& areaCmd = model.lastApplied;
+        const bool timeOk = viewNow > view0 + 0.2 && areaCmd.kind == EditCommand::Kind::protect && areaCmd.u1 > rightEdge0 + 0.2
+                            && std::abs (areaCmd.u1 - jmin (shown().length, pointerU)) < 1.0e-6;
+        // drift: a value drag, never a scroll
+        begin (sampleEvent());
+        canvas.setTool (EditTool::drift);
+        const double top1 = canvas.topCents();
+        const auto f2 = canvas.noteBox (2).getCentre();
+        canvas.beginGesture (f2, none);
+        for (int s = 1; s <= 10; ++s)
+            step ({ f2.x, canvas.plotArea().getY() - 40.0f }, none);
+        const bool driftStill = canvas.topCents() == top1;
+        canvas.cancelGesture();
+        // the rubber band past the bottom edge: scrolls down
+        begin (sampleEvent());
+        canvas.setTool (EditTool::select);
+        plot = canvas.plotArea();
+        const double top2 = canvas.topCents();
+        const Point<float> bandFrom (canvas.xForTime (1.5), plot.getY() + 30.0f), bandTo (canvas.xForTime (3.2), plot.getBottom() + 30.0f);
+        canvas.beginGesture (bandFrom, none);
+        for (int s = 1; s <= 10; ++s)
+            step (bandFrom + (bandTo - bandFrom) * jmin (1.0f, (float) s / 4.0f), none);
+        const bool bandScrolled = canvas.topCents() < top2;
+        canvas.endGesture (bandTo, none);
+        // a drag that begins inside an edge's margin scrolls only past the edge itself
+        begin (sampleEvent());
+        canvas.zoomTime (2.0, canvas.plotArea().getCentreX());
+        canvas.setTool (EditTool::time);
+        plot = canvas.plotArea();
+        const auto f6 = canvas.noteBox (6).getCentre();
+        canvas.scrollTime ((double) (f6.x - (plot.getRight() - 8.0f)) / canvas.pixelsPerSecond());
+        const auto g6 = canvas.noteBox (6).getCentre();
+        const double view1 = canvas.viewStart();
+        canvas.beginGesture (g6, alt);
+        step (g6 + Point<float> (5.0f, 0.0f), alt);
+        step (g6 + Point<float> (6.0f, 0.0f), alt);
+        step (g6 + Point<float> (6.5f, 0.0f), alt);
+        const bool marginStill = canvas.viewStart() == view1 && g6.x > plot.getRight() - NoteEditorView::kAutoScrollEdge
+                                 && g6.x < plot.getRight();
+        step (g6 + Point<float> (40.0f, 0.0f), alt);
+        step (g6 + Point<float> (40.0f, 0.0f), alt);
+        const bool pastEdge = canvas.viewStart() > view1;
+        canvas.cancelGesture();
+        canvas.clock = [] { return Time::getMillisecondCounterHiRes(); };
+        canvas.setTool (EditTool::select);
+        check ("auto-scroll, other drags: a pitch drag held at its limit (+1200 cents) stops scrolling; a protected area drawn "
+               "past the right edge scrolls later (its end follows the pointer); a drift drag never scrolls; the rubber band "
+               "scrolls; a time drag that begins inside an edge's margin scrolls only once it passes the edge itself",
+               limitStops && timeOk && driftStill && bandScrolled && marginStill && pastEdge,
+               String (viewNow - view0, 3) + " s later, drift still " + String ((int) driftStill) + ", band "
+                   + String ((int) bandScrolled) + ", margin " + String ((int) marginStill) + " / " + String ((int) pastEdge)
+                   + ", limit " + String ((int) limitStops) + " after " + String (steps) + " steps");
+    }
+
+    //------------------------------------------------------------------ mouse cursors per tool
+    {
+        auto withArea = sampleEvent();
+        withArea.areas = { { 4.80, 5.30, 4.80, 5.30 } };
+        begin (withArea);
+        using MC = MouseCursor;
+        auto is = [&] (Point<float> p, MC::StandardCursorType t) { return canvas.cursorAt (p) == MC (t); };
+        const auto b2 = canvas.noteBox (2);
+        const Point<float> body = b2.getCentre(), edge (b2.getX() + 2.0f, b2.getCentreY());
+        const auto plot = canvas.plotArea();
+        const Point<float> emptySpot (plot.getX() + 4.0f, plot.getY() + 4.0f);
+        const auto b0 = canvas.noteBox (0), b1 = canvas.noteBox (1);
+        const Point<float> sep (b0.getRight(), 0.5f * (b0.getCentreY() + b1.getCentreY()));
+        const Point<float> areaMid (canvas.xForTime (5.05), plot.getY() + 6.0f), areaEdge (canvas.xForTime (4.80), plot.getY() + 6.0f);
+        StringArray wrong;
+        auto expect = [&] (EditTool t, Point<float> p, MC::StandardCursorType c, const char* what)
+        {
+            canvas.setTool (t);
+            if (! is (p, c))
+                wrong.add (toolName (t) + " " + what);
+        };
+        expect (EditTool::select, body, MC::DraggingHandCursor, "body");
+        expect (EditTool::select, edge, MC::LeftRightResizeCursor, "edge");
+        expect (EditTool::select, emptySpot, MC::NormalCursor, "empty");
+        expect (EditTool::pitch, body, MC::UpDownResizeCursor, "body");
+        expect (EditTool::pitch, edge, MC::UpDownResizeCursor, "edge");
+        expect (EditTool::drift, body, MC::UpDownResizeCursor, "body");
+        expect (EditTool::vibrato, body, MC::UpDownResizeCursor, "body");
+        expect (EditTool::time, body, MC::LeftRightResizeCursor, "body");
+        expect (EditTool::time, edge, MC::LeftRightResizeCursor, "edge");
+        expect (EditTool::split, body, MC::IBeamCursor, "body");
+        expect (EditTool::split, sep, MC::PointingHandCursor, "separation");
+        expect (EditTool::protect, emptySpot, MC::CrosshairCursor, "empty");
+        expect (EditTool::protect, areaMid, MC::PointingHandCursor, "area");
+        expect (EditTool::protect, areaEdge, MC::LeftRightResizeCursor, "area edge");
+        // during a drag: the drag's cursor wherever the pointer is
+        canvas.setTool (EditTool::pitch);
+        canvas.beginGesture (body, none);
+        canvas.dragGesture (body - Point<float> (0.0f, 30.0f), none);
+        if (! is (emptySpot, MC::UpDownResizeCursor))
+            wrong.add ("pitch drag over empty space");
+        canvas.cancelGesture();
+        canvas.setTool (EditTool::select);
+        canvas.beginGesture (emptySpot, none);
+        canvas.dragGesture (emptySpot + Point<float> (40.0f, 40.0f), none);
+        if (! is (body, MC::CrosshairCursor))
+            wrong.add ("rubber band over a note");
+        canvas.endGesture (emptySpot + Point<float> (40.0f, 40.0f), none);
+        // an event that cannot be edited: no editing cursors (a note can still be selected)
+        auto ro = sampleEvent();
+        ro.mode = EditMode::readOnly;
+        begin (ro);
+        canvas.setTool (EditTool::pitch);
+        if (! is (canvas.noteBox (2).getCentre(), MC::PointingHandCursor) || ! is (emptySpot, MC::NormalCursor))
+            wrong.add ("read-only");
+        canvas.setTool (EditTool::select);
+        check ("mouse cursors: per tool and part (resize arrows where a drag changes pitch / time / an edge, the I-beam where the "
+               "split tool cuts, a hand on separations and protected areas, a crosshair where a new area is drawn); a drag keeps "
+               "its cursor; an event that cannot be edited shows no editing cursor",
+               wrong.isEmpty(), wrong.joinIntoString (", "));
+    }
+
+    //------------------------------------------------------------------ keyboard focus (DESIGN_edit 8.5)
+    {
+        begin (sampleEvent());
+        clickNote (3);
+        refresh();
+        Array<Component*> all;
+        collect (view, all);
+        StringArray wanting, grabbing;
+        int parts = 0;
+        for (auto* c : all)
+        {
+            if (c == &canvas || c == &view.historyKeys)     // (historyKeys: after a change made with the mouse)
+                continue;
+            if (c->getWantsKeyboardFocus())
+                wanting.add (String (typeid (*c).name()).fromLastOccurrenceOf (" ", false, false));
+            if (dynamic_cast<Button*> (c) != nullptr || dynamic_cast<Viewport*> (c) != nullptr || dynamic_cast<Label*> (c) != nullptr)
+            {
+                ++parts;
+                if (c->getMouseClickGrabsKeyboardFocus())
+                    grabbing.add (String (typeid (*c).name()).fromLastOccurrenceOf (" ", false, false));
+            }
+        }
+        check ("keyboard focus: the note view is the one part of the window that takes it (it grabs it on a click); " + String (parts)
+                   + " buttons, viewports and labels neither take it nor move it on a click, nor do the main view, the editor "
+                     "panel and the inspector (also after the inspector refreshed its fields)",
+               wanting.isEmpty() && grabbing.isEmpty() && canvas.getWantsKeyboardFocus() && canvas.getMouseClickGrabsKeyboardFocus()
+                   && ! view.getMouseClickGrabsKeyboardFocus() && ! panel.getMouseClickGrabsKeyboardFocus()
+                   && ! insp.getMouseClickGrabsKeyboardFocus(),
+               wanting.joinIntoString (", ") + " | " + grabbing.joinIntoString (", "));
+        const bool plainUsed = canvas.keyCommand (KeyPress ('p')) && canvas.getTool() == EditTool::pitch;
+        const bool modifiedFree = ! canvas.keyCommand (KeyPress ('v', ModifierKeys::shiftModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress ('t', ModifierKeys::altModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress ('r', ModifierKeys::commandModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress ('2', ModifierKeys::shiftModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress (KeyPress::spaceKey, ModifierKeys::shiftModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress (KeyPress::spaceKey, ModifierKeys::commandModifier, 0))
+                                  && ! canvas.keyCommand (KeyPress (KeyPress::numberPad1))
+                                  && ! canvas.keyCommand (KeyPress (KeyPress::returnKey))
+                                  && canvas.getTool() == EditTool::pitch;
+        canvas.setTool (EditTool::select);
+        check ("keys: plain letters pick tools; with Shift / Alt / Ctrl, the number pad, Return and Space (also with modifiers) "
+               "the note view uses nothing, so Studio One gets them", plainUsed && modifiedFree);
+    }
+
+    //------------------------------------------------------------------ the inspector at heights 440 - 640 px
+    {
+        struct Size { int w, h; bool gated; bool fits; };
+        const Size sizes2[] = { { kDefaultWidth, kDefaultHeight, false, true }, { kDefaultWidth, kDefaultHeight, true, true },
+                                { 900, 620, false, true }, { kMinWidth, 560, false, true }, { kMinWidth, 560, true, true },
+                                { 1040, 520, true, true }, { 1040, 510, true, true }, { 1040, 500, false, true },
+                                { 900, 490, false, true },
+                                { 1040, 460, false, false }, { kMinWidth, 441, true, false } };
+        StringArray bad;
+        for (const auto& sz : sizes2)
+        {
+            auto e = sampleEvent();
+            if (sz.gated)
+                e.takeState = TakeState::referenceMismatch;
+            model.startEditing (e);
+            applySize (sz.w, sz.h, 1.0f);
+            refresh();
+            canvas.fitEvent();
+            clickNote (4);
+            refresh();
+            auto inView = [&] (Component& c) { return panel.inspectorView.getViewArea().contains (c.getBounds()); };
+            const bool all = inView (insp.pitchValue) && inView (insp.autoLabel) && inView (insp.timingStrengthValue)
+                             && inView (insp.linkButton) && inView (insp.resetButton) && inView (insp.matchButton) && inView (insp.offButton)
+                             && (! sz.gated || inView (insp.gatedNote));
+            const bool rows = sz.h < kEditorBothRowsHeight ? view.isShowingOneControlRow() && view.rowToggle.isVisible()
+                                                           : ! view.isShowingOneControlRow() && view.maxShiftKnob.isVisible();
+            const auto p = problemsNow();
+            const String key = String (sz.w) + "x" + String (sz.h) + (sz.gated ? " gated" : "");
+            if (! panel.isInspectorShown())
+                bad.add (key + ": inspector hidden");
+            else if (sz.fits && ! all)
+                bad.add (key + ": scrolls (" + (insp.isDense() ? "dense" : "normal") + ")");
+            if (! rows)
+                bad.add (key + ": control rows");
+            if (! p.isEmpty())
+                bad.add (key + ": " + p[0]);
+            if (sz.w == kMinWidth && sz.h == 560 && ! sz.gated)
+                png ("note_inspector_560");
+            if (sz.w == 1040 && sz.h == 520)
+                png ("note_inspector_520_gated");
+        }
+        {
+            // the longest 원래 / 자동 texts (a sharp note, -49 cents, at octave 10 would be the same width): one line?
+            const auto f = uiFont (15.0f);
+            const float wide = GlyphArrangement::getStringWidth (f, ko (u8"원래 ") + pitchText (6151.0)) + 12.0f
+                               + GlyphArrangement::getStringWidth (f, ko (u8"자동 ") + pitchText (6151.0));
+            say ("      the longest original + automatic line of the dense inspector: " + String (wide, 1) + " px of "
+                 + String (insp.getWidth() - 12) + " (D4 -49 cents)");
+        }
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check ("inspector at window heights 440 - 640: below 640 the editor has one row of knobs (the toggle switches it), the "
+               "inspector its dense form where the normal one is too tall; every value and button shows without scrolling "
+               "down to 490 px (510 px for a gated event), laid out without clipping or overlap; below that it scrolls",
+               bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+
+    //------------------------------------------------------------------ rows: a gated track with edits, a manual-only track
+    {
+        model.stopEditing();
+        auto s = sampleState();
+        s.tracks[1].gatedRegions = 1;
+        s.tracks[1].doneRegions = 1;
+        s.tracks[1].takeState = TakeState::referenceMismatch;
+        s.tracks[1].matchedShare = 0.31f;
+        s.tracks[1].editedNotes = 4;
+        s.tracks[2].state = TrackState::noReference;
+        s.tracks[2].manualOnly = true;
+        s.tracks[2].editedNotes = 0;
+        model.state = s;
+        refresh();
+        const auto& r1 = *view.trackList.rows[1];
+        const auto& r2 = *view.trackList.rows[2];
+        const auto wideGated = r1.statusLabel.getText(), wideManual = r2.statusLabel.getText();
+        const auto gatedHint = view.hintFor (view.trackList.rows[1]), manualHint = view.hintFor (view.trackList.rows[2]);
+        const auto status = view.statusLabel.getText(), statusHint = view.hintFor (&view.statusLabel);
+        bool hintsFit = fitsHintBar (manualOnlyHint());
+        for (auto st : { TakeState::referenceMismatch, TakeState::referenceNotCovering, TakeState::targetTooShort, TakeState::targetSilent,
+                         TakeState::midMixSilent, TakeState::referenceSilent, TakeState::referenceTooNoisy })
+            hintsFit = hintsFit && fitsHintBar (takeStateManualHint (st));
+        check ("rows: a gated track with manual edits says \"" + takeStateManualText (TakeState::referenceMismatch) + "\" (not "
+               "원본 그대로), the status line and both hints too; a manual-only target \"기준 없음 · 수동 편집만\"; every such "
+               "hint fits",
+               wideGated == takeStateManualText (TakeState::referenceMismatch) && wideManual == ko (u8"기준 없음 · 수동 편집만")
+                   && gatedHint == takeStateManualHint (TakeState::referenceMismatch) && manualHint == manualOnlyHint()
+                   && (status.contains (takeStateManualText (TakeState::referenceMismatch))
+                       || status.contains (takeStateManualShortText (TakeState::referenceMismatch)))
+                   && statusHint == takeStateManualHint (TakeState::referenceMismatch) && hintsFit && ! status.contains (ko (u8"원본 그대로")),
+               wideGated + " | " + wideManual + " | " + status);
+        int bad = 0;
+        String first;
+        for (auto [w, h, sc] : sizes)
+        {
+            applySize (w, h, sc);
+            refresh();
+            int texts = 0;
+            const auto p = layoutProblems (view, view.layoutParts(), texts);
+            if (! p.isEmpty() && first.isEmpty())
+                first = String (w) + "x" + String (h) + ": " + p[0];
+            bad += p.size();
+        }
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        png ("note_rows_manual");
+        // next to the note editor: the narrow rows
+        model.startEditing (sampleEvent());
+        model.state.tracks = s.tracks;
+        model.state.tracks[2].editedNotes = 3;
+        refresh();
+        const auto narrowGated = view.trackList.rows[1]->statusLabel.getText(), narrowManual = view.trackList.rows[2]->statusLabel.getText();
+        // the hint of a narrow row names the whole state and the share, in readable letters
+        model.state.tracks = sampleState().tracks;
+        refresh();
+        auto* doneRow = view.trackList.rows[1];
+        const auto narrowHint = view.hintFor (doneRow);
+        check ("a narrow row's hint: the track, its whole state, the share and what a click does", model.state.tracks[1].state == TrackState::done
+                   && narrowHint == model.state.tracks[1].name + ": " + stateText (model.state.tracks[1]) + ko (u8" · ")
+                                        + shareText (model.state.tracks[1].matchedShare) + ko (u8" — 누르면 이 트랙의 이벤트를 편집합니다"), narrowHint);
+        model.state.tracks = s.tracks;
+        model.state.tracks[2].editedNotes = 3;
+        refresh();
+        check ("rows: laid out at 8 sizes / scales without clipping; narrow next to the editor: \"수동 편집 4\" (gated with edits), "
+               "\"수동 편집 3\" (manual-only with edits)",
+               bad == 0 && narrowGated == ko (u8"수동 편집 4") && narrowManual == ko (u8"수동 편집 3"),
+               first + " | " + narrowGated + " | " + narrowManual);
+        model.stopEditing();
+        model.state = sampleState();
+        refresh();
+    }
+    }   // states
+    model.state = sampleState();
+    refresh();
+}
+
+//==============================================================================
+/** The P2 scene's event (DESIGN_edit 2.3): the main scene's notes with their loudness (F9) and P2 pins: the transition
+    into note 1 at 50 %, 디테일 60 % on note 2, -6 dB on note 5, formant +300 c and attack 200 % on note 6, note 7
+    muted, one time handle in note 0 (its take at 0.62 s played 62 % into the note). */
+static FakeEvent p2Event()
+{
+    auto ev = sampleEvent();
+    const double levels[] = { -1.0, -4.0, 0.0, -7.0, -2.0, -12.0, -3.0, -5.0, -20.0 };
+    for (size_t i = 0; i < ev.rec.size(); ++i)
+        ev.rec[i].levelDb = levels[i];
+    ev.pins[1].set |= prop::transitionIn;
+    ev.pins[1].transition = 0.5;
+    ev.pins[2].set |= prop::detail;
+    ev.pins[2].detail = 0.6;
+    ev.pins[5].set |= prop::gain;
+    ev.pins[5].gain = -6.0;
+    ev.pins[6].set |= prop::formant | prop::attack;
+    ev.pins[6].formant = 300.0;
+    ev.pins[6].attack = 2.0;
+    ev.pins[7].set |= prop::mute;
+    ev.pins[0].handles = { { 0.62, 0.62 } };
+    ev.rec[1].attackMin = 0.7;                      // the attack speeds note 1 can meet: 70 - 160 %
+    ev.rec[1].attackMax = 1.6;
+    ev.rec[8].attackMin = ev.rec[8].attackMax = 1.0;   // the short ad-lib note takes no attack anchor
+    ev.rec[7].attackMin = std::numeric_limits<double>::infinity();   // note 7: computed, no speed placed as asked
+    ev.rec[7].attackMax = -std::numeric_limits<double>::infinity();
+    return ev;
+}
+
+/** The model's key suggestions as text (the log). */
+static String suggestionsText (const std::vector<ui::KeySuggestion>& v)
+{
+    StringArray out;
+    for (const auto& k : v)
+        out.add (scaleName (k.scale) + " " + String (k.score, 3));
+    return out.joinIntoString (", ");
+}
+
+/** Another event of the same track (the track view, F8): the sample's first notes moved by 'cents', no edits. */
+static FakeEvent otherEvent (uint64_t id, int index, double songStart, double length, double cents, size_t notes)
+{
+    auto ev = sampleEvent();
+    ev.id = id;
+    ev.index = index;
+    ev.count = 3;
+    ev.songStart = songStart;
+    ev.length = length;
+    ev.rec.resize (notes);
+    ev.rec.back().softAfter = false;
+    ev.pins.assign (notes, {});
+    std::vector<int> keep (ev.ghosts.size(), -1);
+    std::vector<EditGhost> ghosts;
+    for (size_t g = 0; g < ev.ghosts.size(); ++g)
+        if (ev.ghosts[g].u1 <= length)
+        {
+            keep[g] = (int) ghosts.size();
+            ghosts.push_back (ev.ghosts[g]);
+            ghosts.back().centre += cents;
+        }
+    ev.ghosts = ghosts;
+    for (auto& r : ev.rec)
+    {
+        r.centre += (float) cents;
+        r.ghost = r.ghost >= 0 ? keep[(size_t) r.ghost] : -1;
+    }
+    return ev;
+}
+
+/** P2 (DESIGN_edit 2.3 F1 - F9, 8.2 / 8.4): every tool, field, panel and the track view on the fake model, which takes
+    every P2 feature (ViewState::features); the plug-in reports none until E4, so the P2 parts stay hidden there. */
+static void noteEditorP2Tests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                               const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                               const CheckFn& checkFn)
+{
+    say ("note editor, P2 (on the fake model: gain, formant, transitions, 음정 맞춤, scale, time handles, 디테일, track view)");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto png = [&] (const String& name)
+    {
+        (void) snapshot (frame);
+        MessageManager::getInstance()->runDispatchLoopUntil (150);
+        String err;
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    auto problemsNow = [&] () -> StringArray
+    {
+        int texts = 0;
+        auto p = layoutProblems (view, view.layoutParts(), texts);
+        p.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+        (void) snapshot (frame);
+        if (canvas.isShowing())
+            p.addArray (canvasTextProblems (canvas));
+        return p;
+    };
+    auto checkLayoutNow = [&] (const String& what)
+    {
+        const auto p = problemsNow();
+        for (int k = 0; k < jmin (6, p.size()); ++k)
+            say ("      " + p[k]);
+        check (what + ": nothing outside, overlapping or cut off (the note view's texts too)", p.isEmpty(),
+               String (p.size()) + " problems");
+    };
+    const std::tuple<int, int, float> sizes[] = { { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f }, { kMinWidth, 560, 1.0f },
+                                                  { kDefaultWidth, kDefaultHeight, 0.75f }, { kDefaultWidth, kDefaultHeight, 1.0f },
+                                                  { kDefaultWidth, kDefaultHeight, 2.0f }, { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } };
+    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true)
+    {
+        canvas.beginGesture (a, mods);
+        for (int s = 1; s <= 8; ++s)
+            canvas.dragGesture (a + (b - a) * ((float) s / 8.0f), mods);
+        if (finish)
+            canvas.endGesture (b, mods);
+    };
+    auto clickNote = [&] (int i, ModifierKeys mods = {})
+    {
+        const auto c = canvas.noteBox (i).getCentre();
+        canvas.beginGesture (c, mods);
+        canvas.endGesture (c, mods);
+    };
+    auto shown = [&] () -> const EditView& { return *canvas.shownEdit(); };
+    auto type = [&] (ValueField& f, const String& text)
+    {
+        f.showEditor();
+        if (auto* ed = f.getCurrentTextEditor())
+            ed->setText (text, false);
+        f.hideEditor (false);
+        settle();
+        refresh();
+    };
+    auto menuIds = [] (const PopupMenu& m)
+    {
+        std::vector<int> ids;
+        for (PopupMenu::MenuItemIterator it (m, true); it.next();)
+            if (it.getItem().itemID > 0)
+                ids.push_back (it.getItem().itemID);
+        return ids;
+    };
+    auto has = [] (const std::vector<int>& v, int x) { return std::find (v.begin(), v.end(), x) != v.end(); };
+    const ModifierKeys none, ctrl (ModifierKeys::commandModifier);
+    auto p2State = []
+    {
+        auto s = sampleState();
+        s.params.pitchAmount = 0.7;
+        s.params.timingAmount = 0.8;
+        s.params.link = false;
+        s.features = feature::all;
+        return s;
+    };
+    auto beginP2 = [&] (const FakeEvent& e, std::vector<FakeEvent> others = {})
+    {
+        panel.setTrackView (false);
+        model.state = p2State();
+        model.startEditing (e, std::move (others));
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        canvas.setTool (EditTool::select);
+        canvas.setSnap (SnapMode::semitone);
+        canvas.fitEvent();
+        refresh();
+    };
+    // every P2 part on the toolbar or in its 더 보기 menu (empty: all reachable)
+    auto unreachable = [&] () -> String
+    {
+        const auto ids = menuIds (panel.createToolMenu());
+        StringArray miss;
+        for (auto t : { EditTool::gain, EditTool::formant })
+            if (! panel.toolButtons[(int) t]->isVisible() && ! has (ids, NoteEditorPanel::kMenuToolBase + (int) t))
+                miss.add (toolName (t));
+        if (! panel.scaleButton.isVisible() && ! has (ids, NoteEditorPanel::kMenuScale))
+            miss.add ("scale");
+        if (! panel.macroButton.isVisible() && ! has (ids, NoteEditorPanel::kMenuMacro))
+            miss.add ("macro");
+        if (! panel.trackViewButton.isVisible() && ! has (ids, NoteEditorPanel::kMenuTrackView))
+            miss.add ("track view");
+        if (! ids.empty() && ! panel.toolMoreButton.isVisible())
+            miss.add ("the 더 보기 button");
+        if (! panel.snapChoice.isVisible() && ! panel.snapMenuButton.isVisible())
+            miss.add ("snap");
+        if (panel.snapChoice.isVisible() && ! panel.snapChoice.buttons[(int) SnapMode::scale]->isVisible())
+            miss.add ("the scale snap");
+        return miss.joinIntoString (", ");
+    };
+    auto visibleP2 = [&]
+    {
+        StringArray v;
+        for (auto [name, c] : std::initializer_list<std::pair<const char*, Component*>> {
+                 { "volume", panel.toolButtons[(int) EditTool::gain] }, { "formant", panel.toolButtons[(int) EditTool::formant] },
+                 { "scale", &panel.scaleButton }, { "view", &panel.trackViewButton }, { "macro", &panel.macroButton },
+                 { "more", &panel.toolMoreButton }, { "snap menu", &panel.snapMenuButton }, { "page", &panel.inspectorPage } })
+            if (c->isVisible())
+                v.add (name);
+        return v.joinIntoString (" ");
+    };
+
+    //------------------------------------------------------------------ gated: the plug-in today (no P2 feature)
+    theme->setTheme (ThemeId::Sakura);
+    {
+        model.state = sampleState();
+        model.startEditing (p2Event());
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        canvas.fitEvent();
+        refresh();
+        clickNote (2);
+        refresh();
+        bool hidden = true;
+        for (auto* c : std::initializer_list<Component*> { panel.toolButtons[(int) EditTool::gain], panel.toolButtons[(int) EditTool::formant],
+                                                          &panel.toolMoreButton, &panel.scaleButton, &panel.trackViewButton, &panel.macroButton,
+                                                          &panel.inspectorPage, panel.snapChoice.buttons[(int) SnapMode::scale] })
+            hidden = hidden && ! c->isVisible();
+        const bool keys = ! canvas.keyCommand (KeyPress ('g')) && ! canvas.keyCommand (KeyPress ('f')) && canvas.getTool() == EditTool::select;
+        const auto resetIds = menuIds (insp.createResetMenu());
+        canvas.setTool (EditTool::gain);            // (no button or key offers it: as if it were picked)
+        const int applies = model.applyCalls;
+        const auto c2 = canvas.noteBox (2).getCentre();
+        gesture (c2, c2.translated (0.0f, -40.0f), none);
+        const bool refused = model.applyCalls == applies && canvas.getFeedback() == NoteEditorView::featureRefusal();
+        canvas.setTool (EditTool::select);
+        refresh();
+        check ("P2 gated (ViewState::features 0, the plug-in until E4): no P2 part shows, G / F go to the host, the reset menu "
+               "keeps its 8 kinds, a P2 tool is refused with the reason",
+               hidden && keys && resetIds.size() == 8 && refused,
+               visibleP2() + " | menu " + String ((int) resetIds.size()) + " | " + canvas.getFeedback());
+        checkLayoutNow ("P2 gated 1040x640");
+    }
+
+    //------------------------------------------------------------------ the P2 scene: the parts, F9, the badges
+    beginP2 (p2Event());
+    clickNote (2);
+    refresh();
+    {
+        const bool all = panel.toolButtons[(int) EditTool::gain]->isVisible() && panel.toolButtons[(int) EditTool::formant]->isVisible()
+                         && panel.snapChoice.isVisible() && panel.snapChoice.buttons[(int) SnapMode::scale]->isVisible()
+                         && panel.scaleButton.isVisible() && panel.trackViewButton.isVisible() && panel.macroButton.isVisible()
+                         && panel.inspectorPage.isVisible() && ! panel.toolMoreButton.isVisible();
+        check ("P2 toolbar at 1040 x 640: 볼륨 and 포먼트 beside the tools, 맞춤 with 스케일, the scale button, [트랙 보기], "
+               "음정 맞춤, the inspector's 기본 | 고급 (nothing in a 더 보기 menu)",
+               all, visibleP2());
+        (void) snapshot (frame);
+        const auto& st = canvas.lastPaint();
+        const float h2 = canvas.noteBox (2).getHeight(), h8 = canvas.noteBox (8).getHeight(), h5 = canvas.noteBox (5).getHeight();
+        check ("F9 blob height by loudness (display only): the loudest note full height, -20 dB 60 %, -12 dB with -6 dB of gain "
+               "64 % (1 + dB / 50, at least 40 %)",
+               std::abs (h8 / h2 - 0.6f) < 0.03f && std::abs (h5 / h2 - 0.64f) < 0.03f && st.minBlobHeight < st.maxBlobHeight,
+               String (h2, 1) + " / " + String (h8, 1) + " / " + String (h5, 1));
+        const uint32_t p2Bits = prop::gain | prop::mute | prop::formant | prop::transitionIn | prop::attack | prop::detail;
+        check ("P2 marks: badges for 볼륨, 음소거, 포먼트, 전환, 어택, 디테일 on their notes; the muted note an outline only; the "
+               "time handle, the formant bar and the pinned transition's mark drawn",
+               (st.badgeKinds & p2Bits) == p2Bits && st.muted == 1 && st.handles == 1 && st.formantMarks == 1 && st.transitionMarks >= 1,
+               String::toHexString ((int) st.badgeKinds) + ", muted " + String (st.muted) + ", handles " + String (st.handles)
+                   + ", formant " + String (st.formantMarks) + ", transitions " + String (st.transitionMarks));
+        checkLayoutNow ("P2 scene 1040x640");
+        png ("note_p2_sakura_100");
+        theme->setTheme (ThemeId::Dark);
+        refresh();
+        checkLayoutNow ("P2 scene 1040x640 dark");
+        png ("note_p2_dark_100");
+        theme->setTheme (ThemeId::Sakura);
+        refresh();
+    }
+    {
+        // every size and scale, both themes: nothing clipped, every P2 part reachable
+        StringArray bad;
+        for (auto th : { ThemeId::Sakura, ThemeId::Dark })
+        {
+            theme->setTheme (th);
+            for (auto [w, h, sc] : sizes)
+            {
+                applySize (w, h, sc);
+                refresh();
+                const auto p = problemsNow();
+                const auto miss = unreachable();
+                const String key = String (themeName (th)) + " " + String (w) + "x" + String (h) + " " + String (roundToInt (sc * 100.0f)) + "%";
+                if (! p.isEmpty())
+                    bad.add (key + ": " + p[0]);
+                if (miss.isNotEmpty())
+                    bad.add (key + ": unreachable " + miss);
+                if (w == kMinWidth && h == kMinHeight && th == ThemeId::Sakura)
+                {
+                    png ("note_p2_compact");
+                    const auto ids = menuIds (panel.createToolMenu());
+                    check ("P2 compact (900 x 330): one row; 볼륨, 포먼트, 스케일, 음정 맞춤 and 트랙 보기 in the 더 보기 menu",
+                           panel.isCompact() && panel.toolMoreButton.isVisible() && ids.size() == 5
+                               && has (ids, NoteEditorPanel::kMenuToolBase + (int) EditTool::gain) && has (ids, NoteEditorPanel::kMenuScale)
+                               && has (ids, NoteEditorPanel::kMenuMacro) && has (ids, NoteEditorPanel::kMenuTrackView),
+                           visibleP2() + " | " + String ((int) ids.size()) + " items");
+                }
+            }
+        }
+        theme->setTheme (ThemeId::Sakura);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check ("P2 laid out at 8 sizes / scales in both themes without clipping or overlap; every P2 part on the toolbar or in "
+               "the 더 보기 menu", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+
+    //------------------------------------------------------------------ F1 볼륨 (G)
+    {
+        beginP2 (p2Event());
+        const bool key = canvas.keyCommand (KeyPress ('g')) && canvas.getTool() == EditTool::gain;
+        refresh();
+        const bool button = panel.toolButtons[(int) EditTool::gain]->getToggleState();
+        const auto c2 = canvas.noteBox (2).getCentre();
+        gesture (c2, c2.translated (0.0f, -50.0f), none, false);
+        const double previewDb = shown().notes[2].gainDb;
+        const auto said = canvas.getFeedback();
+        canvas.endGesture (c2.translated (0.0f, -50.0f), none);
+        refresh();
+        const auto up = model.lastApplied;
+        check ("F1 볼륨 tool (G): an upward drag of 50 px = +10 dB (0.2 dB per px), shown while dragging, one command",
+               key && button && std::abs (previewDb - 10.0) < 1.0e-9 && said.contains ("+10.0 dB") && up.kind == EditCommand::Kind::notes
+                   && up.changes.size() == 1 && up.changes[0].set == prop::gain && up.changes[0].gainDb == 10.0
+                   && shown().notes[2].gainDb == 10.0,
+               String (previewDb, 2) + " | " + said + " | " + String (up.changes.empty() ? -99.0 : up.changes[0].gainDb, 2));
+        png ("note_p2_gain");
+        const auto c2b = canvas.noteBox (2).getCentre();
+        gesture (c2b, c2b.translated (0.0f, -30.0f), none, false);
+        const auto limit = canvas.getFeedback();
+        canvas.endGesture (c2b.translated (0.0f, -30.0f), none);
+        refresh();
+        const double top = model.lastApplied.changes[0].gainDb;
+        canvas.beginGesture (canvas.noteBox (2).getCentre(), none, 2);
+        refresh();
+        const auto mute = model.lastApplied;
+        (void) snapshot (frame);
+        const int mutedDrawn = canvas.lastPaint().muted;
+        canvas.beginGesture (canvas.noteBox (2).getCentre(), none, 2);
+        refresh();
+        const auto unmute = model.lastApplied;
+        check ("F1: the drag stops at +12 dB and says so; a double-click mutes (drawn as an outline), another unmutes",
+               top == 12.0 && limit.contains ("+12") && mute.changes.size() == 1 && mute.changes[0].set == prop::mute
+                   && mutedDrawn == 2 && unmute.changes[0].reset == prop::mute && ! shown().notes[2].muted,
+               String (top, 1) + " | " + limit + " | muted drawn " + String (mutedDrawn));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ F2 포먼트 (F)
+    {
+        const bool key = canvas.keyCommand (KeyPress ('f')) && canvas.getTool() == EditTool::formant;
+        const auto c3 = canvas.noteBox (3).getCentre();
+        gesture (c3, c3.translated (0.0f, -100.0f), none);
+        refresh();
+        const auto up = model.lastApplied;
+        const auto c3b = canvas.noteBox (3).getCentre();
+        gesture (c3b, c3b.translated (0.0f, 460.0f), none, false);
+        const auto limit = canvas.getFeedback();
+        canvas.endGesture (c3b.translated (0.0f, 460.0f), none);
+        refresh();
+        const auto down = model.lastApplied;
+        canvas.beginGesture (canvas.noteBox (3).getCentre(), none, 2);
+        refresh();
+        const auto reset = model.lastApplied;
+        check ("F2 포먼트 tool (F): 100 px up = +200 cents (2 c per px), the drag stops at -700 c and says so, a double-click resets",
+               key && up.changes[0].set == prop::formant && up.changes[0].formantCents == 200.0 && down.changes[0].formantCents == -700.0
+                   && limit.contains ("700") && reset.changes[0].reset == prop::formant && (shown().notes[3].pinned & prop::formant) == 0,
+               String (up.changes[0].formantCents, 0) + " | " + String (down.changes[0].formantCents, 0) + " | " + limit);
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ F3 transition speed
+    {
+        beginP2 (p2Event());
+        canvas.keyCommand (KeyPress ('p'));
+        refresh();
+        const auto b2 = canvas.noteBox (2);                 // note 2 -> 3: legato, no pin yet
+        const Point<float> grip (b2.getRight() - 3.0f, b2.getCentreY());
+        const auto hit = canvas.hitAt (grip);
+        const auto hitMiddle = canvas.hitAt (b2.getCentre());
+        gesture (grip, grip.translated (0.0f, -80.0f), none, false);
+        const auto said = canvas.getFeedback();
+        canvas.endGesture (grip.translated (0.0f, -80.0f), none);
+        refresh();
+        const auto fast = model.lastApplied;
+        const bool selectedAfter = canvas.getSelection() == std::vector<int> { 3 };
+        (void) snapshot (frame);
+        const int marks = canvas.lastPaint().transitionMarks;
+        png ("note_p2_transition");
+        gesture (grip, grip.translated (0.0f, 160.0f), none, false);     // 200 % -> 50 %
+        const auto saidSlow = canvas.getFeedback();
+        canvas.endGesture (grip.translated (0.0f, 160.0f), none);
+        refresh();
+        gesture (grip, grip.translated (0.0f, 400.0f), none);
+        refresh();
+        const auto slow = model.lastApplied;
+        canvas.beginGesture (grip, none, 2);
+        refresh();
+        const auto reset = model.lastApplied;
+        check ("F3 transition speed (the pitch tool on the rear of a note before a legato one, DESIGN_edit 8.2): 80 px up = "
+               "200 % for the note after the boundary (selected), down to 25 %, a double-click resets it; each legato boundary "
+               "marked while the pitch tool is on; below 100 % the hint bar says how fast it really gets (50 % -> about 59 %)",
+               hit.part == NoteEditorView::Part::transition && hit.note == 2 && hitMiddle.part == NoteEditorView::Part::body
+                   && fast.changes.size() == 1 && fast.changes[0].index == 3 && fast.changes[0].set == prop::transitionIn
+                   && fast.changes[0].transitionIn == 2.0 && said.contains ("200 %") && selectedAfter && slow.changes[0].transitionIn == 0.25
+                   && saidSlow.contains (ko (u8"실제로는 약 59 %")) && reset.changes[0].reset == prop::transitionIn && marks >= 4,
+               String ((int) hit.part) + " | " + said + " | " + saidSlow + " | " + String (fast.changes.empty() ? 0.0 : fast.changes[0].transitionIn, 2)
+                   + " | " + String (slow.changes.empty() ? 0.0 : slow.changes[0].transitionIn, 2) + " | marks " + String (marks));
+        canvas.setTool (EditTool::select);
+    }
+    {
+        // the marks themselves: what the user sees is what he grabs, also beside both blobs (a step wider than a blob)
+        using Part = NoteEditorView::Part;
+        beginP2 (p2Event());
+        canvas.setTool (EditTool::pitch);
+        refresh();
+        const int n = (int) shown().notes.size();
+        auto count = [&] (int& soft, int& onMark, int& bodies, int& wide)
+        {
+            soft = onMark = bodies = 0;
+            wide = -1;
+            for (int i = 0; i < n; ++i)
+            {
+                const auto box = canvas.noteBox (i);
+                const auto c = canvas.hitAt (box.getCentre());
+                bodies += c.part == Part::body && c.note == i ? 1 : 0;
+                if (! shown().notes[(size_t) i].softAfter || i + 1 >= n)
+                    continue;
+                ++soft;
+                const auto m = canvas.transitionMark (i);
+                const auto h = canvas.hitAt (m);
+                onMark += h.part == Part::transition && h.note == i ? 1 : 0;
+                if (wide < 0 && (shown().notes[(size_t) i + 1].pinned & prop::transitionIn) == 0      // (no speed set yet)
+                    && ! box.expanded (0.0f, 2.0f).contains (m) && ! canvas.noteBox (i + 1).expanded (0.0f, 2.0f).contains (m))
+                    wide = i;
+            }
+        };
+        int soft = 0, onMark = 0, bodies = 0, wide = -1;
+        count (soft, onMark, bodies, wide);
+        bool dragged = false, resets = false, tells = false;
+        String saidWide;
+        if (wide >= 0)
+        {
+            const auto m = canvas.transitionMark (wide);
+            tells = canvas.cursorAt (m) == MouseCursor (MouseCursor::UpDownResizeCursor)
+                    && canvas.hoverHintAt (m).startsWith (ko (u8"전환"))
+                    && canvas.hitAt (m.translated (5.0f, -3.0f)).part == Part::transition
+                    && canvas.hitAt (m.translated (12.0f, 0.0f)).part != Part::transition;
+            gesture (m, m.translated (0.0f, -80.0f), none, false);
+            saidWide = canvas.getFeedback();
+            canvas.endGesture (m.translated (0.0f, -80.0f), none);
+            refresh();
+            const auto fast = model.lastApplied;
+            dragged = fast.changes.size() == 1 && fast.changes[0].index == wide + 1 && fast.changes[0].set == prop::transitionIn
+                      && fast.changes[0].transitionIn == 2.0;
+            canvas.beginGesture (canvas.transitionMark (wide), none, 2);
+            refresh();
+            const auto reset = model.lastApplied;
+            resets = reset.changes.size() == 1 && reset.changes[0].index == wide + 1 && reset.changes[0].reset == prop::transitionIn;
+        }
+        // with the selection tool a mark is no handle; far zoomed out (blobs a few pixels wide) every blob keeps its body
+        canvas.setTool (EditTool::select);
+        const bool otherTool = wide >= 0 && canvas.hitAt (canvas.transitionMark (wide)).part != Part::transition;
+        canvas.setTool (EditTool::pitch);
+        for (int k = 0; k < 6; ++k)
+            canvas.zoomTime (0.5, canvas.plotArea().getCentreX());
+        refresh();
+        int soft2 = 0, onMark2 = 0, bodies2 = 0, wide2 = -1;
+        count (soft2, onMark2, bodies2, wide2);
+        float narrow = 1.0e6f;
+        for (int i = 0; i < n; ++i)
+            narrow = jmin (narrow, canvas.noteBox (i).getWidth());
+        canvas.fitEvent();
+        // the model does not take transitions: no marks, nothing to grab in their place
+        model.state.features = feature::all & ~feature::transition;
+        refresh();
+        (void) snapshot (frame);
+        const bool gated = canvas.lastPaint().transitionMarks == 0
+                           && (wide < 0 || canvas.hitAt (canvas.transitionMark (wide)).part == Part::none);
+        model.state.features = feature::all;
+        refresh();
+        check ("F3 marks: every mark between legato notes is grabbed where it is drawn, also beside both blobs (a wide step): the "
+               "cursor and the hint say so, 80 px up = 200 % for the note after it, a double-click resets it; the blobs keep "
+               "their bodies, zoomed far out too; only with the pitch tool, and only if the model takes transitions",
+               soft >= 4 && onMark == soft && bodies == n && wide >= 0 && tells && dragged && resets && otherTool && bodies2 == n && gated,
+               String (onMark) + " of " + String (soft) + " marks, bodies " + String (bodies) + " of " + String (n) + ", wide step after note "
+                   + String (wide) + " | " + saidWide + " | " + (tells ? "" : "cursor / hint! ") + (dragged ? "" : "drag! ")
+                   + (resets ? "" : "reset! ") + (otherTool ? "" : "other tool! ") + (gated ? "" : "gated! ") + "zoomed out: narrowest blob "
+                   + String (narrow, 1) + " px, bodies " + String (bodies2));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ F6 time handles
+    {
+        beginP2 (p2Event());
+        canvas.keyCommand (KeyPress ('t'));
+        refresh();
+        const auto b4 = canvas.noteBox (4);
+        const double b4u0 = shown().notes[4].u0, b4u1 = shown().notes[4].u1;
+        const Point<float> at (b4.getX() + b4.getWidth() * 0.5f, b4.getCentreY());
+        canvas.beginGesture (at, ctrl);
+        canvas.endGesture (at, ctrl);
+        refresh();
+        const auto added = model.lastApplied;
+        const auto& n4 = shown().notes[4];
+        const bool one = n4.timeHandles.size() == 1;
+        const double takeAt = one ? n4.timeHandles[0].first : 0.0, outAt = one ? n4.timeHandles[0].second : 0.0;
+        const auto hx = canvas.xForTime (outAt);
+        const auto hit = canvas.hitAt ({ hx, b4.getCentreY() });
+        const auto hitHead = canvas.hitAt ({ hx + 2.0f, canvas.noteBox (4).getBottom() + 5.0f });      // its head, under the blob
+        const auto hitBelow = canvas.hitAt ({ hx, canvas.noteBox (4).getBottom() + 12.0f });
+        gesture ({ hx, b4.getCentreY() }, { hx + 8.0f, b4.getCentreY() }, none);
+        refresh();
+        const auto moved = model.lastApplied;
+        const auto& m4 = shown().notes[4];
+        const bool movedOk = moved.kind == EditCommand::Kind::timeHandle && m4.timeHandles.size() == 1
+                             && std::abs (m4.timeHandles[0].first - takeAt) < 1.0e-9
+                             && std::abs (m4.timeHandles[0].second - (outAt + 8.0 / canvas.pixelsPerSecond())) < 1.0e-6;
+        png ("note_p2_handles");
+        // far: each side stays within 0.5 - 2 x of its recorded length
+        const auto hx2 = canvas.xForTime (m4.timeHandles[0].second);
+        gesture ({ hx2, b4.getCentreY() }, { hx2 + 400.0f, b4.getCentreY() }, none, false);
+        const auto limit = canvas.getFeedback();
+        canvas.endGesture ({ hx2 + 400.0f, b4.getCentreY() }, none);
+        refresh();
+        const auto& c4 = shown().notes[4];
+        const double h = c4.timeHandles.empty() ? 0.0 : c4.timeHandles[0].second;
+        const double ratioBefore = (h - c4.u0) / (c4.timeHandles.empty() ? 1.0 : c4.timeHandles[0].first - c4.t0);
+        const double ratioAfter = (c4.u1 - h) / (c4.timeHandles.empty() ? 1.0 : c4.t1 - c4.timeHandles[0].first);
+        canvas.beginGesture ({ canvas.xForTime (h), b4.getCentreY() }, none, 2);
+        refresh();
+        const auto removed = model.lastApplied;
+        check ("F6 time handles (박자 tool): Ctrl+click adds one where clicked (timing there unchanged) and pins the note's ends "
+               "where they play (proto time_handle_command), dragging it (its line or its head under the blob) moves its output time (its take time stays), the parts "
+               "beside it stay within 0.5 - 2 x and it says so, a double-click removes it",
+               added.kind == EditCommand::Kind::timeHandle && one && hit.part == NoteEditorView::Part::handle
+                   && hitHead.part == NoteEditorView::Part::handle && hitBelow.part == NoteEditorView::Part::none && movedOk
+                   && (added.changes[0].set & (prop::onsetOut | prop::endOut)) == (prop::onsetOut | prop::endOut)
+                   && std::abs (added.changes[0].onsetOut - b4u0) < 1.0e-9 && std::abs (added.changes[0].endOut - b4u1) < 1.0e-9
+                   && limit.isNotEmpty() && ratioBefore <= 2.0 + 1.0e-6 && ratioAfter >= 0.5 - 1.0e-6
+                   && removed.kind == EditCommand::Kind::timeHandle && removed.changes.size() == 1 && removed.changes[0].timeHandles.empty()
+                   && shown().notes[4].timeHandles.empty(),
+               "take " + String (takeAt, 3) + " out " + String (outAt, 3) + " | " + limit + " | ratios " + String (ratioBefore, 2) + " / "
+                   + String (ratioAfter, 2));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ the inspector's 고급 page (F1 / F2 / F3 / F6 / F7)
+    {
+        beginP2 (p2Event());
+        clickNote (1);
+        refresh();
+        click (*panel.inspectorPage.buttons[1]);
+        refresh();
+        const bool page = insp.getPage() == 1 && insp.gainValue.isVisible() && insp.detailValue.isVisible() && insp.muteButton.isVisible()
+                          && ! insp.pitchValue.isVisible() && ! insp.linkButton.isVisible() && insp.resetButton.isVisible();
+        const auto t1 = insp.transitionValue.getText();
+        const auto reach1 = insp.transitionReach.isVisible() ? insp.transitionReach.getText() : String ("(hidden)");
+        const auto attackReach1 = insp.attackReach.getText();
+        png ("note_p2_inspector");
+        type (insp.gainValue, "-75");
+        const auto gain = model.lastApplied.changes[0];
+        type (insp.formantValue, "+150");
+        const auto formant = model.lastApplied.changes[0];
+        type (insp.transitionValue, "300");
+        const auto transition = model.lastApplied.changes[0];
+        type (insp.attackValue, "50");
+        const auto attack = model.lastApplied.changes[0];
+        type (insp.detailValue, "40");
+        const auto detail = model.lastApplied.changes[0];
+        click (insp.muteButton);
+        refresh();
+        const auto mute = model.lastApplied.changes[0];
+        const bool reachGone = ! insp.transitionReach.isVisible();             // 300 %: as asked
+        type (insp.attackValue, "300");
+        const auto attackTop = model.lastApplied.changes[0];
+        type (insp.attackValue, "50");
+        const auto texts = insp.gainValue.getText() + " | " + insp.formantValue.getText() + " | " + insp.transitionValue.getText() + " | "
+                           + insp.attackValue.getText() + " | " + insp.detailValue.getText();
+        check ("inspector 고급 page: 볼륨 typed -75 -> -60 dB, 포먼트 +150 c, 전환 속도 300 %, 디테일 40 %, [음소거]; 어택 "
+               "within what the note can reach (70 - 160 %: typed 50 -> 70 %, 300 -> 160 %), shown under it; a transition "
+               "below 100 % says how fast it really gets (50 % -> about 59 %); the 기본 rows hidden, the reset row on both "
+               "pages",
+               page && t1 == "50 %" && reach1 == ko (u8"실제로는 약 59 %") && attackReach1 == ko (u8"가능 70 ~ 160 %") && reachGone
+                   && gain.set == prop::gain && gain.gainDb == -60.0 && formant.formantCents == 150.0
+                   && transition.set == prop::transitionIn && transition.transitionIn == 3.0 && attack.attack == 0.7
+                   && attackTop.attack == 1.6 && detail.set == prop::detail && std::abs (detail.detail - 0.4) < 1.0e-9
+                   && mute.set == prop::mute && insp.muteButton.getToggleState()
+                   && texts == "-60.0 dB | " + centsText (150.0) + " | 300 % | 70 % | 40 %",
+               t1 + " | " + reach1 + " | " + attackReach1 + " | " + texts + " | " + String (attackTop.attack, 2));
+        checkLayoutNow ("inspector 고급 page 1040x640");
+        // a value drag on the page: previews, then one command
+        const int previews = model.previewCalls, applies = model.applyCalls;
+        insp.attackValue.onDrag (80.0f, false);
+        insp.attackValue.onDragEnd();
+        refresh();
+        const auto dragged = model.lastApplied.changes[0];
+        const int dragPreviews = model.previewCalls - previews, dragApplies = model.applyCalls - applies;
+        // a note without a legato predecessor: no transition into it
+        clickNote (0);
+        refresh();
+        const bool noTransition = insp.transitionValue.getText() == ko (u8"—") && ! insp.transitionValue.isEnabled();
+        // a note that takes no attack anchor (the model's reach [1, 1]): it says so, the field is off
+        clickNote (8);
+        refresh();
+        bool noAttack = insp.attackReach.getText() == ko (u8"어택을 바꿀 수 없는 음") && ! insp.attackValue.isEnabled();
+        // an empty range (computed, nothing reachable: +inf / -inf): 범위 없음, the field off
+        clickNote (7);
+        refresh();
+        noAttack = noAttack && insp.attackReach.getText() == ko (u8"범위 없음") && ! insp.attackValue.isEnabled();
+        // a long take: EditView without the reach; the inspector asks the model for the notes it shows
+        model.decorate = [] (EditView& v) { for (auto& n : v.notes) n.attackMin = n.attackMax = std::numeric_limits<double>::quiet_NaN(); };
+        model.publish();
+        refresh();
+        const int asked = model.attackCalls;
+        clickNote (1);
+        refresh();
+        const bool onRequest = model.attackCalls > asked && insp.attackReach.getText() == ko (u8"가능 70 ~ 160 %");
+        model.decorate = nullptr;
+        model.publish();
+        refresh();
+        // the reset row: every property of the note, the pinned P2 ones too; the menu has the P2 kinds
+        clickNote (1);
+        refresh();
+        click (insp.resetButton);
+        refresh();
+        const auto all = model.lastApplied.changes[0];
+        const auto ids = menuIds (insp.createResetMenu());
+        clickNote (6);
+        refresh();
+        insp.resetMenuChosen (21);
+        const auto formantOnly = model.lastApplied.changes[0];
+        insp.resetMenuChosen (20);
+        const auto gainOnly = model.lastApplied;
+        check ("inspector 고급: a drag on 어택 (80 px up = 2 x: 70 -> 140 %) previews then commits; a note after a hard boundary "
+               "shows 전환 속도 \"—\" (disabled); a note without an attack anchor says so and one with an empty range says "
+               "\"범위 없음\" (field off); where EditView has no reach the inspector asks the model (EditorActions::attackRange); "
+               "[자동으로 되돌리기] takes the P2 pins too; the menu has 볼륨·음소거 / 포먼트 / 전환 / 어택 / 디테일 / 시간 손잡이 "
+               "(14 items) and each resets only its kind",
+               dragPreviews > 0 && dragApplies == 1 && dragged.set == prop::attack
+                   && std::abs (dragged.attack - 1.4) < 1.0e-9 && noTransition && noAttack && onRequest
+                   && all.reset == (prop::editable | prop::gain | prop::mute | prop::formant | prop::transitionIn | prop::attack | prop::detail)
+                   && ids.size() == 14 && formantOnly.reset == prop::formant && formantOnly.set == 0,
+               String (dragged.attack, 2) + " | " + String::toHexString ((int) all.reset) + " | " + String ((int) ids.size()) + " | "
+ + String ((int) gainOnly.changes.size()) + " | previews " + String (dragPreviews) + " applies "
+                   + String (dragApplies) + " | noTransition " + String ((int) noTransition) + " ("
+                   + insp.transitionValue.getText() + ") | formant reset " + String::toHexString ((int) formantOnly.reset) + "/"
+                   + String::toHexString ((int) formantOnly.set) + " | noAttack " + String ((int) noAttack) + " onRequest "
+                   + String ((int) onRequest) + " (" + insp.attackReach.getText() + ")");
+        click (*panel.inspectorPage.buttons[0]);
+        refresh();
+    }
+
+    //------------------------------------------------------------------ F4 음정 맞춤
+    {
+        beginP2 (p2Event());
+        canvas.setSelection ({ 0, 1, 2, 3 });
+        refresh();
+        auto& mp = panel.macroPanel;
+        const auto before = model.state.edit;               // (the model then shows the macro's preview composed)
+        const auto& e0 = *before;
+        click (panel.macroButton);
+        refresh();
+        const bool open = mp.isVisible() && canvas.isModal() && mp.scopeChoice.getSelected() == 0;
+        png ("note_p2_macro");                              // (its defaults: 100 %, 0 %, 반음, the selection)
+        // 100 %: every unedited selected note onto its semitone; note 1 (its pitch tuned by hand) left alone
+        const auto& pv = shown();
+        bool onSemitone = true;
+        for (int i : { 0, 2, 3 })
+            onSemitone = onSemitone && std::abs (std::fmod (pv.notes[(size_t) i].centre, 100.0)) < 1.0e-6;
+        const bool pinnedKept = pv.notes[1].centre == e0.notes[1].centre;
+        const int changed = mp.changedNotes();
+        // half way, drift halved, the edited note included
+        ui::PitchMacro m;
+        m.centrePct = 50.0;
+        m.driftReductionPct = 50.0;
+        m.includeEdited = true;
+        mp.setMacro (m);
+        const auto half = canvas.pitchMacroCommand (m);
+        bool halfOk = half.changes.size() == 4;
+        for (const auto& ch : half.changes)
+        {
+            const auto& n = e0.notes[(size_t) ch.index];
+            const double target = 100.0 * std::round (n.centre / 100.0);
+            const double drift0 = (n.pinned & prop::drift) != 0 ? n.driftPct : n.driftStartPct;
+            // the flag on the notes the macro tunes, not on the one tuned by hand (note 1: it stays so)
+            const bool flag = (ch.set & prop::macroPitch) != 0;
+            halfOk = halfOk && std::abs (ch.centre - std::round ((n.centre + 0.5 * (target - n.centre)) * 100.0) / 100.0) < 1.0e-6
+                     && ch.driftPct == (double) roundToInt (drift0 * 0.5) && (ch.set & (prop::centre | prop::drift)) == (prop::centre | prop::drift)
+                     && flag == (ch.index != 1);
+        }
+        // the target 기준 음: each note's ghost
+        m.centrePct = 100.0;
+        m.driftReductionPct = 0.0;
+        m.target = ui::PitchMacro::Target::ghost;
+        mp.setMacro (m);
+        const auto ref = canvas.pitchMacroCommand (m);
+        bool refOk = ! ref.changes.empty();
+        for (const auto& ch : ref.changes)
+            refOk = refOk && std::any_of (e0.ghosts.begin(), e0.ghosts.end(), [&] (const EditGhost& g) { return g.centre == ch.centre; });
+        // keys while it is open: the view's keys do nothing, Space still goes to the host; a click on the notes does nothing
+        const bool keys = canvas.keyCommand (KeyPress ('p')) && canvas.getTool() == EditTool::select
+                          && ! canvas.keyCommand (KeyPress (KeyPress::spaceKey));
+        const auto selBefore = canvas.getSelection();
+        canvas.beginGesture (canvas.noteBox (6).getCentre(), none);
+        canvas.endGesture (canvas.noteBox (6).getCentre(), none);
+        const bool blocked = canvas.getSelection() == selBefore;
+        checkLayoutNow ("음정 맞춤 open 1040x640");
+        const int labels = (int) model.labels.size(), applies = model.applyCalls;
+        click (mp.applyButton);
+        refresh();
+        const auto applied = model.lastApplied;
+        const bool oneStep = model.applyCalls == applies + 1 && (int) model.labels.size() == labels + 1
+                             && applied.kind == EditCommand::Kind::correctPitch && applied.macro.target == ui::PitchMacro::Target::ghost
+                             && ! mp.isVisible() && ! canvas.isModal();
+        // the macro's notes carry its flag (they do not count as tuned by hand); a pitch set by hand clears it
+        const bool flagged = (model.ev.pins[0].set & prop::macroPitch) != 0 && (model.ev.pins[2].set & prop::macroPitch) != 0
+                             && (model.ev.pins[1].set & prop::macroPitch) == 0;
+        check ("F4 음정 맞춤: opens over the notes (the selection; the view takes no clicks or editing keys, Space still goes to "
+               "the host); 100 % puts every unedited note on its semitone and leaves the hand-tuned one; 50 % / 흔들림 50 % "
+               "with the edited note: half way, drift halved; 기준 음: each note's ghost; [적용] = one undo step; the notes it "
+               "tuned carry the macroPitch flag (8192), the hand-tuned one not",
+               open && onSemitone && pinnedKept && changed == 3 && halfOk && refOk && keys && blocked && oneStep && flagged,
+               "changed " + String (changed) + ", half " + String ((int) half.changes.size()) + ", ref " + String ((int) ref.changes.size())
+                   + " | open " + String ((int) open) + " semitone " + String ((int) onSemitone) + " kept " + String ((int) pinnedKept)
+                   + " halfOk " + String ((int) halfOk) + " refOk " + String ((int) refOk) + " keys " + String ((int) keys) + " blocked "
+                   + String ((int) blocked) + " oneStep " + String ((int) oneStep) + " flagged " + String ((int) flagged) + " (applies "
+                   + String (model.applyCalls - applies) + " labels " + String ((int) model.labels.size() - labels) + " kind "
+                   + String ((int) applied.kind) + " target " + String ((int) applied.macro.target) + " visible "
+                   + String ((int) mp.isVisible()) + " modal " + String ((int) canvas.isModal()) + ")");
+        // [취소] and Esc: nothing applied, the preview gone
+        canvas.setSelection ({});
+        refresh();
+        click (panel.macroButton);
+        refresh();
+        const bool allNotes = mp.scopeChoice.getSelected() == 1 && ! mp.scopeChoice.buttons[0]->isEnabled() && mp.changedNotes() > 0;
+        const int applies2 = model.applyCalls;
+        click (mp.cancelButton);
+        refresh();
+        const bool cancelled = model.applyCalls == applies2 && ! mp.isVisible() && canvas.shownEdit() == model.state.edit.get();
+        click (panel.macroButton);
+        refresh();
+        canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        refresh();
+        const bool escaped = model.applyCalls == applies2 && ! mp.isVisible() && ! canvas.isModal();
+        check ("F4: with nothing selected it covers every note; [취소] and Esc apply nothing and drop the preview",
+               allNotes && cancelled && escaped);
+        // the low window: the wide form
+        applySize (kMinWidth, kMinHeight, 1.0f);
+        refresh();
+        panel.toolMenuChosen (NoteEditorPanel::kMenuMacro);
+        refresh();
+        const bool wide = mp.isVisible() && mp.isWide() && mp.getHeight() == PitchMacroPanel::kWideHeight
+                          && panel.getLocalBounds().contains (mp.getBounds()) && panel.shade.isVisible();
+        checkLayoutNow ("음정 맞춤 open 900x330");
+        png ("note_p2_macro_compact");
+        check ("F4 in the compact layout (from the 더 보기 menu): its wide, low form over the toolbar and the note view, the "
+               "rest of the editor shaded", wide, mp.getBounds().toString() + " in " + panel.getLocalBounds().toString());
+        click (mp.cancelButton);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+    }
+
+    //------------------------------------------------------------------ F5 key / scale
+    {
+        beginP2 (p2Event());
+        auto& sc = panel.scaleChooser;
+        click (panel.scaleButton);
+        refresh();
+        const bool open = sc.isVisible() && canvas.isModal();
+        click (*sc.keyButtons[9]);                          // A (major by default)
+        (void) snapshot (frame);
+        const auto stA = canvas.lastPaint();
+        const bool preview = canvas.gridScale() == EditScale { EditScale::Type::major, 9 } && stA.scaleLanes > 0 && stA.offScaleLanes > 0;
+        // 기준에서 찾기: asked; the best three offered with their scores, the first chosen, another a click away
+        model.suggestDeferred = true;
+        click (sc.suggestButton);
+        refresh();
+        const bool asking = model.suggestCalls == 1 && sc.suggestionLabel.getText().contains (ko (u8"찾는 중"))
+                            && ! sc.suggestionButtons[0]->isVisible() && ! sc.suggestButton.isEnabled();
+        model.answerSuggestion();
+        refresh();
+        const auto sugs = model.suggestions;
+        const auto sug = sugs.empty() ? EditScale() : sugs[0].scale;
+        bool everyGhost = sug.isSet();
+        for (const auto& g : model.ev.ghosts)
+            everyGhost = everyGhost && sug.contains (roundToInt (g.centre / 100.0));
+        bool offered = sugs.size() == 3 && sugs[0].score >= sugs[1].score && sugs[1].score >= sugs[2].score;
+        for (int i = 0; i < 3 && offered; ++i)
+            offered = sc.suggestionButtons[i]->isVisible() && sc.suggestionButtons[i]->getButtonText().startsWith (scaleName (sugs[(size_t) i].scale))
+                      && sc.suggestionButtons[i]->getButtonText().endsWith (String (sugs[(size_t) i].score, 2))
+                      && sc.suggestionButtons[i]->getToggleState() == (i == 0);
+        const bool firstChosen = sc.getScale() == sug && ! sc.suggestionLabel.isVisible();
+        click (*sc.suggestionButtons[1]);
+        const bool second = sugs.size() > 1 && sc.getScale() == sugs[1].scale && sc.suggestionButtons[1]->getToggleState()
+                            && ! sc.suggestionButtons[0]->getToggleState() && canvas.gridScale() == sugs[1].scale;
+        click (*sc.suggestionButtons[0]);
+        const bool used = sc.getScale() == sug && offered && firstChosen && second;
+        checkLayoutNow ("scale chooser open 1040x640");
+        png ("note_p2_scale");
+        click (sc.applyButton);
+        refresh();
+        const auto applied = model.lastApplied;
+        const bool set = applied.kind == EditCommand::Kind::setScale && applied.scale == sug && shown().scale == sug && ! sc.isVisible()
+                         && panel.scaleButton.getButtonText() == ko (u8"스케일: ") + scaleName (sug);
+        check ("F5 scale chooser: the grid previews the choice (lanes off the scale shaded), 기준에서 찾기 asks the model "
+               "(\"찾는 중\" until it answers), offers its best three keys with their scores (owner decision 2026-12-23) with "
+               "the first chosen and another a click away; the first holds every ghost note; [적용] sets it (one step), the "
+               "button names it",
+               open && preview && asking && everyGhost && used && set,
+               (sugs.size() == 3 ? suggestionsText (sugs) : String ((int) sugs.size()) + " suggestions") + " | offered "
+                   + String ((int) offered) + " first " + String ((int) firstChosen) + " second " + String ((int) second) + " | "
+                   + panel.scaleButton.getButtonText());
+        // the scale snap: a drag lands on the scale's notes; a double-click onto the nearest one
+        click (*panel.snapChoice.buttons[(int) SnapMode::scale]);
+        canvas.keyCommand (KeyPress ('p'));
+        const auto c4 = canvas.noteBox (4).getCentre();
+        bool onScale = true;
+        for (float dy : { -30.0f, -55.0f, 40.0f })
+        {
+            gesture (c4, c4.translated (0.0f, dy), none);
+            refresh();
+            const double cents = model.lastApplied.changes[0].centre;
+            onScale = onScale && std::abs (std::fmod (cents, 100.0)) < 1.0e-6 && sug.contains (roundToInt (cents / 100.0));
+            canvas.keyCommand (KeyPress ('z', ModifierKeys::commandModifier, 0));
+            refresh();
+        }
+        canvas.setTool (EditTool::select);
+        canvas.beginGesture (canvas.noteBox (8).getCentre(), none, 2);
+        refresh();
+        const double dbl = model.lastApplied.changes[0].centre;
+        check ("F5 맞춤 '스케일': pitch drags land on the scale's notes, a double-click snaps to the nearest one",
+               onScale && sug.contains (roundToInt (dbl / 100.0)) && std::abs (std::fmod (dbl, 100.0)) < 1.0e-6, String (dbl, 1));
+        // a custom scale: the degrees chosen one by one, the tonic always in; [취소] keeps the event's
+        click (panel.scaleButton);
+        sc.typeMenuChosen ((int) EditScale::Type::custom);
+        const auto before = sc.getScale().degrees();
+        click (*sc.degreeButtons[1]);
+        click (*sc.degreeButtons[0]);
+        const auto after = sc.getScale().degrees();
+        const bool custom = sc.getScale().type == EditScale::Type::custom && after == (before ^ 2u) && (after & 1u) != 0
+                            && sc.degreeButtons[1]->isVisible();
+        checkLayoutNow ("scale chooser custom 1040x640");
+        png ("note_p2_scale_custom");
+        const int applies = model.applyCalls;
+        click (sc.cancelButton);
+        refresh();
+        check ("F5 사용자 지정: each degree toggles (the tonic stays), [취소] keeps the event's scale and the grid shows it again",
+               custom && model.applyCalls == applies && shown().scale == sug && canvas.gridScale() == sug,
+               String::toHexString ((int) before) + " -> " + String::toHexString ((int) after));
+        // the compact layout: the wide form
+        applySize (kMinWidth, kMinHeight, 1.0f);
+        refresh();
+        panel.toolMenuChosen (NoteEditorPanel::kMenuScale);
+        refresh();
+        const bool wide = sc.isVisible() && sc.isWide() && panel.getLocalBounds().contains (sc.getBounds()) && panel.shade.isVisible();
+        checkLayoutNow ("scale chooser open 900x330");
+        png ("note_p2_scale_compact");
+        check ("F5 in the compact layout (from the 더 보기 menu): its wide, low form over the toolbar and the note view", wide,
+               sc.getBounds().toString() + " in " + panel.getLocalBounds().toString());
+        click (sc.cancelButton);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        model.suggestDeferred = false;
+    }
+
+    //------------------------------------------------------------------ F8 the track view
+    {
+        auto middle = p2Event();
+        middle.count = 3;
+        middle.index = 1;
+        beginP2 (middle, { otherEvent (6, 0, 4.0, 4.5, -200.0, 5), otherEvent (8, 2, 20.0, 5.0, 300.0, 6) });
+        const int calls = model.trackViewCalls;
+        click (panel.trackViewButton);
+        refresh();
+        const auto& tv = shown();
+        int notes = 0;
+        for (const auto& e : model.state.trackEdits)
+            notes += (int) e->notes.size();
+        (void) snapshot (frame);
+        const auto& st = canvas.lastPaint();
+        const bool merged = panel.isTrackView() && model.trackViewCalls == calls + 1 && model.state.trackEdits.size() == 3
+                            && (int) tv.notes.size() == notes && tv.eventSpans.size() == 3 && st.eventBorders == 3
+                            && std::abs (tv.songStart - 4.0) < 1.0e-9 && std::abs (tv.eventSpans[1].first - 8.0) < 1.0e-9
+                            && std::abs (tv.length - 21.0) < 1.0e-9;
+        bool sorted = true;
+        for (size_t i = 1; i < tv.notes.size(); ++i)
+            sorted = sorted && tv.notes[i].t0 > tv.notes[i - 1].t0 && tv.notes[i].u0 > tv.notes[i - 1].u0;
+        check ("F8 track view: [트랙 보기] asks the model for the track's events and shows them on the song timeline (3 events, "
+               "every note, the gaps shaded, the edges drawn, ruler from the first event's start)",
+               merged && sorted, String ((int) tv.notes.size()) + " notes, " + String ((int) tv.eventSpans.size()) + " events, borders "
+                                     + String (st.eventBorders) + ", length " + String (tv.length, 2));
+        checkLayoutNow ("track view 1040x640");
+        png ("note_p2_track");
+        // editing: a pitch drag on a note of the last event goes to that event (its own index and identity)
+        canvas.keyCommand (KeyPress ('p'));
+        const int k = (int) tv.notes.size() - 2;            // the last event's second-to-last note
+        const auto ck = canvas.noteBox (k).getCentre();
+        gesture (ck, ck.translated (0.0f, -2.0f * canvas.laneHeight()), none);
+        refresh();
+        const auto pitch = model.lastApplied;
+        const auto& ev8 = model.others[1];
+        const bool pitchOk = pitch.changes.size() == 1 && pitch.changes[0].eventId == 8 && pitch.changes[0].index == 4
+                             && std::abs (pitch.changes[0].t0 - ev8.rec[4].t0) < 1.0e-9 && (ev8.pins[4].set & prop::centre) != 0
+                             && model.ev.pins[4].set == p2Event().pins[4].set;
+        // a time move of the last event's note 1 (merged 15; Alt: no snap): its output time comes back in the event's own
+        // time (16 s earlier), the merged view shows it at the song's
+        canvas.keyCommand (KeyPress ('t'));
+        const int m15 = (int) shown().notes.size() - 5;    // (tv is gone: every new state of the model is a new view)
+        const auto c1 = canvas.noteBox (m15).getCentre();
+        const double u0Before = shown().notes[(size_t) m15].u0;
+        const int applies0 = model.applyCalls;
+        gesture (c1, c1.translated (6.0f, 0.0f), ModifierKeys (ModifierKeys::altModifier), false);
+        const auto timeSaid = canvas.getFeedback();
+        canvas.endGesture (c1.translated (6.0f, 0.0f), ModifierKeys (ModifierKeys::altModifier));
+        const int timeApplies = model.applyCalls - applies0;
+        refresh();
+        const auto time = model.lastApplied;
+        const double moveBy = 6.0 / canvas.pixelsPerSecond();
+        const bool timeOk = time.changes.size() == 1 && time.changes[0].eventId == 8 && time.changes[0].index == 1
+                            && std::abs (time.changes[0].onsetOut + 16.0 - (u0Before + moveBy)) < 1.0e-6
+                            && std::abs (model.others[1].pins[1].onset - time.changes[0].onsetOut) < 1.0e-9
+                            && std::abs (shown().notes[(size_t) m15].u0 - (u0Before + moveBy)) < 1.0e-6;
+        // the selection stays on the moved note; undo goes back
+        const bool kept = canvas.getSelection() == std::vector<int> { m15 };
+        canvas.keyCommand (KeyPress ('z', ModifierKeys::commandModifier, 0));
+        refresh();
+        const bool undone = (model.others[1].pins[1].set & prop::onsetOut) == 0;
+        check ("F8 editing in the track view: a pitch drag on the last event's note goes to that event (its index, its identity), "
+               "a time move of another of its notes comes back in that event's own time (16 s before the song's), the "
+               "selection stays, undo works",
+               pitchOk && timeOk && kept && undone,
+               String (pitch.changes.empty() ? 0 : (int) pitch.changes[0].eventId) + " / " + String (pitch.changes.empty() ? -1 : pitch.changes[0].index)
+                   + " | " + String (time.changes.empty() ? 0 : (int) time.changes[0].eventId) + " / "
+                   + String (time.changes.empty() ? 0.0 : time.changes[0].onsetOut, 3) + " | pitch " + String ((int) pitchOk) + " time "
+                   + String ((int) timeOk) + " kept " + String ((int) kept) + " undone " + String ((int) undone) + " | u0 "
+                   + String (u0Before, 3) + " + " + String (moveBy, 3) + " | " + timeSaid + " | applies " + String (timeApplies));
+        canvas.setTool (EditTool::select);
+        // back to the event: its own view again
+        click (panel.trackViewButton);
+        refresh();
+        check ("F8: [트랙 보기] off goes back to the event's own view (the model stops sending the track's events)",
+               ! panel.isTrackView() && model.state.trackEdits.empty() && shown().eventId == middle.id && shown().eventSpans.empty());
+    }
+
+    //------------------------------------------------------------------ the P2 panels at every size, both themes
+    {
+        StringArray bad;
+        int macroWide = 0, scaleWide = 0, pages = 0;
+        for (auto th : { ThemeId::Sakura, ThemeId::Dark })
+        {
+            theme->setTheme (th);
+            for (auto [w, h, sc] : sizes)
+            {
+                beginP2 (p2Event());
+                applySize (w, h, sc);
+                refresh();
+                const String key = String (themeName (th)) + " " + String (w) + "x" + String (h) + " " + String (roundToInt (sc * 100.0f)) + "%";
+                clickNote (1);
+                refresh();
+                if (panel.inspectorPage.isVisible())
+                {
+                    click (*panel.inspectorPage.buttons[1]);
+                    refresh();
+                    ++pages;
+                    if (const auto pr = problemsNow(); ! pr.isEmpty())
+                        bad.add (key + " 고급 page: " + pr[0]);
+                    click (*panel.inspectorPage.buttons[0]);
+                    refresh();
+                }
+                const bool picture = th == ThemeId::Dark && w == kDefaultWidth && h == kDefaultHeight && sc == 1.0f;
+                if (picture)
+                {
+                    canvas.setSelection ({ 0, 1, 2, 3 });
+                    refresh();
+                }
+                panel.openPitchMacro();
+                panel.macroPanel.setMacro ({});         // (its defaults: it keeps the last choices otherwise)
+                refresh();
+                macroWide += panel.macroPanel.isWide() ? 1 : 0;
+                if (const auto pr = problemsNow(); ! pr.isEmpty())
+                    bad.add (key + " 음정 맞춤: " + pr[0]);
+                if (! panel.macroPanel.isVisible() || ! panel.getLocalBounds().contains (panel.macroPanel.getBounds()))
+                    bad.add (key + " 음정 맞춤 outside the editor " + panel.macroPanel.getBounds().toString());
+                if (picture)
+                    png ("note_p2_macro_dark");
+                panel.macroPanel.close (false);
+                panel.openScaleChooser();
+                if (picture)
+                {
+                    click (panel.scaleChooser.suggestButton);   // (the model answers at once: three keys, the first chosen)
+                    refresh();
+                    png ("note_p2_scale_dark");
+                }
+                panel.scaleChooser.typeMenuChosen ((int) EditScale::Type::custom);     // (its tallest form)
+                refresh();
+                scaleWide += panel.scaleChooser.isWide() ? 1 : 0;
+                if (const auto pr = problemsNow(); ! pr.isEmpty())
+                    bad.add (key + " scale chooser: " + pr[0]);
+                if (! panel.scaleChooser.isVisible() || ! panel.getLocalBounds().contains (panel.scaleChooser.getBounds()))
+                    bad.add (key + " scale chooser outside the editor " + panel.scaleChooser.getBounds().toString());
+                panel.scaleChooser.close (false);
+                refresh();
+            }
+        }
+        theme->setTheme (ThemeId::Sakura);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check ("P2 panels at 8 sizes / scales in both themes: the inspector's 고급 page, 음정 맞춤 and the scale chooser (its "
+               "custom form) laid out without clipping or overlap, inside the editor (tall over the note view, wide and low "
+               "where it is short)",
+               bad.isEmpty() && macroWide > 0 && macroWide < 16 && scaleWide > 0 && scaleWide < 16 && pages > 0,
+               String (pages) + " 고급 pages, wide 음정 맞춤 " + String (macroWide) + " / 16, wide scale " + String (scaleWide)
+                   + " / 16" + (bad.isEmpty() ? String() : " | " + bad.joinIntoString (" | ")));
+    }
+
+    // back to the plain scene for whatever comes next
+    model.stopEditing();
+    model.state = sampleState();
+    theme->setTheme (ThemeId::Sakura);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+}
+
+/** The note editor in use (quality round 2026-12-23: each of these was wrong while the checks above passed): values typed
+    while the window's state keeps coming, keys faster than the renders, clicks that slip, switches over several notes,
+    transitions that cannot be changed, times that did not come out as asked, notes that arrive after the window opened,
+    the track view's resets, and that the hint bar really shows what the editor has to say. */
+static void noteEditorUseTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                                const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                                const CheckFn& checkFn)
+{
+    say ("note editor in use");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto begin = [&] (const FakeEvent& e, std::vector<FakeEvent> others = {})
+    {
+        panel.setTrackView (false);
+        model.decorate = nullptr;
+        model.state = sampleState();
+        model.state.params.pitchAmount = 0.7;
+        model.state.params.timingAmount = 0.8;
+        model.state.params.link = false;
+        model.state.features = feature::all;
+        model.startEditing (e, std::move (others));
+        refresh();
+        canvas.setTool (EditTool::select);
+        canvas.setSnap (SnapMode::semitone);
+        canvas.setSelection ({});
+        canvas.fitEvent();
+        refresh();
+    };
+    auto clickNote = [&] (int i, ModifierKeys mods = {})
+    {
+        const auto c = canvas.noteBox (i).getCentre();
+        canvas.beginGesture (c, mods);
+        canvas.endGesture (c, mods);
+        refresh();
+    };
+    auto type = [&] (ValueField& f, const String& text)
+    {
+        f.showEditor();
+        if (auto* ed = f.getCurrentTextEditor())
+            ed->setText (text, false);
+        f.hideEditor (false);
+        settle();
+        refresh();
+    };
+    auto key = [&] (int code, ModifierKeys mods = {}) { canvas.keyCommand (KeyPress (code, mods, 0)); view.setState (model.state); };
+    auto shown = [&] () -> const EditView& { return *canvas.shownEdit(); };
+    auto change = [&] { return model.lastApplied.changes.empty() ? NoteChange() : model.lastApplied.changes[0]; };
+    // what the hint bar shows now, wherever the mouse is
+    auto hintBar = [&] { view.runTimerNow(); return view.hintLabel.getText(); };
+    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto png = [&] (const String& name)
+    {
+        (void) snapshot (frame);
+        MessageManager::getInstance()->runDispatchLoopUntil (150);
+        String err;
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    const ModifierKeys none, ctrl (ModifierKeys::commandModifier);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    //------------------------------------------------------------------ typing while the state comes in (every 66 ms)
+    {
+        begin (p2Event());
+        clickNote (1);
+        StringArray closed;
+        auto typeSlowly = [&] (ValueField& f, const String& name, const String& text)
+        {
+            f.showEditor();
+            for (int n = 1; n <= text.length(); ++n)
+            {
+                if (auto* ed = f.getCurrentTextEditor())
+                    ed->setText (text.substring (0, n), false);
+                model.publish();
+                refresh();
+                refresh();
+                if (auto* ed = f.getCurrentTextEditor(); ed == nullptr || ed->getText() != text.substring (0, n))
+                    closed.add (name);
+            }
+            f.hideEditor (false);
+            refresh();
+        };
+        const double c1 = shown().notes[1].centre;
+        const int applies = model.applyCalls;
+        typeSlowly (insp.pitchValue, "pitch", "+1");
+        const bool pitch = model.applyCalls == applies + 1 && std::abs (change().centre - (c1 + 100.0)) < 1.0e-6;
+        typeSlowly (insp.timingValue, "timing", "15");
+        typeSlowly (insp.lengthValue, "length", "95");
+        typeSlowly (insp.driftValue, "drift", "40");
+        typeSlowly (insp.vibratoValue, "vibrato", "60");
+        typeSlowly (insp.pitchStrengthValue, "pitch strength", "50");
+        typeSlowly (insp.timingStrengthValue, "timing strength", "50");
+        click (*panel.inspectorPage.buttons[1]);
+        refresh();
+        typeSlowly (insp.gainValue, "gain", "-3");
+        typeSlowly (insp.formantValue, "formant", "50");
+        typeSlowly (insp.transitionValue, "transition", "200");
+        typeSlowly (insp.attackValue, "attack", "90");
+        typeSlowly (insp.detailValue, "detail", "30");
+        click (*panel.inspectorPage.buttons[0]);
+        refresh();
+        check ("typing at normal speed: every value field (12) stays open with its text while the window's state comes in; +1 = one "
+               "semitone up, each field one command", closed.isEmpty() && pitch && model.applyCalls == applies + 12,
+               (closed.isEmpty() ? String ("none closed") : "closed: " + closed.joinIntoString (", ")) + "; " + String (c1, 1) + " -> "
+                   + String (change().centre, 1) + ", " + String (model.applyCalls - applies) + " commands");
+    }
+
+    //------------------------------------------------------------------ typed texts that are no value, values past their limit
+    {
+        begin (sampleEvent());
+        clickNote (0);
+        const int applies = model.applyCalls;
+        StringArray silent;
+        struct Case { ValueField* field; const char* text; const char* says; };
+        for (const auto& c : { Case { &insp.pitchValue, "H4", u8"음 이름을 읽지 못해" }, Case { &insp.pitchValue, u8"라4", u8"음 이름을 읽지 못해" },
+                               Case { &insp.pitchValue, "A", u8"음 이름을 읽지 못해" }, Case { &insp.pitchValue, "4", u8"음 이름을 읽지 못해" },
+                               Case { &insp.vibratoValue, u8"많이", u8"숫자를 읽지 못해" }, Case { &insp.timingValue, "ms", u8"숫자를 읽지 못해" } })
+        {
+            canvas.showNotice ({});
+            type (*c.field, ko (c.text));
+            if (const auto said = hintBar(); ! said.contains (ko (c.says)) || ! fitsHintBar (said))
+                silent.add (ko (c.text) + " -> \"" + said + "\"");
+        }
+        const bool nothingSent = model.applyCalls == applies;
+        type (insp.pitchValue, "C8");                       // three octaves up: an octave above the recording is the limit
+        const auto said = hintBar();
+        const bool stopped = std::abs (change().centre - (shown().notes[0].originalCentre + 1200.0)) < 1.0e-6 && said.contains ("1200");
+        type (insp.pitchValue, "C-1");
+        const bool low = std::abs (change().centre - (shown().notes[0].originalCentre - 1200.0)) < 1.0e-6;
+        type (insp.pitchValue, "A4");
+        const bool over = hintBar() != said && change().centre == 6900.0;
+        check (ko (u8"typed texts that are no value (H4, 라4, A, 4; 많이, ms) change nothing and the hint bar says so; a pitch past an octave "
+                   "(C8, C-1) stops there and says why; the next value that fits clears it"),
+               silent.isEmpty() && nothingSent && stopped && low && over && fitsHintBar (said),
+               silent.joinIntoString (" | ") + " | " + String (model.applyCalls - applies) + " commands | " + said);
+    }
+
+    //------------------------------------------------------------------ the resets of 박자 and 길이 are each their own
+    {
+        auto e = sampleEvent();
+        begin (e);
+        const auto n8 = shown().notes[8];
+        const double len = n8.autoU1 - n8.autoU0;
+        e.pins[8].set = prop::onsetOut | prop::endOut;      // moved 40 ms later and 60 ms longer
+        e.pins[8].onset = n8.autoU0 + 0.04;
+        e.pins[8].end = n8.autoU1 + 0.10;
+        begin (e);
+        clickNote (8);
+        click (insp.lengthReset);
+        refresh();
+        const auto length = change();
+        const bool kept = length.set == (prop::onsetOut | prop::endOut) && std::abs (length.onsetOut - (n8.autoU0 + 0.04)) < 1.0e-6
+                          && std::abs (length.endOut - length.onsetOut - len) < 1.0e-6;
+        click (insp.timingReset);
+        refresh();
+        const auto both = change();
+        begin (e);
+        clickNote (8);
+        click (insp.timingReset);
+        refresh();
+        const auto place = change();
+        check (ko (u8"↺ of 길이 gives the note its automatic length where it is, ↺ of 박자 its automatic place with its length; once "
+                   "neither is changed both ends are automatic again"),
+               kept && both.set == 0 && both.reset == (prop::onsetOut | prop::endOut) && std::abs (place.onsetOut - n8.autoU0) < 1.0e-6
+                   && std::abs (place.endOut - place.onsetOut - (len + 0.06)) < 1.0e-6,
+               "onset " + String ((length.onsetOut - n8.autoU0) * 1000.0, 1) + " ms, length " + String ((length.endOut - length.onsetOut - len) * 1000.0, 1)
+                   + " ms | " + String ((place.onsetOut - n8.autoU0) * 1000.0, 1) + " ms, " + String ((place.endOut - place.onsetOut - len) * 1000.0, 1) + " ms");
+    }
+
+    //------------------------------------------------------------------ a click that slips
+    {
+        begin (p2Event());
+        StringArray wrong;
+        auto slip = [&] (EditTool t, Point<float> by)
+        {
+            canvas.setTool (t);
+            const int applies = model.applyCalls;
+            const auto c = canvas.noteBox (6).getCentre();
+            canvas.beginGesture (c, none);
+            canvas.dragGesture (c + by * 0.5f, none);
+            canvas.dragGesture (c + by, none);
+            canvas.endGesture (c + by, none);
+            refresh();
+            return model.applyCalls - applies;
+        };
+        for (auto t : { EditTool::pitch, EditTool::drift, EditTool::vibrato, EditTool::gain, EditTool::formant })
+            if (slip (t, { 8.0f, 2.0f }) != 0 || slip (t, { 0.0f, -3.0f }) != 0 || slip (t, { 1.0f, -9.0f }) != 1)
+                wrong.add (toolName (t));
+        if (slip (EditTool::time, { 2.0f, 8.0f }) != 0 || slip (EditTool::time, { 3.0f, 0.0f }) != 0 || slip (EditTool::time, { 9.0f, 1.0f }) != 1)
+            wrong.add (toolName (EditTool::time));
+        canvas.setTool (EditTool::select);
+        check (ko (u8"a click whose hand slips 8 px across what the tool changes (sideways with 음높이, up with 박자) or 3 px along it "
+                   "changes nothing; 9 px along it is a drag"), wrong.isEmpty(), wrong.joinIntoString (", "));
+    }
+
+    //------------------------------------------------------------------ a double-click where a single click acts
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::split);
+        const int applies = model.applyCalls, notes = (int) shown().notes.size();
+        const auto c = canvas.noteBox (8).getCentre();
+        auto press = [&] (Point<float> at, int clicks)
+        {
+            canvas.beginGesture (at, none, clicks);
+            canvas.endGesture (at, none);
+            refresh();
+        };
+        press (c, 1);
+        press (c, 2);
+        const int split = (int) shown().notes.size(), once = model.applyCalls - applies;
+        press (c, 1);                                       // (on the new boundary: a press of its own, then the second click)
+        press (c, 2);
+        const int merged = (int) shown().notes.size();
+        canvas.setTool (EditTool::select);
+        check (ko (u8"나누기: a double-click inside a note splits it once (one step to undo); a double-click on the boundary merges the two"),
+               split == notes + 1 && once == 1 && merged == notes && model.applyCalls - applies == 2,
+               String (notes) + " -> " + String (split) + " (" + String (once) + " edit) -> " + String (merged) + " notes");
+    }
+
+    //------------------------------------------------------------------ keys faster than the renders
+    {
+        begin (sampleEvent());
+        clickNote (8);
+        const auto n8 = shown().notes[8];
+        const int applies = model.applyCalls;
+        model.holdBack = true;                              // (a held key repeats every 33 ms, a render takes 0.1 s and more)
+        for (int k = 0; k < 10; ++k)
+            key (KeyPress::upKey);
+        const double up = change().centre;
+        for (int k = 0; k < 10; ++k)
+            key (KeyPress::rightKey);
+        const double later = change().onsetOut;
+        for (int k = 0; k < 5; ++k)
+            key (KeyPress::upKey);
+        const double top = change().centre;                 // (1200 cents above the recording: the limit)
+        key (KeyPress::downKey);
+        const double down = change().centre;
+        const int sent = model.applyCalls - applies;
+        model.holdBack = false;
+        model.publish();
+        refresh();
+        const bool arrived = std::abs (shown().notes[8].centre - down) < 1.0e-6 && std::abs (shown().notes[8].u0 - later) < 1.0e-6;
+        key (KeyPress::downKey);
+        refresh();
+        const bool goesOn = std::abs (change().centre - (down - 100.0)) < 1.0e-6;
+        // another event before the last key's render came: its keys start from its own note
+        model.holdBack = true;
+        key (KeyPress::upKey);
+        model.holdBack = false;
+        auto other = otherEvent (6, 0, 4.0, 4.5, -200.0, 5);
+        begin (other);
+        clickNote (4);
+        const double c4 = shown().notes[4].centre;
+        key (KeyPress::upKey);
+        const bool own = std::abs (change().centre - (c4 + 100.0)) < 1.0e-6;
+        refresh();
+        // a key right after another edit of the note goes on from what that edit asked for
+        begin (sampleEvent());
+        clickNote (8);
+        const auto was = shown().notes[8];
+        key (KeyPress::upKey);
+        refresh();
+        model.holdBack = true;
+        canvas.setTool (EditTool::pitch);
+        const auto from = canvas.noteBox (8).getCentre();
+        canvas.beginGesture (from, none);
+        canvas.dragGesture (from.translated (0.0f, 3.0f * canvas.laneHeight()), none);
+        canvas.endGesture (from.translated (0.0f, 3.0f * canvas.laneHeight()), none);
+        refresh();
+        const double dragged = change().centre;
+        key (KeyPress::upKey);
+        const bool afterDrag = dragged < was.centre - 150.0 && std::abs (change().centre - (dragged + 100.0)) < 1.0e-6;
+        type (insp.lengthValue, "80");
+        const double asked = change().endOut - change().onsetOut;
+        key (KeyPress::rightKey);
+        const bool afterLength = std::abs (change().endOut - change().onsetOut - asked) < 1.0e-9
+                                 && std::abs (asked - 0.8 * (was.autoU1 - was.autoU0)) < 1.0e-6
+                                 && std::abs (change().onsetOut - (was.u0 + 0.01)) < 1.0e-6;
+        key (KeyPress::upKey);
+        key ('Z', ctrl);
+        key ('Z', ctrl);                                    // (the up and the right key's step taken back, the length stays)
+        key (KeyPress::upKey);
+        const bool afterUndo = std::abs (change().centre - (dragged + 200.0)) < 1.0e-6;
+        key (KeyPress::leftKey);
+        const bool undone = std::abs (change().onsetOut - (was.u0 - 0.01)) < 1.0e-6 && std::abs (change().endOut - change().onsetOut - asked) < 1.0e-9;
+        model.holdBack = false;
+        canvas.setTool (EditTool::select);
+        check ("an arrow key right after a drag, a typed length or an undo goes on from there", afterDrag && afterLength && afterUndo && undone,
+               String (was.centre, 1) + " -> " + String (dragged, 1) + " -> " + String (dragged + 100.0, 1) + " cents: " + String ((int) afterDrag)
+                   + "; length " + String (asked, 3) + " s of " + String (was.autoU1 - was.autoU0, 3) + ", then " + String (change().endOut - change().onsetOut, 3)
+                   + " s; after the undo: " + String ((int) afterUndo) + String ((int) undone));
+        // the track view, notes of two events: the new views come one by one, each when its own render is there
+        begin (sampleEvent(), { otherEvent (8, 2, 19.0, 5.0, 300.0, 6) });
+        click (panel.trackViewButton);
+        refresh();
+        const int second = (int) shown().notes.size() - 3;
+        const double a0 = shown().notes[8].centre, b0 = shown().notes[(size_t) second].centre;
+        canvas.setSelection ({ 8, second });
+        model.holdBack = true;
+        key (KeyPress::upKey);
+        const auto late = model.state.trackEdits[1];
+        model.publish();
+        model.state.trackEdits[1] = late;
+        refresh();
+        key (KeyPress::upKey);
+        double a2 = 0.0, b2 = 0.0;
+        for (const auto& ch : model.lastApplied.changes)
+            (ch.eventId == 8 ? b2 : a2) = ch.centre;
+        model.holdBack = false;
+        model.publish();
+        refresh();
+        check ("arrow keys on notes of two events of the track view, the first event's new view already here: both notes are at two steps",
+               std::abs (a2 - a0 - 200.0) < 1.0e-6 && std::abs (b2 - b0 - 200.0) < 1.0e-6,
+               String (a2 - a0, 1) + ", " + String (b2 - b0, 1) + " cents");
+        click (panel.trackViewButton);
+        refresh();
+        check ("arrow keys faster than the renders: ten ups = ten semitones, ten rights = 100 ms, up to the limit and one down again; "
+               "the view agrees when it comes and the next key goes on from there; another event's keys start from its own note",
+               std::abs (up - (n8.centre + 1000.0)) < 1.0e-6 && std::abs (later - (n8.u0 + 0.1)) < 1.0e-6 && sent == 26
+                   && std::abs (top - jmin (n8.centre + 1500.0, n8.originalCentre + 1200.0)) < 1.0e-6 && std::abs (down - (top - 100.0)) < 1.0e-6
+                   && arrived && goesOn && own,
+               String (up - n8.centre, 1) + " cents, " + String ((later - n8.u0) * 1000.0, 1) + " ms, limit " + String (top - n8.originalCentre, 1)
+                   + ", " + String (sent) + " commands, arrived " + String ((int) arrived) + " goes on " + String ((int) goesOn) + " own " + String ((int) own));
+    }
+
+    //------------------------------------------------------------------ switches: the clicked note decides for the selection
+    {
+        auto e = p2Event();                                 // note 7 muted, note 4: vibrato 140 %, drift 0 %
+        StringArray wrong;
+        auto twice = [&] (EditTool t, uint32_t bit, std::vector<int> sel, int clicked, bool expectOn)
+        {
+            begin (e);
+            canvas.setTool (t);
+            canvas.setSelection (sel);
+            canvas.beginGesture (canvas.noteBox (clicked).getCentre(), none, 2);
+            refresh();
+            int right = 0;
+            for (int i : sel)
+                right += ((shown().notes[(size_t) i].pinned & bit) != 0) == expectOn ? 1 : 0;
+            if (right != (int) sel.size() || model.lastApplied.changes.empty())
+                wrong.add (toolName (t) + " on note " + String (clicked) + ": " + String (right) + " of " + String ((int) sel.size()));
+        };
+        twice (EditTool::gain, prop::mute, { 5, 6, 7 }, 5, true);
+        twice (EditTool::gain, prop::mute, { 5, 6, 7 }, 7, false);
+        twice (EditTool::drift, prop::drift, { 3, 4, 5 }, 3, true);
+        twice (EditTool::drift, prop::drift, { 3, 4, 5 }, 4, false);
+        twice (EditTool::vibrato, prop::vibrato, { 3, 4, 5 }, 5, true);
+        twice (EditTool::vibrato, prop::vibrato, { 3, 4, 5 }, 4, false);
+        canvas.setTool (EditTool::select);
+        check (ko (u8"double-click on one of several selected notes (음소거, 흔들림, 비브라토): all of them go the way of the clicked note"),
+               wrong.isEmpty(), wrong.joinIntoString (", "));
+    }
+
+    //------------------------------------------------------------------ transitions that cannot be changed (EditNote::transitionWorks)
+    {
+        const auto lock = [] (EditView& v) { v.notes[1].transitionWorks = false; };         // the join of notes 0 and 1
+        begin (sampleEvent());
+        model.decorate = lock;
+        model.publish();
+        refresh();
+        canvas.setTool (EditTool::pitch);
+        (void) snapshot (frame);
+        const auto st = canvas.lastPaint();
+        const auto m = canvas.transitionMark (0);
+        const auto box = canvas.noteBox (0);
+        const bool parts = canvas.hitAt (m).part == NoteEditorView::Part::transition
+                           && canvas.hitAt ({ box.getRight() - 3.0f, box.getCentreY() }).part == NoteEditorView::Part::body
+                           && canvas.cursorAt (m) != MouseCursor (MouseCursor::UpDownResizeCursor)
+                           && canvas.cursorAt (canvas.transitionMark (2)) == MouseCursor (MouseCursor::UpDownResizeCursor);
+        const auto hover = canvas.hoverHintAt (m);
+        const int applies = model.applyCalls, previews = model.previewCalls;
+        canvas.beginGesture (m, none);
+        for (int s = 1; s <= 4; ++s)
+            canvas.dragGesture (m.translated (0.0f, -20.0f * (float) s), none);
+        const auto dragSays = canvas.getFeedback();
+        canvas.endGesture (m.translated (0.0f, -80.0f), none);
+        canvas.beginGesture (m, none, 2);
+        const auto doubleSays = canvas.getFeedback();
+        refresh();
+        const bool nothing = model.applyCalls == applies && model.previewCalls == previews && canvas.getSelection() == std::vector<int> { 1 };
+        click (*panel.inspectorPage.buttons[1]);
+        refresh();
+        const bool field = insp.transitionValue.getText() == ko (u8"—") && ! insp.transitionValue.isEnabled() && insp.transitionReach.isVisible()
+                           && insp.transitionReach.getText() == ko (u8"전환을 바꿀 수 없는 음") && view.hintFor (&insp.transitionValue) == hover
+                           && ! insp.transitionReset.isEnabled();
+        png ("note_transition_locked");
+        int texts = 0;
+        auto problems = layoutProblems (panel, panel.layoutParts(), texts);
+        // with one that can be changed: only that one is
+        canvas.setSelection ({ 1, 3 });
+        refresh();
+        const bool some = insp.transitionValue.isEnabled() && insp.transitionReach.getText() == ko (u8"일부 음만 바꿀 수 있음");
+        problems.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+        type (insp.transitionValue, "200");
+        int changed = 0;
+        for (const auto& ch : model.lastApplied.changes)
+            changed += ch.set != 0 ? ch.index : 0;
+        // a speed set earlier (the join worked then) can still be taken back
+        begin (p2Event());                                  // (the transition into note 1 at 50 %)
+        model.decorate = lock;
+        model.publish();
+        refresh();
+        clickNote (1);
+        const auto pinnedText = insp.transitionValue.getText();
+        const bool back = pinnedText == "50 %" && ! insp.transitionValue.isEnabled() && insp.transitionReset.isEnabled();
+        click (insp.transitionReset);
+        refresh();
+        const auto reset = change();
+        click (*panel.inspectorPage.buttons[0]);
+        canvas.setTool (EditTool::select);
+        model.decorate = nullptr;
+        check (ko (u8"a transition whose speed cannot be changed: its mark is crossed (the others not), pointing at it, dragging and a "
+                   "double-click say why and change nothing; the note's edge there is its body; the value shows — and is off; of two "
+                   "notes only the one that can be changed is; a speed set earlier can be taken back"),
+               st.lockedTransitions == 1 && st.transitionMarks >= 4 && parts && hover.contains (ko (u8"바꿀 수 없습니다")) && dragSays == hover
+                   && doubleSays == hover && fitsHintBar (hover) && nothing && field && some && changed == 3 && back
+                   && reset.reset == prop::transitionIn && problems.isEmpty(),
+               String (st.lockedTransitions) + " of " + String (st.transitionMarks) + " crossed | " + hover + " | parts " + String ((int) parts) + " nothing "
+                   + String ((int) nothing) + " field " + String ((int) field) + " some " + String ((int) some) + " changed " + String (changed)
+                   + " back " + String ((int) back) + " (" + pinnedText + ", reset " + String::toHexString ((int) reset.reset) + ")"
+                   + (problems.isEmpty() ? String() : " | " + problems[0]));
+    }
+
+    //------------------------------------------------------------------ asked times the notes did not reach; the hint bar says it
+    {
+        double now = 5000.0;
+        canvas.clock = [&now] { return now; };
+        begin (sampleEvent());
+        clickNote (3);
+        type (insp.lengthValue, "130");
+        const auto reached = hintBar();
+        model.decorate = [] (EditView& v) { v.notes[3].lengthMissed = true; };  // (the neighbour gave less room than asked)
+        type (insp.lengthValue, "120");
+        const auto length = hintBar();
+        now += NoteEditorView::kNoticeMs - 1.0;
+        const auto still = hintBar();
+        now += 2.0;
+        const auto gone = hintBar();
+        model.decorate = [] (EditView& v) { v.notes[3].placeMissed = true; };
+        type (insp.timingValue, "30");
+        const auto place = hintBar();
+        // what else a commit asked for and did not get: said once, with the commit that brought it
+        auto said = [&] (const char* value, std::function<void (EditView&)> f) { model.decorate = std::move (f); type (insp.vibratoValue, value); return hintBar(); };
+        const auto cents = said ("70", [] (EditView& v) { v.notes[3].centreMissed = 12.4; });
+        const auto centsAgain = said ("71", [] (EditView& v) { v.notes[3].centreMissed = 12.4; });
+        const auto area = said ("72", [] (EditView& v) { v.areaMissed = true; });
+        const auto areaAgain = said ("73", [] (EditView& v) { v.areaMissed = true; });
+        const auto strength = said ("74", [] (EditView& v) { v.notes[2].strengthMissed = true; });
+        check ("an edit that leaves a note off its pitch, a protected area or a note's own timing strength not kept: the hint bar says it "
+               "with that edit, not again with the next one, and the texts fit",
+               cents.contains (ko (u8"고른 음정에서 12센트")) && ! centsAgain.contains (ko (u8"센트 벗어났")) && area.contains (ko (u8"보호 구간의 박자"))
+                   && areaAgain != area && strength.contains (ko (u8"박자 강도가 그대로")) && fitsHintBar (cents) && fitsHintBar (area) && fitsHintBar (strength),
+               cents + " | " + centsAgain + " | " + area + " | " + areaAgain + " | " + strength);
+        model.decorate = nullptr;
+        type (insp.vibratoValue, "80");
+        const auto next = hintBar();
+        const auto tooShort = ko (u8"일부 음은 옆 음 때문에 고른 길이가 되지 않았습니다"), notThere = ko (u8"일부 음은 옆 음 때문에 고른 자리까지 가지 못했습니다");
+        check ("a length or place that did not come out as asked (more than 10 ms off): the hint bar says it at once, wherever the mouse "
+               "is, for 6 s; not when it was reached, and the next edit clears it",
+               reached != tooShort && length == tooShort && still == tooShort && gone != tooShort && place == notThere && next != notThere
+                   && fitsHintBar (tooShort) && fitsHintBar (notThere),
+               reached + " | " + length + " | " + gone + " | " + place + " | " + next);
+        // the model's answers: refused is said there too, nothing to change is not
+        canvas.commitAnswered (EditAnswer::unchanged);
+        const auto silent = hintBar();
+        canvas.commitAnswered (EditAnswer::refused);
+        const auto refused = hintBar();
+        canvas.commitAnswered (EditAnswer::tooNear);
+        const auto tooNear = hintBar();
+        check ("the model's answer to an edit: refused, the hint bar says so, a split too near to the end of a note with its reason; "
+               "nothing to change, it says nothing",
+               silent == next && refused.contains (ko (u8"편집을 반영하지 못했습니다")) && fitsHintBar (refused)
+                   && tooNear.contains (ko (u8"음 끝에 너무 가까워")) && fitsHintBar (tooNear), silent + " | " + refused + " | " + tooNear);
+        now += 1.0e5;
+        canvas.clock = [] { return Time::getMillisecondCounterHiRes(); };
+    }
+
+    //------------------------------------------------------------------ notes that arrive after the window opened
+    {
+        const auto low = otherEvent (7, 1, 12.0, 6.0, -2600.0, 9);              // two octaves below the range shown without notes
+        auto waiting = low;
+        waiting.mode = EditMode::analysing;
+        waiting.rec.clear();
+        waiting.pins.clear();
+        waiting.ghosts.clear();
+        auto arrive = [&] (bool scrolled)
+        {
+            model.stopEditing();
+            refresh();
+            begin (waiting);
+            if (scrolled)
+                canvas.scrollPitch (300.0);
+            model.ev = low;
+            model.ev.mode = EditMode::analysing;        // (its render is still to come: the banner stays, and with it the
+            model.publish();                            // view's size, whose change would fit the view as well)
+            const double top = canvas.topCents();
+            refresh();
+            int inView = 0;
+            for (int i = 0; i < (int) shown().notes.size(); ++i)
+                inView += canvas.plotArea().contains (canvas.noteBox (i)) ? 1 : 0;
+            return std::make_pair (inView, canvas.topCents() == top);
+        };
+        const auto fresh = arrive (false), moved = arrive (true);
+        check ("the notes of a low voice that arrive after the window opened are all in view; not when the user has scrolled meanwhile",
+               fresh.first == 9 && ! fresh.second && moved.second, String (fresh.first) + " of 9 in view, then " + String (moved.first)
+                   + (moved.second ? " (the view stayed)" : " (the view moved)"));
+    }
+
+    //------------------------------------------------------------------ an event that goes away under a drag
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        const auto c = canvas.noteBox (5).getCentre();
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -40.0f), none);
+        const int drops = model.dropCalls;
+        const bool dragging = canvas.isDragging();
+        model.ev = otherEvent (6, 0, 4.0, 4.5, -200.0, 5);  // (another event selected in the host)
+        model.publish();
+        refresh();
+        check ("another event selected in the host while a note is dragged: the drag is over and its preview is taken back",
+               dragging && ! canvas.isDragging() && model.dropCalls == drops + 1, String (model.dropCalls - drops) + " drops");
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ a reference event: its own notes, dotted; why there are none
+    {
+        auto ref = sampleEvent();
+        ref.mode = EditMode::reference;
+        ref.rec.clear();
+        ref.pins.clear();
+        begin (ref);
+        model.state.selectedTrack = 0;
+        refresh();
+        (void) snapshot (frame);
+        const auto drawn = canvas.lastPaint();
+        ref.ghosts.clear();
+        auto emptyText = [&] (std::function<void (EditView&)> how) -> String
+        {
+            begin (ref);
+            model.state.selectedTrack = 0;
+            model.decorate = std::move (how);
+            model.publish();
+            refresh();
+            (void) snapshot (frame);
+            if (! canvas.lastPaint().emptyText || canvas.lastPaint().texts.empty() || ! canvasTextProblems (canvas).isEmpty())
+                return {};
+            return canvas.lastPaint().texts.back().text;
+        };
+        const auto none2 = emptyText (nullptr);
+        const auto why = ko (u8"오류 — 이벤트가 너무 김");
+        const auto message = emptyText ([&why] (EditView& v) { v.message = why; });
+        const auto pending = emptyText ([] (EditView& v) { v.ghostsPending = true; v.progress = 0.42f; });
+        png ("note_reference_pending");
+        check ("a reference event: its own notes dotted (8) with nothing to edit; while they are being found the view says so with the "
+               "progress, without any it says why",
+               drawn.ghosts == 8 && drawn.notes == 0 && ! drawn.emptyText && pending == ko (u8"기준 음을 찾는 중 42%") && message == why
+                   && none2 == ko (u8"기준 이벤트에서 찾은 음이 없습니다"),
+               String (drawn.ghosts) + " | " + pending + " | " + message + " | " + none2);
+        model.state.selectedTrack = 1;
+        model.decorate = nullptr;
+    }
+
+    //------------------------------------------------------------------ the track view: a reset goes to the selected notes' event
+    {
+        auto middle = p2Event();                            // 12 .. 18 s; the last event begins before it ends (a crossfade)
+        middle.count = 3;
+        middle.index = 1;
+        begin (middle, { otherEvent (6, 0, 4.0, 4.5, -200.0, 5), otherEvent (8, 2, 17.3, 5.0, 300.0, 6) });
+        click (panel.trackViewButton);
+        refresh();
+        const auto& tv = shown();
+        const int n = (int) tv.notes.size(), first8 = n - 6;
+        int inside = -1;                                    // a note of the middle event within the last one's span
+        for (int i = 5; i < first8; ++i)
+            if (0.5 * (tv.notes[(size_t) i].u0 + tv.notes[(size_t) i].u1) > tv.eventSpans[2].first)
+                inside = i;
+        auto resets = [&] (std::vector<int> sel, int item)
+        {
+            canvas.setSelection (std::move (sel));
+            const size_t from = model.applied.size();
+            insp.resetMenuChosen (item);
+            refresh();
+            return std::vector<EditCommand> (model.applied.begin() + (std::ptrdiff_t) from, model.applied.end());
+        };
+        const auto last = resets ({ first8 + 1 }, 10), two = resets ({ 1, first8 + 2 }, 10), overlap = resets ({ inside }, 10),
+                   nothing = resets ({}, 10), cuts = resets ({ first8 + 1, first8 + 2 }, 6);
+        auto ids = [] (const std::vector<EditCommand>& v) { String s; for (const auto& c : v) s << (int) c.eventId << " "; return s; };
+        const auto& ev8 = model.others[1];
+        check (ko (u8"track view: 이 이벤트의 편집 모두 goes to the event of the selected note (two events: each; in a crossfade the "
+                   "note's own), with no note selected to the one shown; 나눔·합침 to the notes' event in its own time"),
+               inside >= 5 && last.size() == 1 && last[0].eventId == 8 && last[0].kind == EditCommand::Kind::resetEvent && two.size() == 2
+                   && two[0].eventId == 6 && two[1].eventId == 8 && overlap.size() == 1 && overlap[0].eventId == 7 && nothing.size() == 1
+                   && nothing[0].eventId == 7 && cuts.size() == 1 && cuts[0].kind == EditCommand::Kind::resetBoundaries && cuts[0].eventId == 8
+                   && std::abs (cuts[0].t0 - ev8.rec[1].t0) < 1.0e-9 && std::abs (cuts[0].t1 - ev8.rec[2].t1) < 1.0e-9,
+               "events " + ids (last) + "| " + ids (two) + "| " + ids (overlap) + "| " + ids (nothing) + "| " + ids (cuts) + "(note "
+                   + String (inside) + " in the overlap)");
+        click (panel.trackViewButton);
+        refresh();
+    }
+
+    // back to the plain scene for whatever comes next
+    model.stopEditing();
+    model.state = sampleState();
+    refresh();
+}
+
+//==============================================================================
+/** The play position (its line, the ruler, the button), cents, and the keys that take manual edits back. */
+static void playAndCentTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                              const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                              const CheckFn& checkFn)
+{
+    say ("play position, cents, taking edits back");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    auto& line = canvas.playhead;
+    double ms = 1000.0;
+    line.clock = [&ms] { return ms; };
+    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto begin = [&] (const FakeEvent& e)
+    {
+        panel.setTrackView (false);
+        model.decorate = nullptr;
+        model.holdBack = false;
+        model.state = sampleState();
+        model.state.params.link = false;
+        model.state.features = feature::all;
+        model.state.canSeek = true;
+        model.state.curvesSongStart = 12.0;
+        model.startEditing (e);
+        refresh();
+        canvas.setTool (EditTool::select);
+        canvas.setSnap (SnapMode::semitone);
+        canvas.setSelection ({});
+        canvas.fitEvent();
+        refresh();
+    };
+    auto png = [&] (const String& name)
+    {
+        (void) snapshot (frame);
+        MessageManager::getInstance()->runDispatchLoopUntil (150);
+        String err;
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    auto problemsNow = [&]
+    {
+        int texts = 0;
+        (void) snapshot (frame);                        // (the note view's texts are those of its last paint)
+        auto p = layoutProblems (view, view.layoutParts(), texts);
+        p.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+        p.addArray (canvasTextProblems (canvas));
+        return p;
+    };
+    auto clickNote = [&] (int i, ModifierKeys mods = {})
+    {
+        const auto c = canvas.noteBox (i).getCentre();
+        canvas.beginGesture (c, mods);
+        canvas.endGesture (c, mods);
+        refresh();
+    };
+    auto type = [&] (ValueField& f, const String& text) { f.onTyped (text); refresh(); };
+    auto tell = [&] (double song, bool plays, double after = 16.0)       // what the host says, some ms later
+    {
+        ms += after;
+        model.playAt = song;
+        model.playing = plays;
+        line.update();
+    };
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    //------------------------------------------------------------------ the line
+    begin (sampleEvent());
+    const double start = model.state.edit->songStart;
+    model.playKnown = false;
+    line.update();
+    const bool none = ! line.isKnown() && ! line.isInView();
+    model.playKnown = true;
+    tell (start + 2.5, false);
+    const float want = canvas.xForTime (2.5) - (float) line.getX();
+    check ("the play line: not there while the host tells nothing, then at the host's position (an event at 12 s of the song)",
+           none && line.isInView() && std::abs (line.lineX() - want) < 0.01f, String (line.lineX(), 2) + " / " + String (want, 2));
+    {
+        // drawn in its own colour over the whole plot and the ruler, and only there
+        auto columnDark = [&] (float songTime)
+        {
+            const auto img = canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 1.0f);
+            const int x = roundToInt (canvas.xForTime (songTime));
+            int marked = 0, rows = 0;
+            for (int y = (int) canvas.plotArea().getY() + 2; y < (int) canvas.plotArea().getBottom() - 2; ++y, ++rows)
+            {
+                float nearest = 9.0f;
+                for (int k = -1; k <= 0; ++k)
+                    nearest = jmin (nearest, img.getPixelAt (x + k, y).getPerceivedBrightness());
+                marked += nearest < 0.62f ? 1 : 0;
+            }
+            return (float) marked / (float) jmax (1, rows);
+        };
+        const float with = columnDark (2.5f);
+        tell (start + 5.68, false);
+        const float without = columnDark (2.5f);
+        check ("the line is drawn over the whole height of the plot, and gone from where it was", with > 0.95f && without < 0.75f,
+               String (with, 2) + " with, " + String (without, 2) + " without");
+    }
+    {
+        const int before = line.repaints();
+        for (int k = 0; k < 50; ++k)
+            tell (start + 5.68, false, 50.0);
+        check ("stopped: nothing is painted again", line.repaints() == before, String (line.repaints() - before));
+    }
+    {
+        // the strip painted for a move gives exactly the picture of a whole paint
+        int strips = 0, wrong = 0;
+        double worst = 0.0, whole = 0.0;
+        for (int k = 0; k < 24; ++k)
+        {
+            tell (start + 0.13 + 0.23 * k, true, 230.0);
+            const auto full = canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 1.0f);
+            whole = jmax (whole, canvas.lastPaint().ms);
+            const Rectangle<int> strip ((int) std::floor (line.lineX()) + line.getX() - 6, line.getY(), 14, line.getHeight());
+            Image part (Image::ARGB, canvas.getWidth(), canvas.getHeight(), true);
+            {
+                Graphics g (part);
+                g.reduceClipRegion (strip);
+                canvas.paintEntireComponent (g, true);
+            }
+            worst = jmax (worst, canvas.lastStripMs);
+            ++strips;
+            const auto r = strip.getIntersection (canvas.getLocalBounds());
+            for (int y = r.getY(); y < r.getBottom(); ++y)
+                for (int x = r.getX(); x < r.getRight(); ++x)
+                    if (full.getPixelAt (x, y) != part.getPixelAt (x, y))
+                    {
+                        if (wrong++ < 12)
+                            say ("      k=" + String (k) + " x=" + String (x - strip.getX()) + " y=" + String (y) + " " + full.getPixelAt (x, y).toString() + " / " + part.getPixelAt (x, y).toString());
+                    }
+        }
+        check ("while playing only a strip is painted, pixel for pixel the whole picture's", strips == 24 && wrong == 0, String (wrong) + " pixels differ");
+        say ("      a strip took at most " + String (worst, 2) + " ms, a whole picture " + String (whole, 2) + " ms");
+        tell (start + 1.0, false);
+    }
+    {
+        // between two reports of the host the line runs on by itself, and leans to what the host says
+        tell (start + 1.0, true);
+        tell (start + 1.0, true, 10.0);
+        const double on = line.songSeconds();
+        for (int k = 1; k <= 60; ++k)
+            tell (start + 1.0 + 0.010 * std::floor (k * 1.6), true, 16.0);
+        const double off = line.songSeconds() - (start + 1.96);
+        check ("playing: it runs on between the host's reports and stays with them", on > start + 1.008 && std::abs (off) < 0.02, String (off * 1000.0, 1) + " ms off");
+        tell (start + 4.0, true);
+        check ("... a jump of the host is followed at once", std::abs (line.songSeconds() - (start + 4.0)) < 1.0e-9);
+        tell (start + 4.0, false);
+    }
+
+    //------------------------------------------------------------------ the view goes along (재생 위치 따라가기)
+    {
+        const float mid = canvas.plotArea().getCentreX();
+        canvas.zoomTime (6.0f, mid);
+        canvas.scrollTime (-100.0);
+        settle();
+        const double visible = canvas.timeForX (canvas.plotArea().getRight()) - canvas.viewStart();
+        const double from = canvas.viewStart();
+        tell (start + 4.0, false);
+        const double still = canvas.viewStart();
+        tell (start + 4.0, true);
+        const double at = canvas.viewStart();
+        const bool shows = line.isInView();
+        double t = 4.0;
+        while (line.isInView() && t < 5.9 && std::abs (canvas.viewStart() - at) < 1.0e-6)
+            tell (start + (t += 0.016), true);
+        const double paged = canvas.viewStart();
+        check ("zoomed in: the view stays while the host is stopped elsewhere, goes to the line when it plays, and turns the page at the edge",
+               std::abs (still - from) < 1.0e-6 && at > 3.0 && shows && paged > at + 0.5 * visible && line.isInView(),
+               "from " + String (from, 2) + " to " + String (at, 2) + ", " + String (paged, 2));
+        tell (start + t, false);
+        tell (start + 1.0, true);
+        const double back = canvas.viewStart();
+        canvas.scrollTime (3.0);                        // the user looks elsewhere while it plays
+        const double looked = canvas.viewStart();
+        for (int k = 0; k < 20; ++k)
+            tell (start + 1.0 + 0.016 * (k + 1), true);
+        check ("scrolled away while it plays: the view stays there", back < 1.01 && std::abs (canvas.viewStart() - looked) < 1.0e-6,
+               String (looked, 2) + " / " + String (canvas.viewStart(), 2));
+        tell (start + 1.0, false);
+        // switched off in the settings menu
+        view.settingsMenuChosen (5);
+        const auto saved = ThemeManager::getSettingsFile().loadFileAsString().fromFirstOccurrenceOf ("followPlayback", false, false).substring (0, 12);
+        const bool off = ! theme->getFollowPlayback() && saved.contains ("0");
+        const double here = canvas.viewStart();
+        tell (start + 0.5, true);
+        const bool stayed = std::abs (canvas.viewStart() - here) < 1.0e-6;
+        tell (start + 0.5, false);
+        view.settingsMenuChosen (5);
+        check (ko (u8"재생 위치 따라가기 off: the view stays where it is (saved); on again"), off && stayed && theme->getFollowPlayback());
+        canvas.fitEvent();
+        settle();
+    }
+
+    //------------------------------------------------------------------ the ruler: click, drag, double click
+    {
+        begin (sampleEvent());
+        const float y = canvas.rulerArea().getCentreY();
+        clickNote (2);
+        model.seeks.clear();
+        model.starts = model.stops = 0;
+        const int applies = model.applyCalls;
+        canvas.beginGesture ({ canvas.xForTime (1.5), y }, {});
+        canvas.dragGesture ({ canvas.xForTime (2.0), y }, {});
+        canvas.dragGesture ({ canvas.xForTime (3.0), y }, {});
+        canvas.endGesture ({ canvas.xForTime (3.0), y }, {});
+        const bool seeks = model.seeks.size() == 3 && std::abs (model.seeks[0] - (start + 1.5)) < 0.005
+                           && std::abs (model.seeks[2] - (start + 3.0)) < 0.005;
+        check ("the ruler: a click moves the host's play position, a drag takes it along; nothing starts, nothing is edited, the selection stays",
+               seeks && model.starts == 0 && model.applyCalls == applies && canvas.getSelection().size() == 1,
+               String ((int) model.seeks.size()) + " requests");
+        canvas.beginGesture ({ canvas.xForTime (4.0), y }, {}, 1);
+        canvas.endGesture ({ canvas.xForTime (4.0), y }, {});
+        canvas.beginGesture ({ canvas.xForTime (4.0), y }, {}, 2);
+        canvas.endGesture ({ canvas.xForTime (4.0), y }, {});
+        check ("the ruler: a double click plays from there", std::abs (model.seeks.back() - (start + 4.0)) < 0.005 && model.starts == 1 && model.stops == 0
+               && model.applyCalls == applies);
+        const auto ruler = canvas.hoverHintAt ({ canvas.xForTime (4.0), y });
+        check ("the ruler's hint says so and fits", ruler.contains (ko (u8"거기서부터 재생")) && fitsHintBar (ruler), ruler);
+        model.playing = false;
+        model.state.canSeek = false;
+        refresh();
+        const auto n = model.seeks.size();
+        canvas.beginGesture ({ canvas.xForTime (1.5), y }, {}, 2);
+        canvas.endGesture ({ canvas.xForTime (1.5), y }, {});
+        check ("a host that takes no requests: no button, the ruler asks for nothing", model.seeks.size() == n && model.starts == 1 && ! view.playButton.isVisible());
+        model.state.canSeek = true;
+        refresh();
+    }
+
+    //------------------------------------------------------------------ the button
+    {
+        model.starts = model.stops = 0;
+        model.playing = false;
+        refresh();
+        const auto hintStopped = view.hintFor (&view.playButton);
+        const bool triangle = view.playButton.icon == IconButton::Icon::play;
+        click (view.playButton);
+        const bool started = model.starts == 1 && model.playing;
+        refresh();
+        const bool square = view.playButton.icon == IconButton::Icon::stop;
+        const auto hintPlaying = view.hintFor (&view.playButton);
+        click (view.playButton);
+        refresh();
+        check (ko (u8"▶ asks the host to play, becomes ■ while it plays and stops it; the hints fit"),
+               view.playButton.isVisible() && triangle && started && square && model.stops == 1 && ! model.playing && hintStopped != hintPlaying
+                   && fitsHintBar (hintStopped) && fitsHintBar (hintPlaying));
+        StringArray bad;
+        for (auto size : { Point<int> (900, 330), Point<int> (900, 620), Point<int> (999, 640), Point<int> (1000, 640), Point<int> (1040, 640), Point<int> (1500, 900) })
+        {
+            applySize (size.x, size.y, 1.0f);
+            refresh();
+            const auto p = problemsNow();
+            if (! p.isEmpty() || ! view.playButton.isVisible() || ! view.fineKnob.isVisible())
+                bad.add (String (size.x) + "x" + String (size.y) + ": " + p[0]);
+        }
+        check ("the window at six sizes: the button and the cent knob are there, nothing overlaps or is cut", bad.isEmpty(), bad.joinIntoString ("; "));
+        applySize (900, 620, 1.0f);
+        refresh();
+        png ("play_900x620");
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        tell (start + 3.3, true);
+        clickNote (4);
+        png ("play_line");
+        theme->setTheme (ThemeId::Dark);
+        refresh();
+        png ("play_line_dark");
+        theme->setTheme (ThemeId::Sakura);
+        tell (start + 3.3, false);
+    }
+
+    //------------------------------------------------------------------ the curves (the note editor closed)
+    {
+        model.seeks.clear();
+        model.starts = 0;
+        click (panel.closeButton);
+        refresh();
+        auto& cv = view.curveView;
+        const auto& c = *model.state.curves;
+        const double length = (double) (c.size() - 1) * c.step;
+        const float x0 = (float) cv.playhead.getX(), w = (float) cv.playhead.getWidth();
+        cv.seekTo (x0 + 0.25f * w, false);
+        cv.seekTo (x0 + 0.5f * w, true);
+        tell (12.0 + c.start + 0.5 * length, false);
+        cv.playhead.update();
+        check ("the curves: a click moves the play position, a double click plays from there, the line is there too",
+               cv.isVisible() && model.seeks.size() == 2 && std::abs (model.seeks[0] - (12.0 + c.start + 0.25 * length)) < 0.01
+                   && std::abs (model.seeks[1] - (12.0 + c.start + 0.5 * length)) < 0.01 && model.starts == 1
+                   && std::abs (cv.playhead.lineX() - 0.5f * w) < 1.0f && fitsHintBar (view.hintFor (&cv)),
+               String ((int) model.seeks.size()) + " requests, line " + String (cv.playhead.lineX(), 2) + " of " + String (w, 1) + ", " + String (GlyphArrangement::getStringWidth (hintFont, view.hintFor (&cv)), 0)
+                   + " of " + String (view.hintLabel.getWidth()) + " px: " + view.hintFor (&cv));
+        png ("play_curves");
+        click (view.openEditorButton);
+        refresh();
+        model.playing = false;
+    }
+
+    //------------------------------------------------------------------ cents: the whole correction
+    {
+        begin (sampleEvent());
+        auto& s = view.fineKnob.slider;
+        s.setValue (15.0, sendNotificationSync);
+        refresh();
+        const double up = model.state.params.fineCents;
+        const auto text = s.getTextFromValue (15.0), down = s.getTextFromValue (-100.0), zero = s.getTextFromValue (0.0);
+        s.setValue (-250.0, sendNotificationSync);
+        refresh();
+        const double low = model.state.params.fineCents;
+        s.mouseDoubleClick (MouseEvent (Desktop::getInstance().getMainMouseSource(), { 10.0f, 10.0f }, ModifierKeys (ModifierKeys::leftButtonModifier),
+                                        MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation,
+                                        MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &s, &s, Time::getCurrentTime(), { 10.0f, 10.0f },
+                                        Time::getCurrentTime(), 2, false));
+        refresh();
+        check (ko (u8"미세 조율: the knob sets the cents (-100 .. +100), shows them, a double click takes them back; its hint fits"),
+               up == 15.0 && low == -100.0 && model.state.params.fineCents == 0.0 && text == "+15 cent" && down == "-100 cent" && zero == "0 cent"
+                   && fitsHintBar (view.hintFor (&view.fineKnob.slider)), text + " | " + view.hintFor (&view.fineKnob.slider));
+    }
+
+    //------------------------------------------------------------------ the knobs are steps of the history
+    {
+        begin (sampleEvent());
+        model.changes.clear();
+        auto& s = view.fineKnob.slider;
+        s.onDragStart();
+        for (double v : { 3.0, 8.0, 12.0 })
+            s.setValue (v, sendNotificationSync);
+        s.onDragEnd();
+        s.onDragStart();                                // a wheel: a drag per notch, one after the other
+        s.setValue (13.0, sendNotificationSync);
+        s.onDragEnd();
+        auto& d = view.detailKnob.slider;
+        d.onDragStart();
+        d.setValue (0.4, sendNotificationSync);
+        d.onDragEnd();
+        s.onDragStart();
+        s.setValue (20.0, sendNotificationSync);
+        s.onDragEnd();
+        click (view.linkButton);
+        refresh();
+        const auto& c = model.changes;
+        check ("the knobs: the values of one drag (and of wheel notches in a row) carry one number, another knob and the next drag another; the switches none; each names what it changed",
+               c.size() == 7 && c[0].second != 0 && c[0].second == c[1].second && c[1].second == c[2].second && c[2].second == c[3].second
+                   && c[4].second != c[3].second && c[5].second != c[4].second && c[5].second != c[3].second && c[6].second == 0
+                   && c[0].first == ko (u8"미세 조율") && c[4].first == ko (u8"디테일") && c[6].first == ko (u8"연동"),
+               String ((int) c.size()) + " changes");
+    }
+
+    //------------------------------------------------------------------ the docked panel (compact): cents in the toolbar
+    {
+        applySize (1692, 403, 1.0f);
+        begin (sampleEvent());
+        auto& box = panel.pitchBox;
+        const bool idle = panel.isCompact() && box.isVisible() && ! box.up.isEnabled() && box.cents.getText().isEmpty() && box.name.getText() == ko (u8"센트");
+        clickNote (2);
+        const double c0 = model.state.edit->notes[2].centre;
+        const auto name = box.name.getText(), shown = box.cents.getText();
+        const auto p = problemsNow();
+        click (box.up);
+        refresh();
+        const double plus = model.state.edit->notes[2].centre;
+        box.cents.onTyped ("-7");
+        refresh();
+        const double typed = model.state.edit->notes[2].centre;
+        const auto after = box.cents.getText();
+        box.cents.onDrag (5.0f, false);
+        box.cents.onDragEnd();
+        refresh();
+        const double dragged = model.state.edit->notes[2].centre;
+        png ("docked");
+        check (ko (u8"the docked panel's toolbar has the note's name and its cents with − and +: nothing selected, a note, typed, dragged"),
+               idle && p.isEmpty() && name == pitchText (100.0 * roundToInt (c0 / 100.0)) && shown == centsText (c0 - 100.0 * roundToInt (c0 / 100.0))
+                   && std::abs (plus - (c0 + 1.0)) < 0.01 && std::abs (typed - (100.0 * roundToInt (c0 / 100.0) - 7.0)) < 0.01 && after == ko (u8"-7¢")
+                   && std::abs (dragged - (typed + 5.0)) < 0.01 && fitsHintBar (view.hintFor (&box.cents)) && fitsHintBar (view.hintFor (&box.up)),
+               name + " " + shown + " -> " + after + " " + p[0]);
+        canvas.setSelection ({ 1, 2 });
+        refresh();
+        const bool mixed = box.name.getText() == ko (u8"센트") && box.cents.getText() == ko (u8"—") && box.up.isEnabled();
+        StringArray bad;
+        for (int w : { 900, 1000, 1100, 1200, 1300, 1692 })
+        {
+            applySize (w, 403, 1.0f);
+            refresh();
+            const auto q = problemsNow();
+            if (! q.isEmpty())
+                bad.add (String (w) + ": " + q[0]);
+        }
+        applySize (900, 403, 1.0f);
+        refresh();
+        const bool narrow = ! box.isVisible() && canvas.isVisible();
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check ("... several notes; it goes where there is no room for it, and is not there beside the inspector", mixed && bad.isEmpty() && narrow && ! box.isVisible(), bad.joinIntoString ("; "));
+    }
+
+    //------------------------------------------------------------------ typing, with real mouse and key events (a window off the screens)
+    {
+        applySize (1692, 403, 1.0f);
+        begin (sampleEvent());
+        frame.setTopLeftPosition (-9000, -9000);
+        frame.addToDesktop (ComponentPeer::windowIsTemporary);
+        frame.setVisible (true);
+        settle();
+        auto* peer = frame.getPeer();
+        auto clicks = [&] (Component& c, Point<float> at, int times)
+        {
+            const auto p = frame.getLocalPoint (&c, at);
+            for (int i = 0; i < times; ++i)
+                for (int buttons : { (int) ModifierKeys::leftButtonModifier, 0 })
+                    peer->handleMouseEvent (MouseInputSource::InputSourceType::mouse, p, ModifierKeys (buttons), 0.0f, 0.0f, Time::currentTimeMillis());
+            settle();
+        };
+        auto key = [&] (int code, juce_wchar c, ModifierKeys m = {}) { const bool used = peer->handleKeyPress (KeyPress (code, m, c)); settle(); return used; };
+        auto& box = panel.pitchBox;
+        const auto middle = box.cents.getLocalBounds().toFloat().getCentre();
+        clicks (canvas, canvas.noteBox (2).getCentre(), 1);
+        const bool selected = canvas.getSelection() == std::vector<int> { 2 } && canvas.hasKeyboardFocus (false);
+        const double c0 = model.state.edit->notes[2].centre, name = 100.0 * roundToInt (c0 / 100.0);
+        clicks (box.cents, middle, 2);
+        for (int i = 0; i < 5; ++i)
+            refresh();                                                      // (the state comes every 66 ms)
+        const bool opened = box.cents.isBeingEdited();
+        const int modes = model.lastCompareMode, applies = model.applyCalls;
+        const bool typed = key ('-', '-') && key ('2', '2') && key ('5', '5');
+        const auto text = box.cents.getText (true);
+        const bool nothingYet = model.applyCalls == applies && model.lastCompareMode == modes;
+        key (KeyPress::returnKey, 0);
+        refresh();
+        const double c1 = model.state.edit->notes[2].centre;
+        const bool back = ! box.cents.isBeingEdited() && canvas.hasKeyboardFocus (false);
+        const bool goesOn = key (KeyPress::upKey, 0, ModifierKeys (ModifierKeys::altModifier));
+        refresh();
+        const double c2 = model.state.edit->notes[2].centre;
+        check (ko (u8"typing, with real events: a double click opens the toolbar's 센트, '-', '2', '5' go into it (not to 자동 / a tool / the host), Enter sets the note, and the keys are the notes' again (Alt+↑)"),
+               selected && opened && typed && text == "-25" && nothingYet && std::abs (c1 - (name - 25.0)) < 0.01 && back && goesOn && std::abs (c2 - (c1 + 1.0)) < 0.01,
+               String ((int) selected) + " " + String ((int) opened) + " " + String ((int) typed) + " " + text + " " + String (c1 - name, 2) + " " + String ((int) back) + " " + String (c2 - c1, 2));
+        clicks (box.cents, middle, 2);
+        key ('7', '7');
+        const int applied = model.applyCalls;
+        key (KeyPress::escapeKey, 0);
+        const bool cancelled = ! box.cents.isBeingEdited() && model.applyCalls == applied && canvas.hasKeyboardFocus (false) && canvas.getSelection().size() == 1;
+        // beside the field: digits are not the host's while the notes have the keys (1 - 3 are 원본 / 자동 / 최종)
+        clicks (box, Point<float> (2.0f, 1.0f), 2);
+        bool kept = true;
+        for (int d = 0; d <= 9; ++d)
+            kept = kept && key ('0' + d, (juce_wchar) ('0' + d));
+        const bool said = canvas.getFeedback().contains (ko (u8"두 번 클릭")) && fitsHintBar (canvas.getFeedback());
+        const bool space = ! key (KeyPress::spaceKey, ' ');
+        check ("... Esc takes nothing and gives the keys back; digits typed beside the field stay here (said in the hint bar), Space goes to the host",
+               cancelled && kept && said && space && model.applyCalls == applied, String ((int) cancelled) + " " + String ((int) kept) + " " + String ((int) said) + " " + String ((int) space));
+        // a knob turned with the keyboard elsewhere (the host's): Ctrl+Z is this window's then, every other key the host's
+        Component::unfocusAllComponents();
+        const int undos = model.undoCalls;
+        const auto k = frame.getLocalPoint (&view.fineKnob.slider, view.fineKnob.slider.getLocalBounds().toFloat().getCentre());
+        auto at = [&] (Point<float> p, int buttons) { peer->handleMouseEvent (MouseInputSource::InputSourceType::mouse, p, ModifierKeys (buttons), 0.0f, 0.0f, Time::currentTimeMillis()); };
+        at (k, ModifierKeys::leftButtonModifier);
+        for (int i = 1; i <= 10; ++i)
+            at (k - Point<float> (0.0f, 2.0f * (float) i), ModifierKeys::leftButtonModifier);
+        at (k - Point<float> (0.0f, 20.0f), 0);
+        settle();
+        const bool turned = model.state.params.fineCents != 0.0 && view.historyKeys.hasKeyboardFocus (false);
+        const bool host = ! key ('5', '5') && ! key (KeyPress::spaceKey, ' ') && ! key ('S', 's') && ! key (KeyPress::upKey, 0);
+        const bool undone = key ('Z', 0, ModifierKeys (ModifierKeys::commandModifier)) && model.undoCalls == undos + 1;
+        check ("... after a knob: Ctrl+Z is the window's, the other keys the host's", turned && host && undone,
+               String (model.state.params.fineCents, 1) + " " + String ((int) turned) + " " + String ((int) host) + " " + String ((int) undone));
+        frame.removeFromDesktop();
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+    }
+
+    //------------------------------------------------------------------ cents: a note
+    {
+        begin (sampleEvent());
+        clickNote (2);
+        const double c0 = model.state.edit->notes[2].centre, name = 100.0 * roundToInt (c0 / 100.0);
+        const auto shown0 = insp.centValue.getText();
+        auto centre = [&] (int i) { return (double) model.state.edit->notes[(size_t) i].centre; };
+        type (insp.centValue, "0");
+        const double onName = centre (2);
+        type (insp.centValue, "-12");
+        const double below = centre (2);
+        const auto shown1 = insp.centValue.getText(), pitch1 = insp.pitchValue.getText();
+        type (insp.centValue, ko (u8"+30¢"));
+        const double above = centre (2);
+        check (ko (u8"센트: shows how far the note is from its name; typed 0 / -12 / +30¢ sets it"),
+               std::abs (onName - name) < 0.01 && std::abs (below - (name - 12.0)) < 0.01 && std::abs (above - (name + 30.0)) < 0.01
+                   && shown1 == ko (u8"-12¢") && pitch1.endsWith (ko (u8"-12¢")),
+               shown0 + " | " + shown1 + " | " + pitch1);
+        click (insp.centUp);
+        refresh();
+        const double plus = centre (2);
+        click (insp.centDown);
+        refresh();
+        click (insp.centDown);
+        refresh();
+        const double minus = centre (2);
+        canvas.nudgePitch (10.0);                       // (Shift + the button)
+        refresh();
+        const double ten = centre (2);
+        check (ko (u8"[−] [+]: a cent each (Shift: 10)"), std::abs (plus - (above + 1.0)) < 0.01 && std::abs (minus - (above - 1.0)) < 0.01 && std::abs (ten - (minus + 10.0)) < 0.01);
+        const int calls = model.applyCalls, prev = model.previewCalls;
+        insp.centValue.onDrag (4.0f, false);
+        insp.centValue.onDrag (9.0f, false);
+        insp.centValue.onDragEnd();
+        refresh();
+        const double dragged = centre (2);
+        insp.centValue.onDrag (20.0f, true);
+        insp.centValue.onDragEnd();
+        refresh();
+        check (ko (u8"센트 dragged: a cent per pixel (Shift: a quarter), previews and one step at the end"),
+               std::abs (dragged - (ten + 9.0)) < 0.01 && std::abs (centre (2) - (dragged + 5.0)) < 0.01 && model.applyCalls == calls + 2 && model.previewCalls >= prev + 3,
+               String (dragged - ten, 2));
+        type (insp.centValue, ko (u8"자동"));
+        const bool automatic = (model.state.edit->notes[2].pinned & prop::centre) == 0;
+        type (insp.centValue, "abc");
+        check (ko (u8"센트: 자동 takes it back, letters are refused with a notice"), automatic && canvas.getFeedback().contains (ko (u8"읽지 못해")), canvas.getFeedback());
+        // several notes: each from its own name
+        canvas.setSelection ({ 1, 2, 3 });
+        refresh();
+        const auto several = insp.centValue.getText();
+        std::vector<double> names;
+        for (int i : { 1, 2, 3 })
+            names.push_back (100.0 * roundToInt (centre (i) / 100.0));
+        type (insp.centValue, "5");
+        bool each = true;
+        for (int i : { 1, 2, 3 })
+            each = each && std::abs (centre (i) - (names[(size_t) i - 1] + 5.0)) < 0.01;
+        check (ko (u8"센트 with several notes: — for different ones, a typed value sets each from its own name"), several == ko (u8"—") && each && insp.centValue.getText() == ko (u8"+5¢"),
+               several + " | " + insp.centValue.getText());
+        // a slow render: the steps add up, and the field shows where they lead at once
+        begin (sampleEvent());
+        clickNote (2);
+        type (insp.centValue, "0");
+        const double base = centre (2);
+        model.holdBack = true;
+        StringArray seen;
+        for (int k = 0; k < 5; ++k)
+        {
+            click (insp.centUp);
+            refresh();
+            seen.add (insp.centValue.getText());
+        }
+        const double old = centre (2);
+        model.holdBack = false;
+        model.publish();
+        refresh();
+        check ("five quick steps while the render is on its way: the field counts them at once, all five arrive",
+               seen.joinIntoString (" ") == ko (u8"+1¢ +2¢ +3¢ +4¢ +5¢") && old == base && std::abs (centre (2) - (base + 5.0)) < 0.01,
+               seen.joinIntoString (" ") + " -> " + String (centre (2) - base, 2));
+        check (ko (u8"the snap choices name 센트"), canvas.getSnap() == SnapMode::semitone && panel.snapChoice.buttons[(int) SnapMode::free]->getButtonText() == ko (u8"센트"));
+        StringArray long3;
+        for (Component* c : { (Component*) &insp.centValue, (Component*) &insp.centUp, (Component*) &insp.centDown, (Component*) &insp.resetButton, (Component*) panel.snapChoice.buttons[3] })
+            if (view.hintFor (c).isEmpty() || ! fitsHintBar (view.hintFor (c)))
+                long3.add (view.hintFor (c));
+        check ("the hints of the new parts are there and fit", long3.isEmpty(), long3.joinIntoString (" | "));
+        // the pages: only on 기본
+        insp.setPage (1);
+        refresh();
+        const bool hidden = ! insp.centValue.isVisible() && ! insp.centUp.isVisible();
+        insp.setPage (0);
+        refresh();
+        check (ko (u8"센트 is on the page 기본 only"), hidden && insp.centValue.isVisible());
+        png ("cents");
+    }
+
+    //------------------------------------------------------------------ taking edits back
+    {
+        begin (sampleEvent());
+        clickNote (2);
+        type (insp.centValue, "20");
+        clickNote (5);
+        type (insp.centValue, "20");
+        const auto ctrl = ModifierKeys (ModifierKeys::ctrlModifier), both = ModifierKeys (ModifierKeys::ctrlModifier | ModifierKeys::shiftModifier);
+        auto edited = [&]
+        {
+            int n = 0;
+            for (const auto& x : model.state.edit->notes)
+                n += x.pinned != 0 ? 1 : 0;
+            return n;
+        };
+        const int before = edited();
+        canvas.setSelection ({});
+        refresh();
+        int calls = model.applyCalls;
+        const bool plainUsed = canvas.keyCommand (KeyPress (KeyPress::deleteKey));
+        const bool nothing = model.applyCalls == calls && canvas.getFeedback().contains ("Ctrl+Delete");
+        check ("Delete with no note selected: kept from the host (it would delete the event), changes nothing and names Ctrl+Delete",
+               plainUsed && nothing && edited() == before && fitsHintBar (canvas.getFeedback()), canvas.getFeedback());
+        const bool used = canvas.keyCommand (KeyPress (KeyPress::deleteKey, ctrl, 0));
+        refresh();
+        const auto event = model.lastApplied;
+        const auto said = canvas.getFeedback();
+        const int after = edited();
+        check ("Ctrl+Delete: every manual edit of the event is gone, one step; the hint bar says so",
+               used && before >= 2 && after == 0 && event.kind == EditCommand::Kind::resetEvent && model.applyCalls == calls + 1
+                   && said.contains (ko (u8"모두 지웠습니다")) && fitsHintBar (said), said + " " + String (before) + " -> " + String (after) + ", " + String (model.applyCalls - calls) + " calls");
+        canvas.keyCommand (KeyPress ('z', ctrl, 0));
+        refresh();
+        check ("... and Ctrl+Z brings them all back", edited() == before);
+        model.answerUnchanged = true;
+        canvas.keyCommand (KeyPress (KeyPress::backspaceKey, ctrl, 0));
+        const auto idle = canvas.getFeedback();
+        canvas.keyCommand (KeyPress (KeyPress::deleteKey, both, 0));
+        const auto idleTrack = canvas.getFeedback();
+        model.answerUnchanged = false;
+        check ("nothing to take back: it says so", idle.contains (ko (u8"지울 손 편집이 없습니다")) && idleTrack.contains (ko (u8"이 트랙에는")), idle + " | " + idleTrack);
+        canvas.keyCommand (KeyPress (KeyPress::deleteKey, both, 0));
+        refresh();
+        check ("Ctrl+Shift+Delete: the whole track's", model.lastApplied.kind == EditCommand::Kind::resetTrack
+               && canvas.getFeedback().contains (ko (u8"이 트랙의 손 편집을 모두 지웠습니다")), canvas.getFeedback());
+        // read only: refused with the reason; a panel over the view: nothing
+        auto ro = sampleEvent();
+        ro.mode = EditMode::readOnly;
+        begin (ro);
+        calls = model.applyCalls;
+        const bool roUsed = canvas.keyCommand (KeyPress (KeyPress::deleteKey, ctrl, 0));
+        const auto why = canvas.getFeedback();
+        begin (sampleEvent());
+        click (panel.macroButton);
+        const bool modalUsed = canvas.keyCommand (KeyPress (KeyPress::deleteKey, ctrl, 0));
+        canvas.keyCommand (KeyPress (KeyPress::escapeKey));
+        check ("not on edits that are read only (it says why), not under an open panel", roUsed && why.isNotEmpty() && modalUsed && model.applyCalls == calls, why);
+        String keys;
+        const auto menu = insp.createResetMenu();
+        for (PopupMenu::MenuItemIterator it (menu); it.next();)
+            if (it.getItem().itemID >= 10 && it.getItem().itemID < 20)
+                keys << it.getItem().text << "=" << it.getItem().shortcutKeyDescription << "|";
+        // the keys while the window's other part has the keyboard (after a knob, a button)
+        begin (sampleEvent());
+        clickNote (2);
+        type (insp.centValue, "20");
+        const int undos = model.undoCalls, redos = model.redoCalls;
+        const bool z = view.historyKey (KeyPress ('z', ctrl, 0)), sz = view.historyKey (KeyPress ('z', both, 0)), yy = view.historyKey (KeyPress ('y', ctrl, 0));
+        const bool counted = model.undoCalls == undos + 1 && model.redoCalls == redos + 2;
+        const bool reset = view.historyKey (KeyPress (KeyPress::deleteKey, ctrl, 0)) && model.lastApplied.kind == EditCommand::Kind::resetEvent;
+        bool others = false;
+        for (const auto& kp : { KeyPress (KeyPress::spaceKey), KeyPress ('v'), KeyPress (KeyPress::deleteKey), KeyPress (KeyPress::upKey), KeyPress ('s', ctrl, 0), KeyPress ('a', ctrl, 0) })
+            others = others || view.historyKey (kp);
+        click (panel.closeButton);
+        refresh();
+        const int undos2 = model.undoCalls;
+        const bool closedZ = view.historyKey (KeyPress ('z', ctrl, 0)) && model.undoCalls == undos2 + 1, closedDel = ! view.historyKey (KeyPress (KeyPress::deleteKey, ctrl, 0));
+        click (view.openEditorButton);
+        refresh();
+        check ("after a change with the mouse the window has Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y and Ctrl+Delete, also with the note editor closed (undo); every other key goes to the host",
+               z && sz && yy && counted && reset && ! others && closedZ && closedDel);
+        // Alt, used here: its release is kept from the host (its menu bar would open), once
+        clickNote (2);
+        const bool plain = canvas.keyStateChanged (false);
+        canvas.keyPressed (KeyPress (KeyPress::upKey, ModifierKeys (ModifierKeys::altModifier), 0));
+        const bool first = canvas.keyStateChanged (false), second = canvas.keyStateChanged (false);
+        canvas.keyPressed (KeyPress (KeyPress::upKey, ModifierKeys (ModifierKeys::altModifier), 0));
+        const bool down = canvas.keyStateChanged (true), late = canvas.keyStateChanged (false);
+        check ("Alt + an arrow key: the release of Alt stays here, once; no other release does", ! plain && first && ! second && ! down && ! late);
+        check ("the reset menu names the keys", keys.contains ("=Ctrl+Delete|") && keys.contains ("=Ctrl+Shift+Delete|"), keys);
+    }
+
+    //------------------------------------------------------------------ the column in low windows
+    for (int h : { 640, 560, 490 })
+    {
+        applySize (h == 640 ? kDefaultWidth : kMinWidth, h, 1.0f);
+        begin (sampleEvent());
+        clickNote (4);
+        const auto p = problemsNow();
+        check ("the inspector at height " + String (h) + ": nothing overlaps or is cut", p.isEmpty(), (insp.isDense() ? "dense" : "normal") + String (" ") + p[0]);
+        png ("inspector_" + String (h));
+    }
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+    line.clock = [] { return Time::getMillisecondCounterHiRes(); };
+    model.playKnown = false;
+    line.update();
+}
+
+int main (int argc, char* argv[])
+{
+    ScopedJuceInitialiser_GUI init;
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|play]"); return 1; }
+    const String prefix (argv[1]);
+    const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
+    auto runs = [&part] (const char* name) { return part == "all" || part == name; };
+
+    // settings saved by the test go to a temp file, never to the user's real settings
+    const File realSettings = ThemeManager::getSettingsFile();
+    const bool realExisted = realSettings.existsAsFile();
+    const Time realTime = realSettings.getLastModificationTime();
+    say ("real settings file (not touched): " + realSettings.getFullPathName());
+    const File testRoot = File::getSpecialLocation (File::tempDirectory)
+                              .getChildFile ("NazoriUiShot_" + String::toHexString (Random::getSystemRandom().nextInt64()));
+    testRoot.createDirectory();
+    ThemeManager::setSettingsFileForTesting (testRoot.getChildFile ("Nazori.settings"));
+
+    int fails = 0, checks = 0;
+    auto check = [&] (const String& what, bool ok, const String& detail = {})
+    {
+        ++checks;
+        if (! ok) ++fails;
+        say (String (ok ? "  PASS " : "  FAIL ") + what + (detail.isNotEmpty() ? " (" + detail + ")" : String()));
+    };
+
+    SharedResourcePointer<ThemeManager> theme;
+    NazoriLookAndFeel lnf;
+    FakeModel model;
+    model.state = sampleState();
+
+    // the editor's arrangement: a frame the size of the window, the view inside scaled by the UI scale
+    Component frame;
+    frame.setLookAndFeel (&lnf);
+    MainView view (model);
+    frame.addAndMakeVisible (view);
+    view.setState (model.state);
+    model.onAnswer = [&view] (EditAnswer a) { view.getNotePanel().canvas.commitAnswered (a); };
+    auto applySize = [&] (int logicalW, int logicalH, float scale)
+    {
+        frame.setSize (roundToInt ((float) logicalW * scale), roundToInt ((float) logicalH * scale));
+        view.setTransform (AffineTransform::scale (scale));
+        view.setBounds (0, 0, logicalW, logicalH);
+    };
+    auto settle = [] { MessageManager::getInstance()->runDispatchLoopUntil (30); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+
+    if (runs ("main"))
+    {
+    check ("first open: Sakura theme", currentTheme() == ThemeId::Sakura);
+    check ("first open: UI scale 100 %", std::abs (theme->getScale() - 1.0f) < 1.0e-6f);
+    check ("version in the hint bar", view.versionLabel.getText() == String ("Nazori ") + JucePlugin_VersionString, view.versionLabel.getText());
+    {
+        const auto m = view.createSettingsMenu();
+        String s;
+        for (PopupMenu::MenuItemIterator it (m); it.next();)
+            s << (it.getItem().isSectionHeader ? "#" : "") << it.getItem().text << (it.getItem().isTicked ? "*" : "") << "|";
+        check ("settings menu: Theme (Sakura ticked), UI Scale (100 % ticked), the play position followed (ticked)",
+               s == "#Theme|Sakura*|Dark||#UI Scale|75 %|100 %*|125 %|150 %|200 %||" + ko (u8"재생 위치 따라가기") + "*|", s);
+    }
+
+    // ---------------------------------------------------------------- screenshots: both themes, every scale
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        for (float sc : kScales)
+        {
+            applySize (kDefaultWidth, kDefaultHeight, sc);
+            view.setState (model.state);
+            settle();
+            const String name = String (themeName (themeId)).toLowerCase() + "_" + String (roundToInt (sc * 100.0f));
+            const File f (prefix + "_" + name + ".png");
+            String err;
+            const bool ok = savePng (frame, f, err);
+            check ("wrote " + f.getFileName() + " " + String (frame.getWidth()) + "x" + String (frame.getHeight()), ok, err);
+            int texts = 0;
+            const auto problems = layoutProblems (view, view.layoutParts(), texts);
+            for (int k = 0; k < jmin (6, problems.size()); ++k)
+                say ("      " + problems[k]);
+            check (name + ": " + String ((int) view.layoutParts().size()) + " parts, " + String (texts)
+                   + " texts: nothing outside, overlapping or cut off", problems.isEmpty(), String (problems.size()) + " problems");
+        }
+    }
+    theme->setTheme (ThemeId::Sakura);
+    theme->setScale (1.0f);
+
+    // ---------------------------------------------------------------- arbitrary embedded sizes (Studio One)
+    auto checkLayout = [&] (const String& what)
+    {
+        int texts = 0;
+        const auto problems = layoutProblems (view, view.layoutParts(), texts);
+        for (int k = 0; k < jmin (6, problems.size()); ++k)
+            say ("      " + problems[k]);
+        check (what + ": nothing outside, overlapping or cut off", problems.isEmpty(), String (problems.size()) + " problems");
+    };
+    for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1000, 380 }, { 1200, kCompactBelowHeight - 1 },
+                         { 1200, kCompactBelowHeight }, { kMinWidth, 560 }, { 1111, 777 }, { 1600, 1000 }, { 2400, 1300 } })
+    {
+        applySize (w, h, 1.0f);
+        settle();
+        const bool lowWindow = h < kCompactBelowHeight;
+        checkLayout ("embedded at " + String (w) + "x" + String (h) + (lowWindow ? " (compact)" : ""));
+        if (lowWindow)
+        {
+            // one row of controls at a time; the toggle switches it
+            check ("compact " + String (w) + "x" + String (h) + ": the main row shows, the advanced row is hidden, the toggle is there",
+                   view.isCompact() && view.timingKnob.isVisible() && ! view.maxShiftKnob.isVisible() && view.rowToggle.isVisible()
+                   && view.curveView.getHeight() >= 50 && view.trackList.getHeight() >= 80,
+                   "curve view " + String (view.curveView.getHeight()) + " px, track list " + String (view.trackList.getHeight()) + " px");
+            click (view.rowToggle);
+            check ("compact: the toggle shows the advanced row instead", view.isShowingAdvancedRow() && view.maxShiftKnob.isVisible()
+                   && view.protectButton.isVisible() && ! view.timingKnob.isVisible() && view.rowToggle.getButtonText() == ko (u8"< 기본"));
+            checkLayout ("compact " + String (w) + "x" + String (h) + ", advanced row");
+            if (w == kMinWidth)
+            {
+                String err;
+                check ("wrote the compact PNG", savePng (frame, File (prefix + "_compact_advanced.png"), err), err);
+            }
+            click (view.rowToggle);
+            check ("compact: and back to the main row", ! view.isShowingAdvancedRow() && view.timingKnob.isVisible());
+            if (w == kMinWidth)
+            {
+                String err;
+                check ("wrote the compact PNG", savePng (frame, File (prefix + "_compact.png"), err), err);
+            }
+        }
+        else
+            check ("full layout at " + String (w) + "x" + String (h) + ": both rows, no toggle", ! view.isCompact()
+                   && view.timingKnob.isVisible() && view.maxShiftKnob.isVisible() && ! view.rowToggle.isVisible());
+    }
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    // ---------------------------------------------------------------- error and sharing states fit their rows
+    {
+        auto s = sampleState();
+        s.tracks[0].state = TrackState::tooLong;            // reference whose audio part is too long
+        s.tracks[0].sharedEvents = true;
+        s.tracks[1].state = TrackState::readError;
+        s.tracks[1].sharedEvents = true;
+        s.tracks[2].state = TrackState::error;
+        s.tracks[2].sharedEvents = true;
+        view.setState (s);
+        settle();
+        check ("error texts: reference too long, read error, engine error, shared events",
+               view.trackList.rows[0]->statusLabel.getText() == ko (u8"기준 · 오류 — 오디오가 너무 길어 읽지 못함 · 공유 이벤트")
+               && view.trackList.rows[1]->statusLabel.getText().contains (ko (u8"읽지 못함"))
+               && view.trackList.rows[2]->statusLabel.getText().contains (ko (u8"공유 이벤트"))
+               && view.statusLabel.getText().contains (ko (u8"오류")),
+               view.trackList.rows[0]->statusLabel.getText() + " | " + view.trackList.rows[1]->statusLabel.getText());
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kDefaultWidth, kDefaultHeight } })
+        {
+            applySize (w, h, 1.0f);
+            settle();
+            checkLayout ("error states at " + String (w) + "x" + String (h));
+        }
+        String err;
+        check ("wrote the error-state PNG", savePng (frame, File (prefix + "_errors.png"), err), err);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        view.setState (model.state);
+        settle();
+    }
+
+    // ---------------------------------------------------------------- the window as the plug-in opens it, both themes
+    for (auto themeId : { ThemeId::Dark, ThemeId::Sakura })
+    {
+        // the view is built and gets its state before it has a parent with the look and feel (PluginEditor::attach); every
+        // text must have the colours of a view that went through a theme change (the knobs' values were white on near-white)
+        theme->setTheme (themeId);
+        view.setState (model.state);
+        FakeModel own;
+        own.state = sampleState();
+        MainView opened (own);
+        opened.setState (own.state);
+        Component window;
+        window.setLookAndFeel (&lnf);
+        window.addAndMakeVisible (opened);
+        window.setSize (kDefaultWidth, kDefaultHeight);
+        opened.setBounds (0, 0, kDefaultWidth, kDefaultHeight);
+        settle();
+        (void) snapshot (frame);                            // (the track list takes its colours when it is painted)
+        (void) snapshot (window);
+        Array<Component*> a, b;
+        collect (view, a);
+        collect (opened, b);
+        int texts = 0;
+        StringArray wrong;
+        float lowest = 100.0f;
+        const auto luminance = [] (Colour c)
+        {
+            auto lin = [] (float v) { return v <= 0.04045f ? v / 12.92f : std::pow ((v + 0.055f) / 1.055f, 2.4f); };
+            return 0.2126f * lin (c.getFloatRed()) + 0.7152f * lin (c.getFloatGreen()) + 0.0722f * lin (c.getFloatBlue());
+        };
+        for (int i = 0; i < jmin (a.size(), b.size()); ++i)
+        {
+            auto* x = dynamic_cast<Label*> (a[i]);
+            auto* y = dynamic_cast<Label*> (b[i]);
+            if (x == nullptr || y == nullptr)
+                continue;
+            ++texts;
+            if (x->findColour (Label::textColourId) != y->findColour (Label::textColourId))
+                wrong.add ("\"" + y->getText() + "\" " + y->findColour (Label::textColourId).toString() + " / " + x->findColour (Label::textColourId).toString());
+        }
+        for (auto* k : { &opened.timingKnob, &opened.pitchKnob, &opened.maxShiftKnob })
+            for (auto* c : k->slider.getChildren())
+                if (auto* l = dynamic_cast<Label*> (c))
+                {
+                    const float t = luminance (l->findColour (Label::textColourId)), p = luminance (pal().panel);
+                    lowest = jmin (lowest, (jmax (t, p) + 0.05f) / (jmin (t, p) + 0.05f));
+                }
+        check (String (themeName (themeId)) + ": a window opened as the plug-in opens it has the theme's colours in every text; the "
+                   "knobs' values are readable (contrast at least 4.5 : 1)",
+               a.size() == b.size() && texts > 20 && wrong.isEmpty() && lowest >= 4.5f && lowest < 100.0f,
+               String (texts) + " texts, contrast " + String (lowest, 2) + " : 1" + (wrong.isEmpty() ? String() : ", other colours: " + wrong.joinIntoString (", ")));
+        window.setLookAndFeel (nullptr);
+    }
+
+    // ---------------------------------------------------------------- the engine's take-level states (DESIGN.md 5)
+    {
+        const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+        struct Case { TakeState st; const char* rowText; int gated, done; float share; };
+        const Case cases[] = {
+            { TakeState::referenceMismatch, u8"기준과 맞지 않아 원본 그대로 재생", 1, 1, 0.30f },
+            { TakeState::targetTooShort, u8"이벤트가 너무 짧음", 1, 1, 0.12f },
+            { TakeState::targetSilent, u8"소리가 없음", 1, 1, std::numeric_limits<float>::quiet_NaN() },
+            { TakeState::midMixSilent, u8"소리가 없음", 1, 1, std::numeric_limits<float>::quiet_NaN() },
+            { TakeState::referenceNotCovering, u8"기준이 덮지 않아", 1, 1, 0.0f },
+            { TakeState::referenceSilent, u8"기준 트랙에 소리가 없어 원본 그대로 재생", 1, 1, 0.0f },
+            { TakeState::referenceTooNoisy, u8"기준 트랙 잡음이 커서 원본 그대로 재생", 1, 1, 0.0f },
+            { TakeState::referenceMismatch, u8"기준과 맞지 않아 원본 그대로 재생 (1/3)", 1, 3, 0.71f } };
+        for (const auto& k : cases)
+        {
+            auto s = sampleState();
+            auto& d = s.tracks[1];
+            d.takeState = k.st;
+            d.gatedRegions = k.gated;
+            d.doneRegions = k.done;
+            d.matchedShare = k.share;
+            s.tracks[2].state = TrackState::done;   // every target finished: the status line names the state
+            s.tracks[2].doneRegions = 2;
+            s.tracks[2].matchedShare = 0.97f;
+            const String key = String (toString (k.st)) + (k.done == 3 ? " (1 of 3 events)" : "");
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            view.setState (s);
+            settle();
+            const auto& row = *view.trackList.rows[1];
+            const auto want = ko (k.rowText);
+            const String shareWant = std::isfinite (k.share) ? shareText (k.share) : String();
+            check ("take state " + key + ": the row says \"" + want + "\" and the share \"" + shareWant + "\"",
+                   row.statusLabel.getText().contains (want)
+                   && (shareWant.isEmpty() ? ! row.shareLabel.isVisible()
+                                           : row.shareLabel.isVisible() && row.shareLabel.getText() == shareWant),
+                   row.statusLabel.getText() + " | " + row.shareLabel.getText());
+            check ("take state " + key + ": the status line says it",
+                   view.statusLabel.getText().contains (takeStateText (k.st))
+                   || view.statusLabel.getText().contains (takeStateShortText (k.st)), view.statusLabel.getText());
+            const auto rowHint = view.hintFor (view.trackList.rows[1]);
+            const auto statusHint = view.hintFor (&view.statusLabel);
+            check ("take state " + key + ": the row and the status line explain it in the hint bar, and it fits",
+                   rowHint == takeStateHint (k.st) && statusHint == takeStateHint (k.st)
+                   && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth(),
+                   rowHint);
+            // every size and scale: nothing outside, overlapping or cut off (with shared events too: the longest row)
+            d.sharedEvents = k.done == 3;
+            view.setState (s);
+            int bad = 0;
+            String firstProblem;
+            for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f },
+                                     { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                     { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f },
+                                     { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } })
+            {
+                applySize (w, h, sc);
+                settle();
+                int texts = 0;
+                const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                if (! problems.isEmpty() && firstProblem.isEmpty())
+                    firstProblem = String (w) + "x" + String (h) + ": " + problems[0];
+                bad += problems.size();
+            }
+            check ("take state " + key + ": laid out at 8 sizes / scales without clipping or overlap", bad == 0,
+                   firstProblem);
+            if (k.st == TakeState::referenceMismatch && k.done == 1)
+            {
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                settle();
+                String err;
+                check ("wrote the take-state PNG", savePng (frame, File (prefix + "_states.png"), err), err);
+                applySize (kMinWidth, kMinHeight, 1.0f);
+                settle();
+                check ("wrote the compact take-state PNG", savePng (frame, File (prefix + "_states_compact.png"), err), err);
+            }
+        }
+        {
+            // a finished target with its share: "일치도 94%" on the row, the row's hint explains it
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            view.setState (model.state);
+            settle();
+            const auto& row = *view.trackList.rows[1];
+            check (ko (u8"done target: \"완료\" and \"일치도 94%\", the hint explains 일치도"),
+                   row.statusLabel.getText() == ko (u8"완료") && row.shareLabel.isVisible()
+                   && row.shareLabel.getText() == ko (u8"일치도 94%") && view.hintFor (view.trackList.rows[1]) == takeStateHint (TakeState::ok),
+                   row.statusLabel.getText() + " | " + row.shareLabel.getText());
+            check ("analysing target: no share shown, the row's hint is the click hint",
+                   ! view.trackList.rows[2]->shareLabel.isVisible()
+                   && view.hintFor (view.trackList.rows[2]) == TrackRow::selectHint());
+        }
+        {
+            // content a corrected event lost beyond its start / end (Plan::headLostSeconds / tailLostSeconds): the
+            // row and the status line say so, both hints ask to extend the event, at every size without clipping
+            struct LostCase { float head, tail; const char* rowText; };
+            const LostCase lostCases[] = { { 0.12f, 0.0f, u8"완료 · 앞 0.12초 잘림" }, { 0.0f, 0.08f, u8"완료 · 뒤 0.08초 잘림" },
+                                           { 0.05f, 0.31f, u8"완료 · 앞뒤 잘림" }, { 0.004f, 0.0f, u8"완료" } };
+            for (const auto& k : lostCases)
+            {
+                auto s = sampleState();
+                s.tracks[1].headLostSeconds = k.head;
+                s.tracks[1].tailLostSeconds = k.tail;
+                s.tracks[2].state = TrackState::done;
+                s.tracks[2].doneRegions = 2;
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                view.setState (s);
+                settle();
+                const auto& row = *view.trackList.rows[1];
+                const String key = "lost " + String (k.head, 3) + " s / " + String (k.tail, 3) + " s";
+                const bool shown = hasLostContent (s.tracks[1]);
+                const auto rowHint = view.hintFor (view.trackList.rows[1]);
+                const auto statusHint = view.hintFor (&view.statusLabel);
+                check (key + ": the row says \"" + ko (k.rowText) + "\""
+                           + (shown ? ", the status line says it, both hints ask to extend the event and fit" : " (below 5 ms: nothing shown)"),
+                       row.statusLabel.getText() == ko (k.rowText)
+                       && (shown ? (view.statusLabel.getText().contains (ko (u8"잘린 소리")) || view.statusLabel.getText().contains (ko (u8"잘림")))
+                                       && rowHint == lostHint (s.tracks[1]) && statusHint == rowHint && rowHint.contains (ko (u8"늘리세요"))
+                                       && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth()
+                                 : ! view.statusLabel.getText().contains (ko (u8"잘린")) && ! view.statusLabel.getText().contains (ko (u8"잘림"))
+                                       && rowHint == takeStateHint (TakeState::ok)),
+                       row.statusLabel.getText() + " | " + view.statusLabel.getText() + " | " + rowHint);
+                int bad = 0;
+                String firstProblem;
+                for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f },
+                                         { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                         { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f },
+                                         { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } })
+                {
+                    applySize (w, h, sc);
+                    settle();
+                    int texts = 0;
+                    const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                    if (! problems.isEmpty() && firstProblem.isEmpty())
+                        firstProblem = String (w) + "x" + String (h) + ": " + problems[0];
+                    bad += problems.size();
+                }
+                check (key + ": laid out at 8 sizes / scales without clipping or overlap", bad == 0, firstProblem);
+                if (k.head == 0.12f)
+                {
+                    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                    settle();
+                    String err;
+                    check ("wrote the lost-content PNG", savePng (frame, File (prefix + "_lost.png"), err), err);
+                }
+            }
+            // the bounce warning: the status line and its hint (an event can also have been silent)
+            auto s = sampleState();
+            s.bounceIncomplete = true;
+            int bad = 0;
+            String firstProblem;
+            for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 1.0f },
+                                     { kDefaultWidth, kDefaultHeight, 2.0f } })
+            {
+                applySize (w, h, sc);
+                view.setState (s);
+                settle();
+                int texts = 0;
+                const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                if (! problems.isEmpty() && firstProblem.isEmpty())
+                    firstProblem = String (w) + "x" + String (h) + ": " + problems[0];
+                bad += problems.size();
+            }
+            check ("bounce warning: the status line says it, the hint says the event may be silent too, laid out without clipping",
+                   view.statusLabel.getText().contains (ko (u8"바운스")) && view.hintFor (&view.statusLabel).contains (ko (u8"무음"))
+                   && GlyphArrangement::getStringWidth (hintFont, view.hintFor (&view.statusLabel)) <= (float) view.hintLabel.getWidth()
+                   && bad == 0, firstProblem.isNotEmpty() ? firstProblem : view.statusLabel.getText());
+        }
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        view.setState (model.state);
+        settle();
+    }
+
+    // ---------------------------------------------------------------- hints: every one fits the hint bar at the default size
+    {
+        Array<Component*> all;
+        collect (view, all);
+        const auto font = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+        int n = 0, tooLong = 0;
+        for (auto* c : all)
+            if (c->getProperties().contains ("hint"))
+            {
+                ++n;
+                const auto text = view.hintFor (c);
+                if (GlyphArrangement::getStringWidth (font, text) > (float) view.hintLabel.getWidth())
+                {
+                    ++tooLong;
+                    say ("      hint too long: " + text);
+                }
+            }
+        check ("hints: " + String (n) + " controls have one, all fit the hint bar at 100 %", n >= 15 && tooLong == 0);
+        check ("default hint fits", GlyphArrangement::getStringWidth (font, MainView::defaultHint()) <= (float) view.hintLabel.getWidth());
+    }
+
+    // ---------------------------------------------------------------- interactions through EditorActions
+    auto src = Desktop::getInstance().getMainMouseSource();
+    int64 clock = Time::currentTimeMillis();
+    auto mk = [&] (Component& c, Point<float> pos, Point<float> down, int clicks, bool dragged)
+    {
+        const Time t (++clock);
+        return MouseEvent (src, pos, ModifierKeys (ModifierKeys::leftButtonModifier), MouseInputSource::defaultPressure,
+                           MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX,
+                           MouseInputSource::defaultTiltY, &c, &c, t, down, t, clicks, dragged);
+    };
+    auto drag = [&] (Component& c, Point<float> a, Point<float> b)
+    {
+        c.mouseDown (mk (c, a, a, 1, false));
+        for (int s = 1; s <= 8; ++s)
+            c.mouseDrag (mk (c, a + (b - a) * ((float) s / 8.0f), a, 1, true));
+        c.mouseUp (mk (c, b, a, 1, true));
+    };
+    auto refresh = [&] { view.setState (model.state); settle(); };
+
+    {
+        // role buttons: track 3 becomes the reference, the others targets
+        auto* row = view.trackList.rows[2];
+        click (row->refButton);
+        refresh();
+        check ("role: [기준] on track 3 -> setTrackRole (2, reference)", model.roleCalls == 1 && model.lastRoleTrack == 2 && model.lastRole == Role::reference);
+        check ("role: track 3 shows 기준, track 1 shows 보정 대상",
+               view.trackList.rows[2]->refButton.getToggleState() && view.trackList.rows[0]->targetButton.getToggleState()
+               && ! view.trackList.rows[0]->refButton.getToggleState());
+        click (view.trackList.rows[2]->targetButton);
+        refresh();
+        check ("role: [보정 대상] on the reference -> setTrackRole (2, target), no reference left",
+               model.roleCalls == 2 && model.lastRole == Role::target && ! model.state.hasReference
+               && view.statusLabel.getText().contains (ko (u8"기준 트랙이 없습니다")));
+        click (view.trackList.rows[0]->refButton);
+        refresh();
+        check ("role: back to track 1 as reference", model.state.hasReference && model.state.tracks[0].role == Role::reference);
+
+        // selecting a track (click on the row, not on a button)
+        view.trackList.rows[1]->mouseDown (mk (*view.trackList.rows[1], { 30.0f, 45.0f }, { 30.0f, 45.0f }, 1, false));
+        check ("click on a track row -> selectTrack (1)", model.selectCalls == 1 && model.state.selectedTrack == 1);
+    }
+    {
+        // knobs: link on -> both amounts move by the same delta
+        model.state.params = Params();
+        refresh();
+        auto& s = view.timingKnob.slider;
+        const auto c = s.getLocalBounds().toFloat().getCentre();
+        drag (s, c, c + Point<float> (0.0f, 60.0f));
+        refresh();
+        const auto& p = model.state.params;
+        check ("timing knob dragged down: timingAmount < 1", p.timingAmount < 0.99, String (p.timingAmount, 3));
+        check ("link on: pitchAmount moved by the same delta", std::abs ((1.0 - p.timingAmount) - (1.0 - p.pitchAmount)) < 1.0e-9,
+               String (p.timingAmount, 3) + " / " + String (p.pitchAmount, 3));
+        click (view.linkButton);
+        refresh();
+        check ("link button -> link off", ! model.state.params.link);
+        const double timingBefore = model.state.params.timingAmount;
+        auto& ps = view.pitchKnob.slider;
+        drag (ps, ps.getLocalBounds().toFloat().getCentre(), ps.getLocalBounds().toFloat().getCentre() + Point<float> (0.0f, 40.0f));
+        refresh();
+        check ("link off: moving pitch leaves timing alone", model.state.params.timingAmount == timingBefore
+               && model.state.params.pitchAmount < timingBefore);
+        // double-click resets
+        ps.mouseDoubleClick (mk (ps, { 10.0f, 10.0f }, { 10.0f, 10.0f }, 2, false));
+        refresh();
+        check ("double-click on 음정 강도 -> 100 %", std::abs (model.state.params.pitchAmount - 1.0) < 1.0e-9);
+        check ("knob text shows percent", view.timingKnob.slider.getTextFromValue (0.5) == "50 %");
+        check ("transpose text", view.transposeKnob.slider.getTextFromValue (3.0) == "+3 st"
+               && view.transposeKnob.slider.getTextFromValue (-12.0) == "-12 st");
+        check (ko (u8"조옮김's hint: the octave is matched first, then moved by semitones (+7 = 7 semitones above the reference)"),
+               view.hintFor (&view.transposeKnob.slider).contains (ko (u8"옥타브를 맞춘 뒤"))
+                   && view.hintFor (&view.transposeKnob.slider).contains (ko (u8"+7 = 기준보다 7반음 위")), view.hintFor (&view.transposeKnob.slider));
+
+        click (*view.octaveChoice.buttons[1]);
+        refresh();
+        check ("옥타브 [그대로] -> OctaveMode::keep", model.state.params.octave == OctaveMode::keep);
+        click (*view.matchChoice.buttons[1]);
+        refresh();
+        check ("매칭 [유니즌만] -> unisonOnly (100 cents)", model.state.params.matchMode == MatchMode::unisonOnly
+               && model.state.params.maxPitchShiftCents() == 100.0);
+        click (*view.flexChoice.buttons[2]);
+        refresh();
+        check ("늘이기 범위 [넓게] -> wide", model.state.params.flexibility == Flexibility::wide);
+        click (view.protectButton);
+        refresh();
+        check ("자음·숨 보호 -> off, button reads 끔", ! model.state.params.protect && view.protectButton.getButtonText() == ko (u8"끔"));
+        auto& ms = view.maxShiftKnob.slider;
+        drag (ms, ms.getLocalBounds().toFloat().getCentre(), ms.getLocalBounds().toFloat().getCentre() + Point<float> (0.0f, 200.0f));
+        refresh();
+        check ("최대 이동 dragged to its minimum: 20 ms", std::abs (model.state.params.maxShiftMs - 20.0) < 1.0e-9,
+               String (model.state.params.maxShiftMs, 1));
+        check ("every edit went through setParams", model.paramCalls >= 8, String (model.paramCalls));
+
+        click (view.compareButton);
+        refresh();
+        check ("A/B button -> setCompare (true), status says so", model.compareCalls == 1 && model.state.compare
+               && view.statusLabel.getText().startsWith (ko (u8"원본 재생 중")));
+        click (view.compareButton);
+        refresh();
+        check ("A/B button again -> off", model.compareCalls == 2 && ! model.state.compare);
+    }
+    {
+        // the pitch view with the real engine's curves (sampleState)
+        model.state = sampleState();
+        refresh();
+        (void) snapshot (frame);
+        const auto& cv = *sampleCurves();
+        size_t refV = 0, tgtV = 0, confPts = 0;
+        float dMin = 0.0f, dMax = 0.0f;
+        for (size_t k = 0; k < cv.size(); ++k)
+        {
+            refV += std::isfinite (cv.reference[k]) ? 1 : 0;
+            tgtV += std::isfinite (cv.target[k]) ? 1 : 0;
+            confPts += cv.confidence[k] > 0.0f ? 1 : 0;
+            dMin = jmin (dMin, cv.displacement[k]);
+            dMax = jmax (dMax, cv.displacement[k]);
+        }
+        const int columns = view.curveView.getWidth();
+        check ("engine curves: the real engine aligned the synthetic pair (reference and target voiced, confidence)",
+               engineCurvesInfo.startsWith ("ok") && refV > cv.size() / 3 && tgtV > cv.size() / 3 && confPts > cv.size() / 3,
+               engineCurvesInfo + ", voiced ref " + String ((int) refV) + " / tgt " + String ((int) tgtV) + ", confident "
+               + String ((int) confPts) + ", displacement " + String (dMin * 1000.0f, 1) + " .. " + String (dMax * 1000.0f, 1) + " ms");
+        check ("engine curves drawn, confidence shading on part of the strip (none in the gaps), the displacement line "
+               "and the plan's applied displacement (a corrected take: two strip lines)",
+               view.curveView.lastPointsDrawn > 0 && view.curveView.lastShadedColumns > columns / 4
+               && view.curveView.lastShadedColumns < columns && view.curveView.lastStripLines == 2,
+               String (view.curveView.lastShadedColumns) + " of " + String (columns) + " columns shaded, "
+               + String (view.curveView.lastStripLines) + " strip line(s)");
+        // the real plan corrects this take: the corrected curve differs from the original where the pitch moved or the
+        // timing did, and is drawn there; the strip carries the plan's applied displacement as its second line
+        size_t pitchMoved = 0, timeMoved = 0;
+        for (size_t k = 0; k < cv.size(); ++k)
+        {
+            pitchMoved += std::isfinite (cv.corrected[k]) && std::isfinite (cv.target[k])
+                          && std::abs (cv.corrected[k] - cv.target[k]) > 1.0f ? 1 : 0;
+            timeMoved += k < cv.applied.size() && std::abs (cv.applied[k]) > 0.001f ? 1 : 0;
+        }
+        check ("engine curves: the plan corrects (pitch moved at many points, timing moved), the corrected curve is "
+               "drawn and the strip shows the applied displacement",
+               engineCurvesInfo.contains ("plan corrects") && pitchMoved > cv.size() / 10 && timeMoved > cv.size() / 10
+                   && view.curveView.lastCorrectedDrawn && view.curveView.lastCorrectedPoints > columns / 4
+                   && view.curveView.lastStripLines == 2,
+               String ((int) pitchMoved) + " points > 1 cent, " + String ((int) timeMoved) + " points > 1 ms, "
+                   + String (view.curveView.lastCorrectedPoints) + " corrected columns, " + String (view.curveView.lastStripLines)
+                   + " strip lines");
+        check ("engine curves: the timing strip has one min / max stroke per pixel column and line",
+               view.curveView.lastStripLines > 0
+                   && view.curveView.lastStripPoints > view.curveView.lastStripLines * columns * 9 / 10
+                   && view.curveView.lastStripPoints <= view.curveView.lastStripLines * columns,
+               String (view.curveView.lastStripPoints) + " strokes for " + String (view.curveView.lastStripLines)
+                   + " lines of " + String (columns) + " px");
+        {
+            String err;
+            check ("wrote the corrected-take PNG", savePng (frame, File (prefix + "_corrected.png"), err), err);
+        }
+
+        // a corrected curve that equals the original (an identity plan) is not drawn; one that differs from the
+        // original on one span only (2.0 - 3.0 s of 12 s, +40 cents) is drawn there and nowhere else
+        auto partly = std::make_shared<Curves> (cv);
+        partly->corrected = partly->target;
+        std::fill (partly->applied.begin(), partly->applied.end(), 0.0f);
+        model.state.curves = partly;
+        refresh();
+        (void) snapshot (frame);
+        check ("an identity plan's corrected curve equals the original and is not drawn over it",
+               ! view.curveView.lastCorrectedDrawn && view.curveView.lastStripLines == 1);
+        size_t changed = 0;
+        for (size_t k = 0; k < partly->size(); ++k)
+        {
+            const double t = partly->start + (double) k * partly->step;
+            if (t >= 2.0 && t < 3.0 && std::isfinite (partly->corrected[k]))
+            {
+                partly->corrected[k] += 40.0f;
+                ++changed;
+            }
+        }
+        model.state.curves = partly;
+        refresh();
+        (void) snapshot (frame);
+        const int spanCols = (int) std::ceil ((double) columns / 12.0);
+        check ("corrected curve drawn only on the span where it differs from the original",
+               changed > 10 && view.curveView.lastCorrectedDrawn && view.curveView.lastCorrectedPoints >= spanCols / 2
+                   && view.curveView.lastCorrectedPoints <= spanCols + 4,
+               String (view.curveView.lastCorrectedPoints) + " columns drawn, the span is about " + String (spanCols)
+                   + " columns (" + String ((int) changed) + " points changed)");
+        model.state = sampleState();
+        refresh();
+    }
+    {
+        // the pitch view: min / max per pixel column for a 10-minute take
+        model.state.curves = makeCurves (600.0);
+        refresh();
+        const double t0 = Time::getMillisecondCounterHiRes();
+        (void) snapshot (frame);
+        const double ms = Time::getMillisecondCounterHiRes() - t0;
+        const int columns = view.curveView.getWidth();
+        check ("10-minute curves (60000 points each): at most 3 x columns drawn", view.curveView.lastPointsDrawn > 0
+               && view.curveView.lastPointsDrawn <= 3 * columns,
+               String (view.curveView.lastPointsDrawn) + " for " + String (columns) + " px, paint " + String (ms, 1) + " ms");
+        model.state = sampleState();
+        model.state.curves = nullptr;
+        model.state.engineIsStub = true;
+        refresh();
+        check ("stub engine: the pitch view says so", view.curveView.emptyText.contains (ko (u8"시험용")));
+        check ("stub engine: the subtitle says so", view.subtitleLabel.getText().contains (ko (u8"시험용 엔진")));
+        {
+            int texts = 0;
+            const auto problems = layoutProblems (view, view.layoutParts(), texts);
+            for (int k = 0; k < jmin (6, problems.size()); ++k)
+                say ("      " + problems[k]);
+            check ("stub engine texts fit", problems.isEmpty());
+        }
+        {
+            // the real engine corrects: the plain subtitle (no "준비 중" notice), no hint on it
+            model.state.engineIsStub = false;
+            refresh();
+            check ("the real engine: the plain subtitle (no notice that nothing is corrected), no hint on it",
+                   view.subtitleLabel.getText() == ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다")
+                       && ! view.subtitleLabel.getText().contains (ko (u8"준비 중"))
+                       && view.hintFor (&view.subtitleLabel) == MainView::defaultHint(),
+                   view.subtitleLabel.getText());
+
+            // an event too long for the memory one job may take (JobState::memoryLimit): the row and the status line
+            // say so in the error colour, the hints say how much it needs, the limit and what to do (split the event);
+            // at 8 sizes / scales without clipping, every hint inside the hint bar
+            model.state = sampleState();
+            model.state.curves = nullptr;
+            auto& m = model.state.tracks[1];
+            m.state = TrackState::memoryLimit;
+            m.memoryNeededGB = 17.6f;
+            m.memoryLimitGB = 15.8f;
+            m.matchedShare = std::numeric_limits<float>::quiet_NaN();
+            model.state.tracks[2].state = TrackState::done;
+            model.state.tracks[2].doneRegions = 2;
+            model.state.tracks[2].matchedShare = 0.97f;
+            int bad = 0;
+            String firstProblem;
+            for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f },
+                                     { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                     { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f },
+                                     { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } })
+            {
+                applySize (w, h, sc);
+                refresh();
+                int texts = 0;
+                const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                if (! problems.isEmpty() && firstProblem.isEmpty())
+                    firstProblem = String (w) + "x" + String (h) + ": " + problems[0];
+                bad += problems.size();
+            }
+            // the hints fit the hint bar at the default size (as the take-state hints are checked)
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            refresh();
+            bool hintsFit = true;
+            {
+                const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+                for (auto* c : { (Component*) &view.statusLabel, (Component*) view.trackList.rows[1] })
+                    if (c != nullptr)
+                        hintsFit = hintsFit && GlyphArrangement::getStringWidth (hintFont, view.hintFor (c))
+                                                   <= (float) view.hintLabel.getWidth() + 0.5f;
+            }
+            auto* row = view.trackList.rows[1];
+            const auto rowHint = row != nullptr ? view.hintFor (row) : String();
+            const auto statusHint = view.hintFor (&view.statusLabel);
+            check ("memory limit: the row says 'memory' in the error colour, the status line too, the hints name the "
+                   "need (17.6 GB), the limit (15.8 GB) and what to do (split the event; the original plays meanwhile)",
+                   row != nullptr && row->statusLabel.getText().contains (ko (u8"메모리 부족"))
+                       && row->statusLabel.findColour (Label::textColourId) == pal().error
+                       && view.statusLabel.getText().contains (ko (u8"메모리 부족"))
+                       && rowHint.contains ("17.6 GB") && rowHint.contains ("15.8 GB") && rowHint.contains (ko (u8"나누면"))
+                       && rowHint.contains (ko (u8"원본")) && statusHint == rowHint,
+                   (row != nullptr ? row->statusLabel.getText() : String ("no row")) + " | " + view.statusLabel.getText()
+                       + " | " + rowHint);
+            check ("memory limit: laid out at 8 sizes / scales without clipping; the hints fit the hint bar",
+                   bad == 0 && hintsFit, (firstProblem.isNotEmpty() ? firstProblem : String ("layout ok")) + ", hints fit: "
+                                             + String (hintsFit ? "yes" : "no"));
+            {
+                String err;
+                check ("wrote the memory-limit PNG", savePng (frame, File (prefix + "_memory_limit.png"), err), err);
+            }
+
+            // audio the engine does not take (JobState::refused, here a sample rate outside 1-1536 kHz): the row, the
+            // status line and the hints say so and that the original plays; at 8 sizes without clipping
+            m.state = TrackState::refused;
+            m.refusedReason = 2;
+            int badR = 0;
+            String firstR;
+            for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f },
+                                     { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                     { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f },
+                                     { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } })
+            {
+                applySize (w, h, sc);
+                refresh();
+                int texts = 0;
+                const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                if (! problems.isEmpty() && firstR.isEmpty())
+                    firstR = String (w) + "x" + String (h) + ": " + problems[0];
+                badR += problems.size();
+            }
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            refresh();
+            auto* rowR = view.trackList.rows[1];
+            const auto hintR = rowR != nullptr ? view.hintFor (rowR) : String();
+            const auto hintFontR = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+            check ("refused audio: the row and the status line say so in the error colour, the hint names the reason "
+                   "(the sample rate) and that the original plays, and fits; laid out at 8 sizes without clipping",
+                   rowR != nullptr && rowR->statusLabel.getText().contains (ko (u8"처리할 수 없는 오디오"))
+                       && rowR->statusLabel.findColour (Label::textColourId) == pal().error
+                       && view.statusLabel.getText().contains (ko (u8"처리"))
+                       && hintR.contains (ko (u8"샘플레이트")) && hintR.contains (ko (u8"원본"))
+                       && view.hintFor (&view.statusLabel) == hintR
+                       && GlyphArrangement::getStringWidth (hintFontR, hintR) <= (float) view.hintLabel.getWidth() + 0.5f
+                       && badR == 0,
+                   (rowR != nullptr ? rowR->statusLabel.getText() : String ("no row")) + " | " + view.statusLabel.getText()
+                       + " | " + hintR + (firstR.isNotEmpty() ? " | " + firstR : String()));
+            {
+                String err;
+                check ("wrote the refused-audio PNG", savePng (frame, File (prefix + "_refused.png"), err), err);
+            }
+
+            // events too long to be corrected on this computer, audio too long to be read, events of a finished track without
+            // a reference: the row (in the wide and in the short form), the status line and the hint; 8 sizes / scales
+            struct StateCase { TrackState state; int regions, longRegions, uncovered; const char* row; const char* status; const char* hint; };
+            const StateCase longCases[] = {
+                { TrackState::longEvent, 1, 1, 0, u8"오류 — 이벤트가 너무 김 · 원본 그대로 재생", u8"이벤트가 너무 김 (원본 재생)", u8"34분까지" },
+                { TrackState::longEvent, 3, 2, 0, u8"오류 — 너무 긴 이벤트 2개 · 원본 그대로 재생", u8"이벤트가 너무 김 (원본 재생)", u8"34분까지" },
+                { TrackState::tooLong, 3, 0, 0, u8"오류 — 오디오가 너무 길어 읽지 못함", u8"오류", u8"소리가 나지 않습니다" },
+                { TrackState::done, 3, 0, 2, u8"완료 · 기준 없는 이벤트 2개", u8"", u8"자동으로 보정하지 않습니다" } };
+            for (const auto& k : longCases)
+            {
+                model.state = sampleState();
+                model.state.curves = nullptr;
+                auto& t = model.state.tracks[1];
+                t.state = k.state;
+                t.numRegions = k.regions;
+                t.doneRegions = k.regions - k.longRegions;
+                t.longRegions = k.longRegions;
+                t.maxEventMinutes = 34;
+                t.uncoveredRegions = k.uncovered;
+                model.state.tracks[2].state = TrackState::done;
+                model.state.tracks[2].doneRegions = 2;
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                refresh();
+                auto* r = view.trackList.rows[1];
+                const auto rowText = r->statusLabel.getText(), statusText = view.statusLabel.getText(), hint = view.hintFor (r);
+                const bool isError = k.state != TrackState::done;
+                const auto font = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+                const bool said = rowText == ko (k.row) && statusText.contains (ko (k.status)) && hint.contains (ko (k.hint))
+                                  && (r->statusLabel.findColour (Label::textColourId) == pal().error) == isError
+                                  && (! isError || view.hintFor (&view.statusLabel) == hint)
+                                  && view.curveView.emptyText.contains (ko (u8"작업이 끝나면")) != isError      // (no job will bring any)
+                                  && GlyphArrangement::getStringWidth (font, hint) <= (float) view.hintLabel.getWidth() + 0.5f;
+                if (k.longRegions == 1)
+                {
+                    String err;
+                    check ("wrote the long-event PNG", savePng (frame, File (prefix + "_long_event.png"), err), err);
+                }
+                int badL = 0;
+                String firstL;
+                for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f },
+                                         { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                         { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f },
+                                         { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } })
+                {
+                    applySize (w, h, sc);
+                    refresh();
+                    int texts = 0;
+                    const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                    if (! problems.isEmpty() && firstL.isEmpty())
+                        firstL = String (w) + "x" + String (h) + ": " + problems[0];
+                    badL += problems.size();
+                }
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                refresh();
+                check (ko (k.row) + ": the row and the status line say it, the hint says what to do and fits; laid out at 8 sizes "
+                           "without clipping", said && badL == 0, rowText + " | " + statusText + " | " + hint + (firstL.isNotEmpty() ? " | " + firstL : String()));
+            }
+            model.state = sampleState();
+            model.state.curves = nullptr;
+            model.state.engineIsStub = true;
+            refresh();
+        }
+        model.state.tracks.clear();
+        model.state.hasReference = false;
+        refresh();
+        check ("no tracks: the list says how to add Nazori", view.trackList.emptyLabel.isVisible());
+        String err;
+        check ("wrote empty-state PNG", savePng (frame, File (prefix + "_empty.png"), err), err);
+    }
+
+    // ---------------------------------------------------------------- the notice view (not bound to ARA)
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        Component nframe;
+        nframe.setLookAndFeel (&lnf);
+        NoticeView notice;
+        nframe.addAndMakeVisible (notice);
+        for (auto [sc, w, h] : { std::tuple<float, int, int> { 1.0f, kDefaultWidth, kDefaultHeight },
+                                 { 2.0f, kDefaultWidth, kDefaultHeight }, { 1.0f, kMinWidth, kMinHeight } })
+        {
+            nframe.setSize (roundToInt ((float) w * sc), roundToInt ((float) h * sc));
+            notice.setTransform (AffineTransform::scale (sc));
+            notice.setBounds (0, 0, w, h);
+            settle();
+            const String name = "notice_" + String (themeName (themeId)).toLowerCase() + "_" + String (roundToInt (sc * 100.0f))
+                                + (w == kMinWidth ? "_min" : "");
+            String err;
+            check ("wrote " + name + ".png", savePng (nframe, File (prefix + "_" + name + ".png"), err), err);
+            int texts = 0;
+            auto problems = layoutProblems (notice, notice.layoutParts(), texts);
+            // the body is multi-line: each line must fit
+            const auto font = notice.bodyLabel.getLookAndFeel().getLabelFont (notice.bodyLabel);
+            StringArray lines;
+            lines.addLines (notice.bodyLabel.getText());
+            for (const auto& l : lines)
+                if (GlyphArrangement::getStringWidth (font, l) > (float) notice.bodyLabel.getWidth())
+                    problems.add ("notice line does not fit: " + l);
+            const float lineH = font.getHeight() * 1.0f;
+            if (lineH * (float) lines.size() > (float) notice.bodyLabel.getHeight())
+                problems.add ("notice body too tall");
+            for (int k = 0; k < jmin (6, problems.size()); ++k)
+                say ("      " + problems[k]);
+            check (name + ": nothing outside, overlapping or cut off", problems.isEmpty(), String (problems.size()) + " problems");
+        }
+        nframe.setLookAndFeel (nullptr);
+    }
+    }
+    theme->setTheme (ThemeId::Sakura);
+
+    if (runs ("notes") || runs ("states"))
+        noteEditorTests (prefix, frame, view, model, applySize, settle, check, runs ("notes"), runs ("states"));
+    if (runs ("p2"))
+        noteEditorP2Tests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("use"))
+        noteEditorUseTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("play"))
+        playAndCentTests (prefix, frame, view, model, applySize, settle, check);
+
+    check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "play" ? 100 : 1000),
+           String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));
+
+    // the user's real settings must be untouched
+    check ("the real settings file was not touched", realSettings.existsAsFile() == realExisted
+           && (! realExisted || realSettings.getLastModificationTime() == realTime));
+    check ("the test settings file holds the last choice (Sakura)", ThemeManager::loadSaved() == ThemeId::Sakura);
+
+    frame.setLookAndFeel (nullptr);
+    testRoot.deleteRecursively();
+    say (String (checks) + " checks, " + String (fails) + " failed");
+    say ("RESULT uishot checks=" + String (checks) + " failed=" + String (fails));
+    return fails == 0 ? 0 : 1;
+}

@@ -1,0 +1,178 @@
+name: build
+
+# The Mac plug-ins (VST3 and Audio Unit, universal), built and tested; on a version tag they become a release.
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: 'also build and test on Windows'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # publish the release on version tags
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26        # Apple Silicon; the Intel half of the universal files is tested through Rosetta
+    timeout-minutes: 80
+    env:
+      PLUGINS: build/Nazori_artefacts/Release
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: This machine
+        run: |
+          sw_vers; xcodebuild -version; sysctl -n machdep.cpu.brand_string hw.ncpu; cmake --version | head -1; ninja --version
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          python -m pip install --quiet numpy soundfile
+
+      - name: JUCE 9.0.6
+        run: |
+          curl -fsSL https://github.com/juce-framework/JUCE/archive/refs/tags/9.0.6.tar.gz | tar xz
+          mv JUCE-9.0.6 JUCE
+
+      - name: Configure (universal arm64 + x86_64)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --target Nazori_VST3 Nazori_AU NazoriCli NazoriAraHost NazoriUiShot
+
+      - name: Both kinds of Mac in both plug-ins, and the oldest macOS each half runs on
+        run: |
+          for f in $PLUGINS/VST3/Nazori.vst3/Contents/MacOS/Nazori $PLUGINS/AU/Nazori.component/Contents/MacOS/Nazori; do
+            lipo "$f" -verify_arch arm64 x86_64
+            vtool -show-build "$f" | grep -E "architecture|minos"
+          done
+
+      - name: Tests, Apple Silicon (the engine, ARA in every way a song uses it, the window)
+        run: python -u tests/check_shell.py --jobs 3 --skip check_validator,check_ara_testhost,check_host_edit_latency
+
+      - name: Tests, Intel half through Rosetta
+        if: success() || failure()
+        env:
+          NAZORI_ARCH: x86_64
+        run: python -u tests/check_shell.py --jobs 3 --only check_cli,check_host_basic,check_host_rates,check_host_real_correction,check_host_edits,check_host_archive_analyses,check_uishot
+
+      - name: Release build (without the test entry point), the same sound as the tested one
+        if: success() || failure()
+        run: |
+          cmake -S . -B build -DNAZORI_TEST_HOOKS=OFF
+          cmake --build build --target Nazori_VST3 Nazori_AU
+          for f in $PLUGINS/VST3/Nazori.vst3/Contents/MacOS/Nazori $PLUGINS/AU/Nazori.component/Contents/MacOS/Nazori; do
+            if strings -a "$f" | grep -q NazoriTest_Command; then echo "test entry point in $f"; exit 1; fi
+          done
+          python -u tests/check_shell.py --only check_same_sound,check_runtime
+
+      - name: Package
+        if: success() || failure()
+        run: |
+          mkdir -p dist/Nazori-mac
+          cp -R $PLUGINS/VST3/Nazori.vst3 $PLUGINS/AU/Nazori.component dist/Nazori-mac/
+          codesign --force --deep --sign - dist/Nazori-mac/Nazori.vst3
+          codesign --force --deep --sign - dist/Nazori-mac/Nazori.component
+          codesign --verify --deep --strict dist/Nazori-mac/Nazori.vst3 dist/Nazori-mac/Nazori.component
+          cp packaging/mac/install.command packaging/mac/uninstall.command packaging/mac/*.txt LICENSE dist/Nazori-mac/
+          chmod +x dist/Nazori-mac/*.command
+          cd dist && ditto -c -k --sequesterRsrc --keepParent Nazori-mac Nazori-mac.zip && shasum -a 256 Nazori-mac.zip
+
+      - name: The package installed with its own script; Apple's Audio Unit validation on both halves
+        if: success() || failure()
+        run: |
+          mkdir -p unpacked && ditto -x -k dist/Nazori-mac.zip unpacked
+          xattr -w com.apple.quarantine "0081;00000000;Safari;" unpacked/Nazori-mac/Nazori.component unpacked/Nazori-mac/Nazori.vst3
+          bash unpacked/Nazori-mac/install.command < /dev/null
+          test -z "$(xattr -lr ~/Library/Audio/Plug-Ins/Components/Nazori.component | grep quarantine)"
+          sleep 2
+          auval -v aufx Nzr1 Rply
+          arch -x86_64 auval -v aufx Nzr1 Rply | tail -5
+          python - <<'PY'
+          import os, subprocess
+          h, v = "build/NazoriAraHost_artefacts/Release/NazoriAraHost", os.path.expanduser("~/Library/Audio/Plug-Ins/VST3/Nazori.vst3")
+          import numpy as np, soundfile as sf
+          sf.write("work_in.wav", np.random.default_rng(1).uniform(-0.5, 0.5, (96000, 2)).astype(np.float32), 48000, subtype="FLOAT")
+          r = subprocess.run([h, "--plain", v, "work_in.wav", "work_out.wav", "--random", "--editor"], capture_output=True, text=True); print(r.stdout[-600:], r.stderr[-600:])
+          assert r.returncode == 0 and "different=0" in r.stdout and "latency=0" in r.stdout
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Nazori-mac
+          path: dist/Nazori-mac.zip
+          if-no-files-found: ignore
+
+      - name: Logs and pictures of the tests
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd build && find . -maxdepth 4 \( -path "*/test_shell_*" -o -path "*/same_sound/*" \) \( -name "*.txt" -o -name "*.log" \) -print0 | xargs -0 tar cf ../evidence/logs.tar) || true
+          find build -path "*/test_shell_*" -name "ui_*.png" | head -400 | tar cf evidence/pictures.tar -T - || true
+          tar cf evidence/same_sound.tar build/same_sound || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-evidence-mac
+          path: evidence
+          retention-days: 14
+          if-no-files-found: ignore
+
+  windows:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: JUCE 9.0.6, Python packages
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/juce-framework/JUCE/archive/refs/tags/9.0.6.tar.gz | tar xz
+          mv JUCE-9.0.6 JUCE
+          python -m pip install --quiet numpy soundfile
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4 --target Nazori_VST3 NazoriCli NazoriAraHost NazoriUiShot
+
+      - name: Tests (the engine, ARA in every way a song uses it, the window)
+        run: python -u tests/check_shell.py --jobs 3 --skip check_validator,check_ara_testhost,check_host_edit_latency,check_runtime
+
+      - name: Installer scripts (on copies that install into a temp folder)
+        run: python tests/check_install_bat.py
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ mac, windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nazori-mac
+          path: dist
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Nazori-mac.zip

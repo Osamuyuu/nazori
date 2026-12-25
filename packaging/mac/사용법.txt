@@ -1,0 +1,12 @@
+Nazori v1.0.0 — 기준 트랙을 따라가는 음정·박자 보정 (macOS: VST3 + AU, Apple Silicon / Intel 공용, macOS 10.15 이상)
+
+■ 설치
+  1. Nazori-mac.zip을 풉니다.
+  2. 터미널(Terminal) 앱을 열고  bash  를 쓰고 한 칸 띈 뒤, 풀린 폴더의 install.command를 터미널 창으로 끌어다 놓고 Enter.
+     (Finder에서 install.command를 두 번 눌러도 됩니다. macOS가 막으면 시스템 설정 → 개인정보 보호 및 보안 → '그래도 열기')
+     설치 위치 (관리자 암호 필요 없음):
+       ~/Library/Audio/Plug-Ins/VST3/Nazori.vst3
+       ~/Library/Audio/Plug-Ins/Components/Nazori.component  (AU, Logic용)
+     설치 스크립트가 macOS의 '인터넷에서 받음' 표시(quarantine)를 지웁니다.
+  3. Studio One / Logic을 다시 시작합니다. 플러그인 목록의 Osamuyuu > Nazori.
+  제거:  같은 방법으로 uninstall.command

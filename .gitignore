@@ -1,0 +1,11 @@
+build/
+build_*/
+JUCE/
+dist/
+work_*/
+/ui_*.png
+*.wav
+__pycache__/
+*.pyc
+.vs/
+.DS_Store

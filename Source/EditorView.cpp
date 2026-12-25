@@ -1,0 +1,2017 @@
+#include "EditorView.h"
+#include "NoteEditorView.h"
+
+#include <cmath>
+
+namespace nazori::ui
+{
+
+namespace
+{
+    constexpr int kMenuThemeSakura = 1, kMenuThemeDark = 2, kMenuFollow = 5, kMenuScaleBase = 10;
+    constexpr int kHeaderH = 58, kBarH = 30, kRowH = 102, kControlsH = 2 * kRowH + 14;
+
+    juce::String pct (double v) { return juce::String (juce::roundToInt (v * 100.0)) + " %"; }
+
+    void styleLabel (juce::Label& l, float height, bool bold = false,
+                     juce::Justification j = juce::Justification::centredLeft)
+    {
+        l.setFont (uiFont (height, bold));
+        l.setMinimumHorizontalScale (1.0f);
+        l.setJustificationType (j);
+        l.setBorderSize ({ 0, 0, 0, 0 });
+        l.setInterceptsMouseClicks (false, false);
+    }
+
+    float textWidth (const juce::String& s, const juce::Font& f)
+    {
+        return juce::GlyphArrangement::getStringWidth (f, s);
+    }
+}
+
+juce::String takeStateText (TakeState s)
+{
+    switch (s)
+    {
+        case TakeState::ok:                   return {};
+        case TakeState::referenceMismatch:    return ko (u8"기준과 맞지 않아 원본 그대로 재생");
+        case TakeState::referenceNotCovering: return ko (u8"기준이 덮지 않아 원본 그대로 재생");
+        case TakeState::targetTooShort:       return ko (u8"이벤트가 너무 짧음 · 원본 그대로 재생");
+        case TakeState::targetSilent:         return ko (u8"소리가 없음");
+        case TakeState::midMixSilent:         return ko (u8"소리가 없음 (스테레오)");
+        case TakeState::referenceSilent:      return ko (u8"기준 트랙에 소리가 없어 원본 그대로 재생");
+        case TakeState::referenceTooNoisy:    return ko (u8"기준 트랙 잡음이 커서 원본 그대로 재생");
+    }
+    return {};
+}
+
+juce::String takeStateShortText (TakeState s)
+{
+    switch (s)
+    {
+        case TakeState::ok:                   return {};
+        case TakeState::referenceMismatch:    return ko (u8"기준과 안 맞음 · 원본");
+        case TakeState::referenceNotCovering: return ko (u8"기준 밖 · 원본");
+        case TakeState::targetTooShort:       return ko (u8"이벤트가 너무 짧음");
+        case TakeState::targetSilent:         return ko (u8"소리가 없음");
+        case TakeState::midMixSilent:         return ko (u8"소리가 없음");
+        case TakeState::referenceSilent:      return ko (u8"기준에 소리 없음 · 원본");
+        case TakeState::referenceTooNoisy:    return ko (u8"기준 잡음 큼 · 원본");
+    }
+    return {};
+}
+
+juce::String takeStateHint (TakeState s)
+{
+    const juce::String gate = juce::String (juce::roundToInt (100.0 * kGateShare)) + " %";
+    switch (s)
+    {
+        case TakeState::ok:
+            return ko (u8"일치도 — 기준과 맞게 정렬된 소리의 비율 (정렬을 믿을 수 있는 만큼 셈). ") + gate + ko (u8" 아래면 보정하지 않습니다");
+        case TakeState::referenceMismatch:
+            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 (") + gate + ko (u8" 미만) 보정하지 않고 원본 그대로 재생합니다");
+        case TakeState::referenceNotCovering:
+            return ko (u8"기준이 덮지 않음 — 이 이벤트의 소리가 기준 이벤트들이 있는 구간 밖에 있어 원본 그대로 재생합니다");
+        case TakeState::targetTooShort:
+            return ko (u8"이벤트가 너무 짧음 — 0.5초보다 짧아 기준과 맞는지 판단할 수 없어 원본 그대로 재생합니다");
+        case TakeState::targetSilent:
+            return ko (u8"소리가 없음 — 이 이벤트에는 분석할 소리가 없어 원본 그대로 재생합니다");
+        case TakeState::midMixSilent:
+            return ko (u8"소리가 없음 — 좌우를 섞은 소리에서 분석할 소리를 찾지 못해 원본 그대로 재생합니다 (잡음뿐이거나 좌우 위상이 반대일 수 있음)");
+        case TakeState::referenceSilent:
+            return ko (u8"기준 트랙에 소리가 없음 — 이 이벤트 소리의 앞뒤 6.5초 안에서 기준 트랙의 소리를 찾지 못해 보정하지 않고 원본 그대로 재생합니다");
+        case TakeState::referenceTooNoisy:
+            return ko (u8"기준 트랙 잡음이 큼 — 이 이벤트 소리의 4분의 1 넘게가 기준 트랙의 잡음에 묻혀 기준과 맞는지 판단할 수 없어 원본 그대로 재생합니다");
+    }
+    return {};
+}
+
+juce::String takeStateManualText (TakeState s)
+{
+    switch (s)
+    {
+        case TakeState::referenceMismatch:    return ko (u8"기준과 맞지 않아 자동 보정 안 함 · 수동 편집만 적용");
+        case TakeState::referenceNotCovering: return ko (u8"기준이 덮지 않아 자동 보정 안 함 · 수동 편집만 적용");
+        case TakeState::targetTooShort:       return ko (u8"이벤트가 너무 짧아 자동 보정 안 함 · 수동 편집만 적용");
+        case TakeState::referenceSilent:      return ko (u8"기준 트랙에 소리가 없어 자동 보정 안 함 · 수동 편집만 적용");
+        case TakeState::referenceTooNoisy:    return ko (u8"기준 트랙 잡음이 커서 자동 보정 안 함 · 수동 편집만 적용");
+        case TakeState::ok:
+        case TakeState::targetSilent:
+        case TakeState::midMixSilent:         break;
+    }
+    return takeStateText (s);
+}
+
+juce::String takeStateManualShortText (TakeState s)
+{
+    switch (s)
+    {
+        case TakeState::referenceMismatch:    return ko (u8"기준과 안 맞음 · 수동 편집");
+        case TakeState::referenceNotCovering: return ko (u8"기준 밖 · 수동 편집");
+        case TakeState::targetTooShort:       return ko (u8"너무 짧음 · 수동 편집");
+        case TakeState::referenceSilent:      return ko (u8"기준에 소리 없음 · 수동 편집");
+        case TakeState::referenceTooNoisy:    return ko (u8"기준 잡음 큼 · 수동 편집");
+        case TakeState::ok:
+        case TakeState::targetSilent:
+        case TakeState::midMixSilent:         break;
+    }
+    return takeStateShortText (s);
+}
+
+juce::String takeStateManualHint (TakeState s)
+{
+    switch (s)
+    {
+        case TakeState::referenceMismatch:
+            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 절반이 안 되어 자동 보정은 하지 않고 손 편집만 적용합니다");
+        case TakeState::referenceNotCovering:
+            return ko (u8"기준이 덮지 않음 — 이 이벤트의 소리가 기준 이벤트들이 있는 구간 밖에 있어 자동 보정은 하지 않고 손 편집만 적용합니다");
+        case TakeState::targetTooShort:
+            return ko (u8"이벤트가 너무 짧음 — 0.5초보다 짧아 기준과 맞는지 판단할 수 없어 자동 보정은 하지 않고 손 편집만 적용합니다");
+        case TakeState::referenceSilent:
+            return ko (u8"기준 트랙에 소리가 없음 — 이 이벤트 소리의 앞뒤 6.5초 안에서 기준 트랙의 소리를 찾지 못해 손 편집만 적용합니다");
+        case TakeState::referenceTooNoisy:
+            return ko (u8"기준 트랙 잡음이 큼 — 이 이벤트 소리의 4분의 1 넘게가 기준 트랙 잡음에 묻혀 자동 보정 없이 손 편집만 적용합니다");
+        case TakeState::ok:
+        case TakeState::targetSilent:
+        case TakeState::midMixSilent:         break;
+    }
+    return takeStateHint (s);
+}
+
+juce::String manualOnlyText() { return ko (u8"기준 없음 · 수동 편집만"); }
+
+juce::String manualOnlyHint()
+{
+    return ko (u8"기준 없음 — 이 트랙의 이벤트 밑에 기준 이벤트가 없어 자동 보정은 없고, 음 편집에서 손으로 고친 것만 적용됩니다");
+}
+
+void noKeyboardFocus (juce::Component& root)
+{
+    for (auto* c : root.getChildren())
+    {
+        if (dynamic_cast<juce::Button*> (c) != nullptr || dynamic_cast<juce::Viewport*> (c) != nullptr
+            || dynamic_cast<juce::Label*> (c) != nullptr)
+        {
+            c->setWantsKeyboardFocus (false);
+            c->setMouseClickGrabsKeyboardFocus (false);
+        }
+        noKeyboardFocus (*c);
+    }
+}
+
+bool hasLostContent (const TrackView& t)
+{
+    return t.headLostSeconds >= kLostShownSeconds || t.tailLostSeconds >= kLostShownSeconds;
+}
+
+juce::String lostText (const TrackView& t, bool shortForm)
+{
+    const bool head = t.headLostSeconds >= kLostShownSeconds, tail = t.tailLostSeconds >= kLostShownSeconds;
+    if (! head && ! tail)
+        return {};
+    if (shortForm)
+        return ko (u8"잘림");
+    auto secs = [] (float v) { return juce::String (v, 2) + ko (u8"초"); };
+    if (head && tail)
+        return ko (u8"앞뒤 잘림");
+    return head ? ko (u8"앞 ") + secs (t.headLostSeconds) + ko (u8" 잘림") : ko (u8"뒤 ") + secs (t.tailLostSeconds) + ko (u8" 잘림");
+}
+
+juce::String lostHint (const TrackView& t)
+{
+    const bool head = t.headLostSeconds >= kLostShownSeconds, tail = t.tailLostSeconds >= kLostShownSeconds;
+    auto secs = [] (float v) { return juce::String (v, 2) + ko (u8"초"); };
+    if (head && tail)
+        return ko (u8"잘림 — 보정으로 이벤트 앞뒤 밖으로 옮겨진 소리(앞 ") + secs (t.headLostSeconds) + ko (u8", 뒤 ")
+               + secs (t.tailLostSeconds) + ko (u8")는 재생되지 않습니다. 이벤트의 시작과 끝을 그만큼 늘리세요");
+    if (head)
+        return ko (u8"잘림 — 보정으로 이벤트 시작 앞으로 옮겨진 소리 ") + secs (t.headLostSeconds)
+               + ko (u8"는 재생되지 않습니다. 이벤트 시작을 그만큼 앞으로 늘리세요");
+    if (tail)
+        return ko (u8"잘림 — 보정으로 이벤트 끝 뒤로 옮겨진 소리 ") + secs (t.tailLostSeconds)
+               + ko (u8"는 재생되지 않습니다. 이벤트 끝을 그만큼 뒤로 늘리세요");
+    return {};
+}
+
+juce::String shareText (float share)
+{
+    if (! std::isfinite (share))
+        return {};
+    return ko (u8"일치도 ") + juce::String (juce::roundToInt (juce::jlimit (0.0f, 1.0f, share) * 100.0f)) + "%";
+}
+
+namespace
+{
+    /** The done state of a target track: 완료, or the gated state of its events ("(1/3)" when not all are). */
+    juce::String doneText (const TrackView& t, bool shortForm)
+    {
+        if (t.gatedRegions <= 0)
+        {
+            juce::String s = ko (u8"완료");
+            if (hasLostContent (t))
+                s << ko (u8" · ") << lostText (t, shortForm);
+            if (t.uncoveredRegions > 0)
+                s << (shortForm ? ko (u8" · 기준 없음 ") : ko (u8" · 기준 없는 이벤트 ")) << t.uncoveredRegions << ko (u8"개");
+            return s;
+        }
+        // manual edits still apply where the automatic correction is off (DESIGN_edit 3.4): "원본 그대로" would be wrong
+        const bool edits = t.editedNotes > 0;
+        auto s = edits ? (shortForm ? takeStateManualShortText (t.takeState) : takeStateManualText (t.takeState))
+                       : (shortForm ? takeStateShortText (t.takeState) : takeStateText (t.takeState));
+        if (t.gatedRegions < t.doneRegions)
+            s << " (" << t.gatedRegions << "/" << t.doneRegions << ")";
+        return s;
+    }
+
+    juce::String stateTextWithoutSharing (const TrackView& t, bool shortForm = false)
+    {
+        const auto percent = juce::String (juce::roundToInt (t.progress * 100.0f)) + "%";
+        if (t.role == Role::reference)
+        {
+            if (t.state == TrackState::readError)
+                return ko (u8"기준 · 오류 — 오디오를 읽지 못함");
+            if (t.state == TrackState::tooLong)
+                return ko (u8"기준 · 오류 — 오디오가 너무 길어 읽지 못함");
+            return t.automatic ? ko (u8"기준 (자동: 맨 위 트랙)") : ko (u8"기준");
+        }
+        switch (t.state)
+        {
+            case TrackState::idle:        return ko (u8"보정 대상");
+            case TrackState::reading:     return ko (u8"분석 중 (오디오 읽는 중)");
+            case TrackState::waiting:     return ko (u8"오디오 대기 중");
+            case TrackState::analysing:   return ko (u8"분석 중 ") + percent;
+            case TrackState::aligning:    return ko (u8"정렬 중 ") + percent;
+            case TrackState::rendering:   return ko (u8"렌더링 중 ") + percent;
+            case TrackState::done:        return doneText (t, shortForm);
+            case TrackState::error:       return ko (u8"오류 — 설정을 바꾸면 다시 시도합니다");
+            case TrackState::noReference: return t.manualOnly ? manualOnlyText() : ko (u8"겹치는 기준 오디오 없음");
+            case TrackState::readError:   return ko (u8"오류 — 오디오를 읽지 못함");
+            case TrackState::tooLong:     return ko (u8"오류 — 오디오가 너무 길어 읽지 못함");
+            case TrackState::longEvent:
+            {
+                const auto what = t.longRegions < t.numRegions ? ko (u8"오류 — 너무 긴 이벤트 ") + juce::String (t.longRegions) + ko (u8"개")
+                                                               : ko (u8"오류 — 이벤트가 너무 김");
+                return shortForm ? what : what + ko (u8" · 원본 그대로 재생");
+            }
+            case TrackState::memoryLimit: return shortForm ? ko (u8"오류 — 메모리 부족")
+                                                           : ko (u8"오류 — 메모리 부족 (이벤트를 나누세요)");
+            case TrackState::refused:     return shortForm ? ko (u8"오류 — 처리할 수 없는 오디오")
+                                                           : ko (u8"오류 — 처리할 수 없는 오디오 · 원본 그대로 재생");
+        }
+        return {};
+    }
+}
+
+bool isErrorState (TrackState s)
+{
+    return s == TrackState::error || s == TrackState::readError || s == TrackState::tooLong || s == TrackState::longEvent
+        || s == TrackState::memoryLimit || s == TrackState::refused;
+}
+
+juce::String errorHint (const TrackView& t)
+{
+    if (t.state == TrackState::tooLong)
+        return ko (u8"오디오가 너무 김 — 한 녹음에서 쓰는 부분을 합친 길이가 한도를 넘어 읽지 못했고, 소리가 나지 않습니다. 안 쓰는 부분을 잘라 내세요");
+    if (t.role != Role::target)
+        return {};
+    if (t.state == TrackState::longEvent)
+        return ko (u8"이벤트가 너무 김 — 이 컴퓨터에서는 이벤트 하나를 ") + juce::String (t.maxEventMinutes)
+               + ko (u8"분까지 보정합니다. 더 짧게 나누면 보정됩니다 (그때까지 원본 재생)");
+    if (t.state == TrackState::memoryLimit)
+    {
+        // "메모리 부족 — 보정에 메모리가 약 17.6 GB 필요해 한도(약 15.8 GB)를 넘습니다. 이벤트를 짧게 나누면 ..."
+        auto gb = [] (float v) { return ko (u8"약 ") + juce::String (v, 1) + " GB"; };
+        juce::String s = ko (u8"메모리 부족 — 보정에 메모리가 ");
+        s << (t.memoryNeededGB > 0.0f ? gb (t.memoryNeededGB) + ko (u8" 필요해 ") : ko (u8"너무 많이 필요해 "));
+        s << (t.memoryLimitGB > 0.0f ? ko (u8"한도(") + gb (t.memoryLimitGB) + ko (u8")를 넘습니다. ") : ko (u8"한도를 넘습니다. "));
+        return s + ko (u8"이벤트를 짧게 나누면 보정됩니다 (그때까지 원본 재생)");
+    }
+    if (t.state == TrackState::refused)
+    {
+        juce::String why;
+        switch (t.refusedReason)
+        {
+            case 1:  why = ko (u8"채널이 64개를 넘습니다"); break;
+            case 2:  why = ko (u8"샘플레이트가 1 kHz ~ 1536 kHz 밖입니다"); break;
+            case 3:  why = ko (u8"길이가 3시간을 넘습니다"); break;
+            default: why = ko (u8"엔진이 이 오디오를 받지 않습니다"); break;
+        }
+        return ko (u8"처리할 수 없는 오디오 — ") + why + ko (u8". 보정하지 않고 원본 그대로 재생합니다 (오디오를 바꾸면 다시 시도)");
+    }
+    return {};
+}
+
+juce::String uncoveredHint (const TrackView& t)
+{
+    return ko (u8"기준 없는 이벤트 — 겹치는 기준 오디오가 없는 이벤트 ") + juce::String (t.uncoveredRegions)
+           + ko (u8"개는 자동으로 보정하지 않습니다 (손으로 한 편집은 적용됩니다)");
+}
+
+juce::String stateText (const TrackView& t)
+{
+    // "공유 이벤트": an event shares its audio with a track of the other role; ARA stores one role for both
+    return stateTextWithoutSharing (t) + (t.sharedEvents ? ko (u8" · 공유 이벤트") : juce::String());
+}
+
+//==============================================================================
+void GearButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    const auto& p = pal();
+    auto r = getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (p.button.interpolatedWith (p.accent, down ? 0.3f : over ? 0.15f : 0.0f));
+    g.fillRoundedRectangle (r, 5.0f);
+    g.setColour (p.panelLine);
+    g.drawRoundedRectangle (r, 5.0f, 1.0f);
+
+    const auto c = r.getCentre();
+    const float outer = r.getHeight() * 0.36f, inner = outer * 0.72f, hole = outer * 0.34f;
+    juce::Path gear;
+    constexpr int teeth = 8;
+    for (int i = 0; i < teeth * 2; ++i)
+    {
+        const float a0 = juce::MathConstants<float>::twoPi * (float) i / (teeth * 2);
+        const float a1 = juce::MathConstants<float>::twoPi * (float) (i + 1) / (teeth * 2);
+        const float rad = (i % 2 == 0) ? outer : inner;
+        const juce::Point<float> p0 (c.x + std::sin (a0) * rad, c.y - std::cos (a0) * rad);
+        const juce::Point<float> p1 (c.x + std::sin (a1) * rad, c.y - std::cos (a1) * rad);
+        if (i == 0)
+            gear.startNewSubPath (p0);
+        else
+            gear.lineTo (p0);
+        gear.lineTo (p1);
+    }
+    gear.closeSubPath();
+    gear.addEllipse (c.x - hole, c.y - hole, hole * 2.0f, hole * 2.0f);
+    gear.setUsingNonZeroWinding (false);
+    g.setColour (p.text);
+    g.fillPath (gear);
+}
+
+//==============================================================================
+IconButton::IconButton (Icon i) : juce::Button ("icon"), icon (i) {}
+
+void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    const auto& p = pal();
+    const bool on = isEnabled();
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (p.button.interpolatedWith (p.accent, down ? 0.3f : (over && on) ? 0.15f : 0.0f).withMultipliedAlpha (on ? 1.0f : 0.55f));
+    g.fillRoundedRectangle (r, 5.0f);
+    g.setColour (p.panelLine);
+    g.drawRoundedRectangle (r, 5.0f, 1.0f);
+    const auto c = r.getCentre();
+    const float s = juce::jmin (r.getWidth(), r.getHeight()) * 0.5f;     // half the icon's box
+    const float lw = juce::jmax (1.6f, s * 0.15f);
+    g.setColour (p.text.withMultipliedAlpha (on ? 1.0f : 0.35f));
+    const juce::PathStrokeType stroke (lw, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+    juce::Path path;
+    auto arrowHead = [&path] (juce::Point<float> tip, juce::Point<float> dir, float size)
+    {
+        const auto n = juce::Point<float> (-dir.y, dir.x);
+        path.addTriangle (tip, tip - dir * size + n * size * 0.7f, tip - dir * size - n * size * 0.7f);
+    };
+    switch (icon)
+    {
+        case Icon::undo:
+        case Icon::redo:
+        {
+            // a curved arrow over the top: ↶ (undo) / ↷ (redo)
+            const float sign = icon == Icon::undo ? 1.0f : -1.0f;
+            const float rad = s * 0.48f;
+            juce::Path arc;
+            arc.addCentredArc (c.x, c.y + s * 0.12f, rad, rad, 0.0f, sign * juce::MathConstants<float>::halfPi * 1.15f,
+                               -sign * juce::MathConstants<float>::halfPi, true);
+            g.strokePath (arc, stroke);
+            arrowHead ({ c.x - sign * rad, c.y + s * 0.12f + s * 0.34f }, { 0.0f, 1.0f }, s * 0.3f);
+            g.fillPath (path);
+            break;
+        }
+        case Icon::reset:
+        {
+            // ↺: most of a circle and its arrow head
+            const float rad = s * 0.42f, a1 = juce::MathConstants<float>::twoPi * 0.92f;
+            juce::Path arc;
+            arc.addCentredArc (c.x, c.y, rad, rad, 0.0f, juce::MathConstants<float>::pi * 0.35f, a1, true);
+            g.strokePath (arc, stroke);
+            const juce::Point<float> end (c.x + rad * std::sin (a1), c.y - rad * std::cos (a1));
+            arrowHead (end + juce::Point<float> (std::cos (a1), std::sin (a1)) * s * 0.22f,
+                       { std::cos (a1), std::sin (a1) }, s * 0.3f);
+            g.fillPath (path);
+            break;
+        }
+        case Icon::previous:
+        case Icon::next:
+        {
+            const float d = icon == Icon::next ? 1.0f : -1.0f;
+            path.addTriangle (c.x + d * s * 0.32f, c.y, c.x - d * s * 0.24f, c.y - s * 0.38f, c.x - d * s * 0.24f, c.y + s * 0.38f);
+            g.fillPath (path);
+            break;
+        }
+        case Icon::minus:
+        case Icon::plus:
+            g.drawLine (c.x - s * 0.45f, c.y, c.x + s * 0.45f, c.y, lw);
+            if (icon == Icon::plus)
+                g.drawLine (c.x, c.y - s * 0.45f, c.x, c.y + s * 0.45f, lw);
+            break;
+        case Icon::play:
+            path.addTriangle (c.x + s * 0.44f, c.y, c.x - s * 0.32f, c.y - s * 0.46f, c.x - s * 0.32f, c.y + s * 0.46f);
+            g.fillPath (path);
+            break;
+        case Icon::stop:
+            g.fillRect (juce::Rectangle<float> (s * 0.74f, s * 0.74f).withCentre (c));
+            break;
+        case Icon::zoomIn:
+        case Icon::zoomOut:
+        {
+            const float rad = s * 0.36f;
+            const juce::Point<float> lens (c.x - s * 0.1f, c.y - s * 0.1f);
+            g.drawEllipse (lens.x - rad, lens.y - rad, rad * 2.0f, rad * 2.0f, lw);
+            g.drawLine (lens.x + rad * 0.7f, lens.y + rad * 0.7f, c.x + s * 0.5f, c.y + s * 0.5f, lw * 1.3f);
+            g.drawLine (lens.x - rad * 0.55f, lens.y, lens.x + rad * 0.55f, lens.y, lw);
+            if (icon == Icon::zoomIn)
+                g.drawLine (lens.x, lens.y - rad * 0.55f, lens.x, lens.y + rad * 0.55f, lw);
+            break;
+        }
+        case Icon::close:
+            g.drawLine (c.x - s * 0.3f, c.y - s * 0.3f, c.x + s * 0.3f, c.y + s * 0.3f, lw);
+            g.drawLine (c.x - s * 0.3f, c.y + s * 0.3f, c.x + s * 0.3f, c.y - s * 0.3f, lw);
+            break;
+        case Icon::foldLeft:
+        case Icon::foldRight:
+        {
+            // « / »
+            const float d = icon == Icon::foldRight ? 1.0f : -1.0f;
+            for (float off : { -0.2f, 0.18f })
+            {
+                juce::Path chevron;
+                const float x = c.x + d * off * s;
+                chevron.startNewSubPath (x - d * s * 0.2f, c.y - s * 0.32f);
+                chevron.lineTo (x + d * s * 0.12f, c.y);
+                chevron.lineTo (x - d * s * 0.2f, c.y + s * 0.32f);
+                g.strokePath (chevron, stroke);
+            }
+            break;
+        }
+        case Icon::menu:
+            path.addTriangle (c.x - s * 0.32f, c.y - s * 0.14f, c.x + s * 0.32f, c.y - s * 0.14f, c.x, c.y + s * 0.24f);
+            g.fillPath (path);
+            break;
+    }
+}
+
+//==============================================================================
+ChoiceButtons::ChoiceButtons (const juce::StringArray& labels)
+{
+    for (int i = 0; i < labels.size(); ++i)
+    {
+        auto* b = buttons.add (new juce::TextButton (labels[i]));
+        b->setClickingTogglesState (false);
+        b->onClick = [this, i]
+        {
+            if (i == selected)
+                return;
+            setSelected (i);
+            if (onChange)
+                onChange (i);
+        };
+        addAndMakeVisible (b);
+    }
+    setSelected (0);
+}
+
+void ChoiceButtons::setSelected (int index)
+{
+    selected = juce::jlimit (0, juce::jmax (0, buttons.size() - 1), index);
+    for (int i = 0; i < buttons.size(); ++i)
+        buttons[i]->setToggleState (i == selected, juce::dontSendNotification);
+}
+
+int ChoiceButtons::getIdealWidth() const
+{
+    // a hidden choice (one the model does not offer) takes no room
+    const auto f = uiFont (15.0f, true);
+    int w = 0, shown = 0;
+    for (auto* b : buttons)
+        if (b->isVisible())
+        {
+            w += (int) std::ceil (textWidth (b->getButtonText(), f)) + 20;
+            ++shown;
+        }
+    return w + juce::jmax (0, shown - 1) * 4;
+}
+
+void ChoiceButtons::resized()
+{
+    const auto f = uiFont (15.0f, true);
+    float total = 0.0f;
+    int shown = 0;
+    std::vector<float> want;
+    for (auto* b : buttons)
+    {
+        want.push_back (b->isVisible() ? textWidth (b->getButtonText(), f) + 20.0f : 0.0f);
+        total += want.back();
+        shown += b->isVisible() ? 1 : 0;
+    }
+    const float gap = 4.0f;
+    const float avail = (float) getWidth() - gap * (float) juce::jmax (0, shown - 1);
+    float x = 0.0f;
+    for (int i = 0; i < buttons.size(); ++i)
+    {
+        if (! buttons[i]->isVisible())
+            continue;
+        const float w = total > 0.0f ? avail * want[(size_t) i] / total : 0.0f;
+        buttons[i]->setBounds (juce::roundToInt (x), 0, juce::roundToInt (w), getHeight());
+        x += w + gap;
+    }
+}
+
+//==============================================================================
+Knob::Knob (const juce::String& title, double min, double max, double step, double defaultValue,
+            std::function<juce::String (double)> format)
+{
+    label.setText (title, juce::dontSendNotification);
+    styleLabel (label, 15.0f, false, juce::Justification::centred);
+    addAndMakeVisible (label);
+    slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    slider.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 90, 20);
+    slider.setRange (min, max, step);
+    slider.setValue (defaultValue, juce::dontSendNotification);
+    slider.setDoubleClickReturnValue (true, defaultValue);
+    slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+    slider.textFromValueFunction = std::move (format);
+    slider.updateText();
+    addAndMakeVisible (slider);
+}
+
+void Knob::resized()
+{
+    auto r = getLocalBounds();
+    label.setBounds (r.removeFromTop (20));
+    slider.setBounds (r);
+}
+
+bool Knob::isBeingDragged() const { return slider.isMouseButtonDown(); }
+
+//==============================================================================
+TrackRow::TrackRow()
+{
+    refButton.setButtonText (ko (u8"기준"));
+    targetButton.setButtonText (ko (u8"보정 대상"));
+    refButton.onClick = [this] { if (onRole) onRole (Role::reference); };
+    targetButton.onClick = [this] { if (onRole) onRole (Role::target); };
+    styleLabel (nameLabel, 16.0f, true);
+    styleLabel (statusLabel, 15.0f);
+    styleLabel (shareLabel, 15.0f, false, juce::Justification::centredRight);
+    nameLabel.getProperties().set ("userText", true);      // the host's track name: may be cut off with "..."
+    for (auto* c : std::initializer_list<juce::Component*> { &refButton, &targetButton, &nameLabel, &statusLabel })
+        addAndMakeVisible (c);
+    addChildComponent (shareLabel);                        // only for targets whose share is known
+    setHint (refButton, ko (u8"이 트랙을 기준으로 — 다른 모든 트랙이 이 트랙의 음정·박자를 따라갑니다 (기준은 하나)"));
+    setHint (targetButton, ko (u8"이 트랙을 보정 대상으로 — 기준 트랙을 따라 음정·박자가 보정됩니다"));
+    setHint (*this, selectHint());
+}
+
+juce::String TrackRow::selectHint() { return ko (u8"트랙을 누르면 오른쪽에 그 트랙의 음정·박자 곡선이 나옵니다"); }
+
+juce::String narrowStateText (const TrackView& t)
+{
+    const auto percent = juce::String (juce::roundToInt (t.progress * 100.0f)) + "%";
+    if (t.role == Role::reference)
+        return (t.state == TrackState::readError || t.state == TrackState::tooLong) ? ko (u8"기준 · 오류")
+               : t.automatic ? ko (u8"기준 (자동)") : ko (u8"기준");
+    switch (t.state)
+    {
+        case TrackState::idle:        return ko (u8"보정 대상");
+        case TrackState::reading:     return ko (u8"분석 중");
+        case TrackState::waiting:     return ko (u8"대기 중");
+        case TrackState::analysing:   return ko (u8"분석 ") + percent;
+        case TrackState::aligning:    return ko (u8"정렬 ") + percent;
+        case TrackState::rendering:   return ko (u8"렌더링 ") + percent;
+        case TrackState::done:
+            if (t.gatedRegions > 0)
+                return t.editedNotes > 0 ? ko (u8"수동 편집 ") + juce::String (t.editedNotes)
+                       : t.gatedRegions < t.doneRegions ? ko (u8"일부 원본") : ko (u8"원본 재생");
+            if (hasLostContent (t))
+                return ko (u8"완료 · 잘림");
+            if (t.editedNotes > 0)
+                return ko (u8"완료 · 편집 ") + juce::String (t.editedNotes);
+            return ko (u8"완료");
+        case TrackState::noReference:
+            if (t.manualOnly)
+                return t.editedNotes > 0 ? ko (u8"수동 편집 ") + juce::String (t.editedNotes) : ko (u8"수동 편집만");
+            return ko (u8"기준 없음");
+        case TrackState::error:
+        case TrackState::readError:
+        case TrackState::tooLong:
+        case TrackState::longEvent:
+        case TrackState::memoryLimit:
+        case TrackState::refused:     return ko (u8"오류");
+    }
+    return {};
+}
+
+void TrackRow::setNarrow (bool n)
+{
+    if (narrow == n)
+        return;
+    narrow = n;
+    refButton.setVisible (! n);
+    targetButton.setVisible (! n);
+    update (view, selected);
+}
+
+void TrackRow::update (const TrackView& v, bool sel)
+{
+    view = v;
+    selected = sel;
+    nameLabel.setText (v.name.isNotEmpty() ? v.name : ko (u8"(이름 없는 트랙)"), juce::dontSendNotification);
+    fullStatus = stateText (v);
+    shortStatus = stateTextWithoutSharing (v, true) + (v.sharedEvents ? ko (u8" · 공유") : juce::String());
+    if (narrow)
+        fullStatus = shortStatus = narrowStateText (v);
+    const bool showShare = ! narrow && v.role == Role::target && v.state == TrackState::done && std::isfinite (v.matchedShare);
+    shareLabel.setText (showShare ? shareText (v.matchedShare) : juce::String(), juce::dontSendNotification);
+    shareLabel.setVisible (showShare);
+    refButton.setToggleState (v.role == Role::reference, juce::dontSendNotification);
+    targetButton.setToggleState (v.role == Role::target, juce::dontSendNotification);
+    const auto& p = pal();
+    nameLabel.setColour (juce::Label::textColourId, p.text);
+    shareLabel.setColour (juce::Label::textColourId, p.textDim);
+    const bool isError = isErrorState (v.state);
+    const bool gated = v.role == Role::target && v.state == TrackState::done && v.gatedRegions > 0;
+    const bool lost = v.role == Role::target && v.state == TrackState::done && hasLostContent (v);
+    const bool uncovered = v.role == Role::target && v.state == TrackState::done && v.uncoveredRegions > 0;
+    const auto error = errorHint (v);
+    const bool manualOnly = v.role == Role::target && v.state == TrackState::noReference && v.manualOnly;
+    statusLabel.setColour (juce::Label::textColourId,
+                           isError ? p.error
+                           : gated || lost ? p.busy
+                           : v.state == TrackState::done ? p.ok
+                           : (v.state == TrackState::analysing || v.state == TrackState::aligning
+                              || v.state == TrackState::rendering || v.state == TrackState::reading) ? p.busy
+                           : p.textDim);
+    // the row's hint (its labels let the mouse through to the row): why the original plays for an error or a gated
+    // state, what was cut at an event edge, which events are not corrected, what 일치도 means when it is shown, else
+    // how to see the curves
+    setHint (*this, error.isNotEmpty() ? error
+                    : gated ? (v.editedNotes > 0 ? takeStateManualHint (v.takeState) : takeStateHint (v.takeState))
+                    : lost ? lostHint (v) : uncovered ? uncoveredHint (v) : manualOnly ? manualOnlyHint()
+                    : showShare ? takeStateHint (TakeState::ok) : selectHint());
+    if (narrow && error.isEmpty() && ! gated && ! lost)
+    {
+        // the narrow row shows a short status: its hint names the track's full state (and the share)
+        const bool share = v.role == Role::target && v.state == TrackState::done && std::isfinite (v.matchedShare);
+        setHint (*this, nameLabel.getText() + ": " + stateText (v) + (share ? ko (u8" · ") + shareText (v.matchedShare) : juce::String())
+                            + ko (u8" — 누르면 이 트랙의 이벤트를 편집합니다"));
+    }
+    resized();
+    repaint();
+}
+
+void TrackRow::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    auto r = getLocalBounds().toFloat().reduced (1.0f, 2.0f);
+    g.setColour (selected ? p.accent.withAlpha (0.12f) : p.panel);
+    g.fillRoundedRectangle (r, 5.0f);
+    g.setColour (selected ? p.accent : p.panelLine);
+    g.drawRoundedRectangle (r, 5.0f, 1.0f);
+    // the track's colour
+    g.setColour (view.hasColour ? view.colour : p.textDim);
+    g.fillRoundedRectangle (r.withWidth (6.0f).reduced (0.0f, 4.0f).translated (4.0f, 0.0f), 2.0f);
+    // progress of a target's work
+    const bool busy = view.state == TrackState::analysing || view.state == TrackState::aligning
+                      || view.state == TrackState::rendering || view.state == TrackState::reading;
+    if (view.role == Role::target && (busy || view.state == TrackState::done))
+    {
+        const auto bar = juce::Rectangle<float> (14.0f, r.getBottom() - 6.0f, r.getWidth() - 22.0f, 3.0f);
+        g.setColour (p.panelLine);
+        g.fillRect (bar);
+        g.setColour (view.state == TrackState::done ? p.ok : p.busy);
+        g.fillRect (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, view.state == TrackState::done ? 1.0f : view.progress)));
+    }
+}
+
+void TrackRow::resized()
+{
+    const int w = getWidth();
+    if (narrow)
+    {
+        nameLabel.setBounds (16, 6, juce::jmax (10, w - 16 - 6), 24);
+        statusLabel.setBounds (16, 32, juce::jmax (10, w - 16 - 6), 18);
+        statusLabel.setText (fullStatus, juce::dontSendNotification);
+        return;
+    }
+    const int targetW = 92, refW = 58, gap = 6;
+    targetButton.setBounds (w - 8 - targetW, 6, targetW, 26);
+    refButton.setBounds (targetButton.getX() - gap - refW, 6, refW, 26);
+    nameLabel.setBounds (16, 6, juce::jmax (10, refButton.getX() - 8 - 16), 24);
+    // the status line; the share at its right end; the shorter status text when the full one does not fit
+    const auto font = uiFont (15.0f);
+    const int shareW = shareLabel.isVisible() ? (int) std::ceil (textWidth (shareLabel.getText(), font)) + 4 : 0;
+    if (shareW > 0)
+        shareLabel.setBounds (w - 8 - shareW, 32, shareW, 18);
+    const int statusW = juce::jmax (10, w - 16 - 8 - (shareW > 0 ? shareW + 8 : 0));
+    statusLabel.setBounds (16, 32, statusW, 18);
+    statusLabel.setText (textWidth (fullStatus, font) <= (float) statusW ? fullStatus : shortStatus,
+                         juce::dontSendNotification);
+}
+
+void TrackRow::mouseDown (const juce::MouseEvent&)
+{
+    if (onSelect)
+        onSelect();
+}
+
+//==============================================================================
+TrackList::TrackList()
+{
+    title.setText (ko (u8"트랙 — 기준 1개, 나머지는 보정 대상"), juce::dontSendNotification);
+    styleLabel (title, 15.0f, true);
+    emptyLabel.setText (ko (u8"Nazori가 들어간 이벤트가 아직 없습니다.\n기준 이벤트와 보정할 이벤트에 함께 넣으세요."),
+                        juce::dontSendNotification);
+    styleLabel (emptyLabel, 15.0f, false, juce::Justification::centred);
+    addAndMakeVisible (title);
+    addAndMakeVisible (emptyLabel);
+    viewport.setViewedComponent (&content, false);
+    viewport.setScrollBarsShown (true, false);
+    viewport.setScrollBarThickness (8);
+    addAndMakeVisible (viewport);
+    addChildComponent (foldButton);         // only next to the note editor
+    foldButton.onClick = [this] { if (onFold) onFold(); };
+}
+
+void TrackList::setTracks (const std::vector<TrackView>& tracks, int selected)
+{
+    while (rows.size() > (int) tracks.size())
+        rows.removeLast();
+    while (rows.size() < (int) tracks.size())
+    {
+        const int index = rows.size();
+        auto* row = rows.add (new TrackRow());
+        row->onRole = [this, index] (Role r) { if (onRole) onRole (index, r); };
+        row->onSelect = [this, index] { if (onSelect) onSelect (index); };
+        row->setNarrow (narrow);
+        noKeyboardFocus (*row);
+        content.addAndMakeVisible (row);
+    }
+    for (int i = 0; i < rows.size(); ++i)
+        rows[i]->update (tracks[(size_t) i], i == selected);
+    emptyLabel.setVisible (tracks.empty());
+    resized();
+}
+
+void TrackList::setEditorMode (bool f, bool n)
+{
+    if (f == foldable && n == narrow)
+        return;
+    foldable = f;
+    narrow = n;
+    foldButton.setVisible (foldable);
+    foldButton.icon = narrow ? IconButton::Icon::foldRight : IconButton::Icon::foldLeft;
+    setHint (foldButton, narrow ? ko (u8"트랙 목록 넓히기 — [기준] / [보정 대상] 버튼과 전체 상태를 보여 줍니다")
+                                : ko (u8"트랙 목록 좁히기 — 음 편집 칸을 넓힙니다"));
+    title.setText (narrow ? ko (u8"트랙") : ko (u8"트랙 — 기준 1개, 나머지는 보정 대상"), juce::dontSendNotification);
+    for (auto* r : rows)
+        r->setNarrow (narrow);
+    foldButton.repaint();
+    resized();
+}
+
+void TrackList::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    title.setColour (juce::Label::textColourId, p.text);
+    emptyLabel.setColour (juce::Label::textColourId, p.textDim);
+    g.setColour (p.panel.withAlpha (0.6f));
+    g.fillRoundedRectangle (getLocalBounds().toFloat().withTrimmedTop (26.0f), 6.0f);
+}
+
+void TrackList::resized()
+{
+    auto r = getLocalBounds();
+    auto head = r.removeFromTop (22);
+    if (foldable)
+        foldButton.setBounds (head.removeFromRight (26));
+    title.setBounds (head.withTrimmedLeft (4));
+    r.removeFromTop (4);
+    viewport.setBounds (r);
+    emptyLabel.setBounds (r.reduced (8));
+    const int needScroll = rows.size() * kRowHeight > r.getHeight();
+    const int w = r.getWidth() - (needScroll ? viewport.getScrollBarThickness() + 2 : 0);
+    content.setSize (juce::jmax (0, w), rows.size() * kRowHeight);
+    for (int i = 0; i < rows.size(); ++i)
+        rows[i]->setBounds (0, i * kRowHeight, w, kRowHeight);
+}
+
+//==============================================================================
+PlayheadLine::PlayheadLine (EditorActions& a) : actions (a)
+{
+    setInterceptsMouseClicks (false, false);
+    getProperties().set ("overlay", true);          // (it lies over the view's drawing: the layout tests know)
+    startTimer (kIdleMs);
+}
+
+void PlayheadLine::update()
+{
+    double told = 0.0;
+    bool plays = false;
+    const bool wasKnown = known, wasPlaying = playing, wasInView = isInView();
+    known = actions.playPosition (told, plays);
+    const double now = clock();
+    if (known)
+    {
+        if (plays && wasKnown && wasPlaying)
+        {
+            const double dt = juce::jmax (0.0, now - lastMs), on = shown + dt * 0.001, off = told - on;
+            shown = std::abs (off) > kJumpSeconds ? told : on + off * (1.0 - std::exp (-dt / kLeanMs));
+        }
+        else
+            shown = told;
+        playing = plays;
+    }
+    else
+        playing = false;
+    lastMs = now;
+    if (playing != wasPlaying)
+    {
+        startTimer (playing ? fastMs : kIdleMs);
+        if (isInView())
+            moveTo (std::numeric_limits<float>::quiet_NaN());       // (it is drawn otherwise while the host plays)
+    }
+    viewMoved();
+    if (playing && ! isInView() && (wasInView || ! wasPlaying) && onLeft)
+        onLeft (shown);
+}
+
+void PlayheadLine::viewMoved()
+{
+    float at = known && xForSongTime ? xForSongTime (shown) : std::numeric_limits<float>::quiet_NaN();
+    if (! (at >= 0.0f && at <= (float) getWidth()))
+        at = std::numeric_limits<float>::quiet_NaN();
+    moveTo (at);
+}
+
+void PlayheadLine::moveTo (float newX)
+{
+    const bool was = std::isfinite (x), is = std::isfinite (newX);
+    if (was == is && (! is || std::abs (newX - x) < 0.35f))
+        return;
+    for (const float at : { x, newX })
+        if (std::isfinite (at))
+        {
+            repaint ((int) std::floor (at) - 6, 0, 14, getHeight());
+            ++numRepaints;
+        }
+    x = newX;
+}
+
+void PlayheadLine::paint (juce::Graphics& g)
+{
+    if (! isInView())
+        return;
+    g.setColour (pal().text.withAlpha (playing ? 0.95f : 0.6f));
+    const float w = playing ? 2.0f : 1.5f;
+    g.fillRect (juce::Rectangle<float> (x - 0.5f * w, 0.0f, w, (float) getHeight()));
+    if (rulerTop >= 0.0f)
+    {
+        juce::Path head;
+        head.addTriangle (x - 5.0f, rulerTop, x + 5.0f, rulerTop, x, rulerTop + 7.0f);
+        g.fillPath (head);
+    }
+}
+
+//==============================================================================
+CurveView::CurveView (EditorActions& a) : playhead (a), actions (a)
+{
+    playhead.fastMs = 33;
+    addAndMakeVisible (playhead);
+    playhead.xForSongTime = [this] (double s) -> float
+    {
+        if (curves == nullptr || curves->empty() || ! std::isfinite (songStart))
+            return std::numeric_limits<float>::quiet_NaN();
+        const double length = (double) juce::jmax<size_t> (1, curves->size() - 1) * curves->step;
+        return (float) ((s - songStart - curves->start) / length * (double) playhead.getWidth());
+    };
+    setHint (*this, ko (u8"음정·박자 곡선 — 파랑/진한 색: 기준, 회색: 원래, 강조색: 보정 결과. 아래 띠: 기준과의 박자 차이 (위 = 늦춤, 아래 = 당김), 배경이 진할수록 정렬을 믿을 수 있음"));
+}
+
+void CurveView::setCanSeek (bool b)
+{
+    if (b == canSeek)
+        return;
+    canSeek = b;
+    setMouseCursor (b ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    setHint (*this, b ? ko (u8"곡선 — 파랑/진한 색: 기준, 회색: 원래, 강조색: 보정 결과, 아래 띠: 박자 차이. 누르거나 끌면 재생바가 그리로 가고, 두 번 누르면 거기서부터 재생")
+                      : ko (u8"음정·박자 곡선 — 파랑/진한 색: 기준, 회색: 원래, 강조색: 보정 결과. 아래 띠: 기준과의 박자 차이 (위 = 늦춤, 아래 = 당김), 배경이 진할수록 정렬을 믿을 수 있음"));
+}
+
+void CurveView::seekTo (float px, bool play)
+{
+    if (! canSeek || curves == nullptr || curves->empty() || ! std::isfinite (songStart) || playhead.getWidth() <= 0)
+        return;
+    const double length = (double) juce::jmax<size_t> (1, curves->size() - 1) * curves->step;
+    const double part = juce::jlimit (0.0, 1.0, (double) (px - (float) playhead.getX()) / (double) playhead.getWidth());
+    actions.setPlayPosition (juce::jmax (0.0, songStart + curves->start + part * length));
+    if (play)
+        actions.setPlaying (true);
+}
+
+void CurveView::resized() { playhead.setBounds (getLocalBounds().reduced (10)); }
+
+void CurveView::setData (std::shared_ptr<const Curves> c, const juce::String& empty, double maxShift, double start)
+{
+    const bool moved = start != songStart && ! (std::isnan (start) && std::isnan (songStart));
+    if (c == curves && empty == emptyText && maxShift == maxShiftMs && ! moved)
+        return;
+    songStart = start;
+    curves = std::move (c);
+    emptyText = empty;
+    maxShiftMs = maxShift;
+    playhead.viewMoved();
+    repaint();
+}
+
+void CurveView::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    auto area = getLocalBounds().toFloat();
+    g.setColour (p.panel);
+    g.fillRoundedRectangle (area, 6.0f);
+    g.setColour (p.panelLine);
+    g.drawRoundedRectangle (area.reduced (0.5f), 6.0f, 1.0f);
+    lastPointsDrawn = 0;
+
+    auto finiteRange = [] (const std::vector<float>& v, float& lo, float& hi)
+    {
+        for (float x : v)
+            if (std::isfinite (x))
+            {
+                lo = juce::jmin (lo, x);
+                hi = juce::jmax (hi, x);
+            }
+    };
+    float lo = 1.0e9f, hi = -1.0e9f;
+    if (curves != nullptr)
+    {
+        finiteRange (curves->reference, lo, hi);
+        finiteRange (curves->target, lo, hi);
+        finiteRange (curves->corrected, lo, hi);
+    }
+    if (curves == nullptr || curves->empty() || lo > hi)
+    {
+        g.setColour (p.textDim);
+        g.setFont (uiFont (15.0f));
+        g.drawFittedText (emptyText, getLocalBounds().reduced (24), juce::Justification::centred, 4, 1.0f);
+        return;
+    }
+
+    auto plot = area.reduced (10.0f);
+    auto shiftStrip = plot.removeFromBottom (34.0f);
+    plot.removeFromBottom (6.0f);
+
+    // y: cents, at least an octave span, padded
+    const float mid = 0.5f * (lo + hi);
+    const float span = juce::jmax (600.0f, hi - lo + 300.0f);
+    lo = mid - span * 0.5f;
+    hi = mid + span * 0.5f;
+    auto yOf = [&] (float cents) { return plot.getBottom() - (cents - lo) / (hi - lo) * plot.getHeight(); };
+
+    // grid: semitones faint, octaves stronger
+    for (int c = (int) std::ceil (lo / 100.0f) * 100; c <= (int) hi; c += 100)
+    {
+        g.setColour (c % 1200 == 0 ? p.panelLine : p.grid);
+        g.drawHorizontalLine (juce::roundToInt (yOf ((float) c)), plot.getX(), plot.getRight());
+    }
+
+    const auto& cv = *curves;
+    const size_t n = cv.size();
+    const double t0 = cv.start, t1 = cv.start + (double) juce::jmax<size_t> (1, n - 1) * cv.step;
+    const int columns = juce::jmax (1, (int) plot.getWidth());
+    auto xOf = [&] (double t) { return (float) ((t - t0) / (t1 - t0)); };
+
+    // min / max per pixel column (at most one vertical stroke per column and curve), broken at unvoiced gaps that
+    // span at least one whole column (a gap inside one column is narrower than a pixel)
+    // mask (optional): only the points where it is set are drawn (the others count as gaps)
+    auto drawCurve = [&] (const std::vector<float>& v, bool shifted, juce::Colour colour, float thickness,
+                          const std::vector<uint8_t>* mask = nullptr)
+    {
+        juce::Path path;
+        int col = -1;
+        float cMin = 0.0f, cMax = 0.0f;
+        bool have = false, open = false, gap = false;
+        auto flush = [&]
+        {
+            if (! have)
+                return;
+            const float x = plot.getX() + (float) col + 0.5f;
+            if (! open)
+            {
+                path.startNewSubPath (x, yOf (cMax));
+                open = true;
+            }
+            else
+                path.lineTo (x, yOf (cMax));
+            if (cMin != cMax)
+                path.lineTo (x, yOf (cMin));
+            ++lastPointsDrawn;
+            have = false;
+        };
+        for (size_t k = 0; k < v.size(); ++k)
+        {
+            const float y = v[k];
+            if (! std::isfinite (y) || (mask != nullptr && (k >= mask->size() || (*mask)[k] == 0)))
+            {
+                gap = true;
+                continue;
+            }
+            // the corrected pitch sits where the plan puts the content: t + applied (0 while the plan is the identity)
+            const double t = cv.start + (double) k * cv.step + (shifted && k < cv.applied.size() ? (double) cv.applied[k] : 0.0);
+            const int c = juce::jlimit (0, columns - 1, (int) (xOf (t) * (float) columns));
+            if (have && c == col)
+            {
+                cMin = juce::jmin (cMin, y);
+                cMax = juce::jmax (cMax, y);
+                gap = false;
+                continue;
+            }
+            flush();
+            if (gap && c > col + 1)
+                open = false;          // a visible gap: start a new piece
+            gap = false;
+            col = c;
+            cMin = cMax = y;
+            have = true;
+        }
+        flush();
+        g.setColour (colour);
+        g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+    // the corrected curve only on the spans where it differs from the original (pitch shifted or moved), one point
+    // more on each side so a span joins the original it leaves; elsewhere (everywhere while the engine's plan is the
+    // identity) it is the original, which stays visible in its own colour
+    std::vector<uint8_t> differs (cv.corrected.size(), 0);
+    size_t nDiffer = 0;
+    for (size_t k = 0; k < cv.corrected.size(); ++k)
+    {
+        const float c = cv.corrected[k], o = k < cv.target.size() ? cv.target[k] : c;
+        const bool d = (std::isfinite (c) != std::isfinite (o)) || (std::isfinite (c) && c != o)
+                       || (k < cv.applied.size() && cv.applied[k] != 0.0f);
+        if (d)
+        {
+            for (size_t j = (k > 0 ? k - 1 : 0); j <= k + 1 && j < differs.size(); ++j)
+                differs[j] = 1;
+            ++nDiffer;
+        }
+    }
+    drawCurve (cv.target, false, p.target, 1.4f);
+    drawCurve (cv.reference, false, p.reference, 1.8f);
+    lastCorrectedDrawn = false;
+    lastCorrectedPoints = 0;
+    if (nDiffer > 0)
+    {
+        const int before = lastPointsDrawn;
+        drawCurve (cv.corrected, true, p.corrected, 2.0f, &differs);
+        lastCorrectedPoints = lastPointsDrawn - before;
+        lastCorrectedDrawn = lastCorrectedPoints > 0;
+    }
+
+    // timing strip: the alignment's displacement (how far the target is from the reference, ms, +-maxShift), on a
+    // background shaded by the alignment's confidence per pixel column (the strongest in the column); where the plan
+    // moves the content (applied, 0 while it is the identity) a thinner line in the corrected colour
+    g.setColour (p.grid);
+    g.fillRoundedRectangle (shiftStrip, 3.0f);
+    lastShadedColumns = 0;
+    if (! cv.confidence.empty())
+    {
+        std::vector<float> colConf ((size_t) columns, 0.0f);
+        for (size_t k = 0; k < cv.confidence.size(); ++k)
+        {
+            const float v = cv.confidence[k];
+            if (! (v > 0.0f))
+                continue;
+            const int c = juce::jlimit (0, columns - 1, (int) (xOf (cv.start + (double) k * cv.step) * (float) columns));
+            colConf[(size_t) c] = juce::jmax (colConf[(size_t) c], juce::jmin (1.0f, v));
+        }
+        // runs of columns with the same shade (quantised to 16 steps) are filled as one rectangle
+        int c0 = 0;
+        while (c0 < columns)
+        {
+            const int q = juce::roundToInt (colConf[(size_t) c0] * 16.0f);
+            int c1 = c0 + 1;
+            while (c1 < columns && juce::roundToInt (colConf[(size_t) c1] * 16.0f) == q)
+                ++c1;
+            if (q > 0)
+            {
+                g.setColour (p.accent.withAlpha (0.06f + 0.30f * (float) q / 16.0f));
+                g.fillRect (juce::Rectangle<float> (plot.getX() + (float) c0, shiftStrip.getY() + 1.0f, (float) (c1 - c0),
+                                                    shiftStrip.getHeight() - 2.0f));
+                lastShadedColumns += c1 - c0;
+            }
+            c0 = c1;
+        }
+    }
+    g.setColour (p.panelLine);
+    g.drawHorizontalLine (juce::roundToInt (shiftStrip.getCentreY()), shiftStrip.getX(), shiftStrip.getRight());
+    lastStripLines = 0;
+    lastStripPoints = 0;
+    // min / max per pixel column, like the pitch curves, so a short excursion stays visible in a long window
+    auto strokeStrip = [&] (const std::vector<float>& v, juce::Colour colour, float thickness)
+    {
+        juce::Path d;
+        const float half = shiftStrip.getHeight() * 0.5f - 2.0f;
+        const float scale = (float) (1000.0 / juce::jmax (1.0, maxShiftMs));
+        auto yOfShift = [&] (float s) { return shiftStrip.getCentreY() - juce::jlimit (-1.0f, 1.0f, s * scale) * half; };
+        int col = -1;
+        float vMin = 0.0f, vMax = 0.0f;
+        bool have = false, started = false;     // (juce::Path::isEmpty () stays true after a lone startNewSubPath)
+        auto flush = [&]
+        {
+            if (! have)
+                return;
+            const float x = plot.getX() + (float) col + 0.5f;
+            if (! started)
+                d.startNewSubPath (x, yOfShift (vMax));
+            else
+                d.lineTo (x, yOfShift (vMax));
+            if (vMin != vMax)
+                d.lineTo (x, yOfShift (vMin));
+            started = true;
+            ++lastStripPoints;
+            have = false;
+        };
+        for (size_t k = 0; k < v.size(); ++k)
+        {
+            if (! std::isfinite (v[k]))
+                continue;
+            const int c = juce::jlimit (0, columns - 1, (int) (xOf (cv.start + (double) k * cv.step) * (float) columns));
+            if (have && c == col)
+            {
+                vMin = juce::jmin (vMin, v[k]);
+                vMax = juce::jmax (vMax, v[k]);
+                continue;
+            }
+            flush();
+            col = c;
+            vMin = vMax = v[k];
+            have = true;
+        }
+        flush();
+        g.setColour (colour);
+        g.strokePath (d, juce::PathStrokeType (thickness));
+        if (started)
+            ++lastStripLines;
+    };
+    if (! cv.displacement.empty())
+        strokeStrip (cv.displacement, p.accent, 1.4f);
+    bool anyApplied = false;
+    for (float a : cv.applied)
+        anyApplied = anyApplied || (std::isfinite (a) && a != 0.0f);
+    if (anyApplied)
+        strokeStrip (cv.applied, p.corrected, 1.0f);
+}
+
+//==============================================================================
+juce::PopupMenu createSettingsMenu (float currentScale, int follow)
+{
+    const auto cur = currentTheme();
+    juce::PopupMenu m;
+    m.addSectionHeader ("Theme");
+    m.addItem (kMenuThemeSakura, "Sakura", true, cur == ThemeId::Sakura);
+    m.addItem (kMenuThemeDark, "Dark", true, cur == ThemeId::Dark);
+    m.addSeparator();
+    m.addSectionHeader ("UI Scale");
+    for (int i = 0; i < (int) std::size (kScales); ++i)
+        m.addItem (kMenuScaleBase + i, juce::String (juce::roundToInt (kScales[i] * 100.0f)) + " %", true,
+                   std::abs (currentScale - kScales[i]) < 0.01f);
+    if (follow >= 0)
+    {
+        m.addSeparator();
+        m.addItem (kMenuFollow, ko (u8"재생 위치 따라가기"), true, follow == 1);
+    }
+    return m;
+}
+
+void settingsMenuChosen (ThemeManager& theme, int r)
+{
+    if (r == kMenuThemeSakura)      theme.setTheme (ThemeId::Sakura);
+    else if (r == kMenuThemeDark)   theme.setTheme (ThemeId::Dark);
+    else if (r == kMenuFollow)      theme.setFollowPlayback (! theme.getFollowPlayback());
+    else if (r >= kMenuScaleBase && r < kMenuScaleBase + (int) std::size (kScales))
+        theme.setScale (kScales[r - kMenuScaleBase]);
+}
+
+//==============================================================================
+MainView::MainView (EditorActions& a)
+    : curveView (a),
+      timingKnob (ko (u8"박자 강도"), 0.0, 1.0, 0.01, 1.0, pct),
+      pitchKnob (ko (u8"음정 강도"), 0.0, 1.0, 0.01, 1.0, pct),
+      detailKnob (ko (u8"디테일"), 0.0, 1.0, 0.01, 0.0, pct),
+      transposeKnob (ko (u8"조옮김"), -12.0, 12.0, 1.0, 0.0,
+                     [] (double v) { const int s = juce::roundToInt (v); return (s > 0 ? "+" : "") + juce::String (s) + " st"; }),
+      fineKnob (ko (u8"미세 조율"), -100.0, 100.0, 1.0, 0.0,
+                [] (double v) { const int s = juce::roundToInt (v); return (s > 0 ? "+" : "") + juce::String (s) + " cent"; }),
+      maxShiftKnob (ko (u8"최대 이동"), 20.0, 500.0, 1.0, 250.0, [] (double v) { return juce::String (juce::roundToInt (v)) + " ms"; }),
+      timingTolKnob (ko (u8"박자 허용 오차"), 0.0, 100.0, 1.0, 15.0, [] (double v) { return juce::String (juce::roundToInt (v)) + " ms"; }),
+      pitchTolKnob (ko (u8"음정 허용 오차"), 0.0, 50.0, 1.0, 10.0, [] (double v) { return juce::String (juce::roundToInt (v)) + " cent"; }),
+      octaveChoice ({ ko (u8"자동"), ko (u8"그대로") }),
+      matchChoice ({ ko (u8"전부"), ko (u8"유니즌만") }),
+      flexChoice ({ ko (u8"좁게"), ko (u8"보통"), ko (u8"넓게") }),
+      compareChoice ({ ko (u8"원본"), ko (u8"자동"), ko (u8"최종") }),
+      undoButton (IconButton::Icon::undo), redoButton (IconButton::Icon::redo), playButton (IconButton::Icon::play),
+      actions (a)
+{
+    // the note editor (DESIGN_edit 8): hidden until the model has an event for it; laid out even while hidden
+    notePanel = std::make_unique<NoteEditorPanel> (a);
+    addChildComponent (*notePanel);
+    for (auto* c : std::initializer_list<juce::Component*> { &compareChoice, &undoButton, &redoButton, &openEditorButton, &playButton })
+        addChildComponent (c);
+    playButton.onClick = [this]
+    {
+        double at = 0.0;
+        bool plays = false;
+        actions.setPlaying (! (actions.playPosition (at, plays) && plays));
+    };
+    compareChoice.setSize (compareChoice.getIdealWidth(), 34);
+    compareChoice.onChange = [this] (int i) { actions.setCompareMode (i); };
+    undoButton.onClick = [this] { notePanel->canvas.showNotice ({}); actions.undo(); takeKeys(); };
+    redoButton.onClick = [this] { notePanel->canvas.showNotice ({}); actions.redo(); takeKeys(); };
+    addAndMakeVisible (historyKeys);
+    historyKeys.onKey = [this] (const juce::KeyPress& k) { return historyKey (k); };
+    notePanel->canvas.onApplied = [this] { takeKeys(); };
+    openEditorButton.setButtonText (ko (u8"음 편집"));
+    openEditorButton.onClick = [this] { setNoteEditorOpen (true); };
+    notePanel->onClose = [this] { setNoteEditorOpen (false); };
+    notePanel->canvas.followsPlayback = [this] { return theme->getFollowPlayback(); };
+    trackList.onFold = [this]
+    {
+        listExpanded = ! listExpanded;
+        resized();
+    };
+    setHint (compareChoice, ko (u8"원본 / 자동 / 최종 (1 / 2 / 3) — 녹음 그대로 / 자동 보정만 / 자동 보정과 손 편집을 함께 들려줍니다"));
+    setHint (openEditorButton, ko (u8"음 편집 — 고른 이벤트의 음을 손으로 고치는 편집 화면을 엽니다"));
+
+    titleLabel.setText ("Nazori", juce::dontSendNotification);
+    styleLabel (titleLabel, 26.0f, true);
+    styleLabel (subtitleLabel, 15.0f);
+    subtitleLabel.setInterceptsMouseClicks (true, false);   // hovered: its hint (an engine that corrects nothing yet)
+    styleLabel (statusLabel, 15.0f, true);
+    statusLabel.setInterceptsMouseClicks (true, false);     // hovered: its hint (a gated state explained)
+    compareButton.setButtonText (ko (u8"원본 듣기 (A/B)"));
+    compareButton.setClickingTogglesState (true);
+    compareButton.onClick = [this] { actions.setCompare (compareButton.getToggleState()); };
+
+    for (auto* l : { &legendRef, &legendTarget, &legendCorrected })
+        styleLabel (*l, 15.0f, true, juce::Justification::centredRight);
+    legendRef.setText (ko (u8"— 기준"), juce::dontSendNotification);
+    legendTarget.setText (ko (u8"— 원래"), juce::dontSendNotification);
+    legendCorrected.setText (ko (u8"— 보정"), juce::dontSendNotification);
+
+    mainTitle.setText (ko (u8"기본"), juce::dontSendNotification);
+    advancedTitle.setText (ko (u8"고급"), juce::dontSendNotification);
+    styleLabel (mainTitle, 15.0f, true);
+    styleLabel (advancedTitle, 15.0f, true);
+    octaveLabel.setText (ko (u8"옥타브"), juce::dontSendNotification);
+    matchLabel.setText (ko (u8"매칭"), juce::dontSendNotification);
+    flexLabel.setText (ko (u8"늘이기 범위"), juce::dontSendNotification);
+    protectLabel.setText (ko (u8"자음·숨 보호"), juce::dontSendNotification);
+    for (auto* l : { &octaveLabel, &matchLabel, &flexLabel, &protectLabel })
+        styleLabel (*l, 15.0f, false, juce::Justification::centred);
+
+    linkButton.setButtonText (ko (u8"연동"));
+    linkButton.setClickingTogglesState (true);
+    protectButton.setClickingTogglesState (true);
+    rowToggle.setButtonText (ko (u8"고급 >"));
+    rowToggle.onClick = [this]
+    {
+        showAdvanced = ! showAdvanced;
+        resized();
+    };
+
+    styleLabel (hintLabel, 15.0f);
+    styleLabel (versionLabel, 15.0f, false, juce::Justification::centredRight);
+    versionLabel.setText (juce::String (JucePlugin_Name) + " " + JucePlugin_VersionString, juce::dontSendNotification);
+
+    for (auto* c : std::initializer_list<juce::Component*> {
+             &titleLabel, &subtitleLabel, &statusLabel, &compareButton, &gearButton, &trackList, &curveView,
+             &legendRef, &legendTarget, &legendCorrected, &mainTitle, &advancedTitle,
+             &timingKnob, &linkButton, &pitchKnob, &detailKnob, &octaveLabel, &octaveChoice, &transposeKnob, &fineKnob,
+             &matchLabel, &matchChoice, &maxShiftKnob, &timingTolKnob, &pitchTolKnob, &flexLabel, &flexChoice,
+             &protectLabel, &protectButton, &hintLabel, &versionLabel })
+        addAndMakeVisible (c);
+    addChildComponent (rowToggle);      // only in the compact layout
+
+    // edits
+    auto knobEdit = [this] (Knob& k, std::function<void (Params&, double)> set)
+    {
+        static int lastGesture = 0;             // (one number for every window: the model tells the drags apart by it)
+        auto nextStep = [this, &k]
+        {
+            const double now = juce::Time::getMillisecondCounterHiRes();
+            if (gestureKnob != &k || now - gestureMs > kGestureMs || gesture == 0)
+                gesture = ++lastGesture;
+            gestureKnob = &k;
+            gestureMs = now;
+        };
+        auto held = std::make_shared<bool> (false);
+        k.slider.onDragStart = [nextStep, held] { nextStep(); *held = true; };
+        k.slider.onDragEnd = [this, held] { *held = false; gestureMs = juce::Time::getMillisecondCounterHiRes(); };
+        k.slider.onValueChange = [this, &k, set, nextStep, held]
+        {
+            if (! *held)
+                nextStep();
+            Params p = shown;
+            set (p, k.slider.getValue());
+            sendParams (p, k.label.getText(), gesture);
+        };
+    };
+    knobEdit (timingKnob, [] (Params& p, double v)
+    {
+        if (p.link)
+            p.pitchAmount = juce::jlimit (0.0, 1.0, p.pitchAmount + (v - p.timingAmount));
+        p.timingAmount = v;
+    });
+    knobEdit (pitchKnob, [] (Params& p, double v)
+    {
+        if (p.link)
+            p.timingAmount = juce::jlimit (0.0, 1.0, p.timingAmount + (v - p.pitchAmount));
+        p.pitchAmount = v;
+    });
+    knobEdit (detailKnob, [] (Params& p, double v) { p.detail = v; });
+    knobEdit (transposeKnob, [] (Params& p, double v) { p.transpose = juce::roundToInt (v); });
+    knobEdit (fineKnob, [] (Params& p, double v) { p.fineCents = v; });
+    knobEdit (maxShiftKnob, [] (Params& p, double v) { p.maxShiftMs = v; });
+    knobEdit (timingTolKnob, [] (Params& p, double v) { p.timingTolMs = v; });
+    knobEdit (pitchTolKnob, [] (Params& p, double v) { p.pitchTolCents = v; });
+    linkButton.onClick = [this] { Params p = shown; p.link = linkButton.getToggleState(); sendParams (p, linkButton.getButtonText()); };
+    protectButton.onClick = [this] { Params p = shown; p.protect = protectButton.getToggleState(); sendParams (p, protectLabel.getText()); };
+    octaveChoice.onChange = [this] (int i) { Params p = shown; p.octave = i == 1 ? OctaveMode::keep : OctaveMode::automatic; sendParams (p, octaveLabel.getText()); };
+    matchChoice.onChange = [this] (int i) { Params p = shown; p.matchMode = i == 1 ? MatchMode::unisonOnly : MatchMode::all; sendParams (p, matchLabel.getText()); };
+    flexChoice.onChange = [this] (int i) { Params p = shown; p.flexibility = (Flexibility) i; sendParams (p, flexLabel.getText()); };
+
+    trackList.onRole = [this] (int i, Role r) { actions.setTrackRole (i, r); };
+    trackList.onSelect = [this] (int i) { actions.selectTrack (i); };
+    gearButton.onClick = [this]
+    {
+        juce::Component::SafePointer<MainView> safe (this);
+        createSettingsMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&gearButton),
+                                            [safe] (int r) { if (safe != nullptr) safe->settingsMenuChosen (r); });
+    };
+
+    // hint bar texts (Windows key names; a Mac shows Cmd / Option)
+    const auto dbl = ko (u8" (더블클릭 = 기본값)");
+    setHint (compareButton, ko (u8"A/B — 켜 두면 보정 전 원본을 들려줍니다. 설정과 결과는 그대로 남습니다"));
+    setHint (gearButton, ko (u8"설정 — 테마(Sakura / Dark), 화면 배율, 재생 위치 따라가기"));
+    setHint (timingKnob, ko (u8"박자 강도 — 0 % = 박자를 그대로, 100 % = 기준 박자에 맞춤 (최대 이동까지)") + dbl);
+    setHint (pitchKnob, ko (u8"음정 강도 — 0 % = 음정을 그대로, 100 % = 기준 음정에 맞춤") + dbl);
+    setHint (linkButton, ko (u8"연동 — 켜면 박자 강도와 음정 강도가 같은 만큼 함께 움직입니다"));
+    setHint (detailKnob, ko (u8"디테일 — 0 % = 내 비브라토와 잔떨림은 그대로, 100 % = 기준의 비브라토까지 옮겨옴") + dbl);
+    setHint (octaveChoice, ko (u8"옥타브 — 자동 = 기준과 가장 가까운 옥타브에 맞춤, 그대로 = 옥타브를 옮기지 않음"));
+    setHint (transposeKnob, ko (u8"조옮김 — 기준이 다른 키일 때, 옥타브를 맞춘 뒤 반음 단위로 더 옮김: +7 = 기준보다 7반음 위 (-12 ~ +12)") + dbl);
+    setHint (fineKnob, ko (u8"미세 조율 — 보정된 음정 전체를 센트 단위로 올리거나 내림 (-100 ~ +100, 100센트 = 반음). 음 하나만 옮기려면 음 편집의 [센트]") + dbl);
+    setHint (matchChoice, ko (u8"매칭 — 전부 = 7반음까지 차이를 보정, 유니즌만 = 1반음 넘는 차이(화음·애드리브)는 그대로 둠"));
+    setHint (maxShiftKnob, ko (u8"최대 이동 — 박자를 옮기는 한계 (20 ~ 500 ms)") + dbl);
+    setHint (timingTolKnob, ko (u8"박자 허용 오차 T — T/2보다 작은 어긋남은 그대로, 1.5 T보다 크면 끝까지 맞춤, 그 사이는 부드럽게 (0 = 끔)") + dbl);
+    setHint (pitchTolKnob, ko (u8"음정 허용 오차 T — T/2보다 작은 음정 차이는 그대로, 1.5 T보다 크면 끝까지 맞춤, 그 사이는 부드럽게 (0 = 끔)") + dbl);
+    setHint (flexChoice, ko (u8"늘이기 범위 — 모음을 늘이고 줄일 수 있는 폭 (좁게 0.8~1.25배 / 보통 0.67~1.5배 / 넓게 0.5~2배)"));
+    setHint (protectButton, ko (u8"자음·숨 보호 — 켜면 자음, 짧은 숨, 소리 시작 30 ms는 늘이지 않고 옮기기만 합니다 (긴 숨은 가운데만 늘어남)"));
+    setHint (rowToggle, ko (u8"창이 낮을 때: 기본 설정과 고급 설정을 번갈아 보여 줍니다"));
+
+    // the keyboard focus: the note view takes it (a click in it); a click anywhere else leaves it where it is, but for
+    // changes: after one the window has it (takeKeys)
+    noKeyboardFocus (*this);
+    setMouseClickGrabsKeyboardFocus (false);
+
+    theme->addChangeListener (this);
+    lastScale = theme->getScale();
+    setSize (kDefaultWidth, kDefaultHeight);
+    applyTheme();
+    refreshControls();
+    refreshStatus();
+    hintLabel.setText (defaultHint(), juce::dontSendNotification);
+    startTimerHz (10);
+}
+
+MainView::~MainView()
+{
+    stopTimer();
+    theme->removeChangeListener (this);
+}
+
+void MainView::sendParams (const Params& p, const juce::String& what, int step)
+{
+    shown = p.clamped();
+    refreshControls();
+    actions.changeParams (shown, what, step);
+    takeKeys();
+}
+
+void MainView::takeKeys()
+{
+    auto* focused = juce::Component::getCurrentlyFocusedComponent();
+    if (isShowing() && (focused == nullptr || ! (focused == this || isParentOf (focused))))
+        historyKeys.grabKeyboardFocus();
+}
+
+bool MainView::historyKey (const juce::KeyPress& k)
+{
+    const auto mods = k.getModifiers();
+    int code = k.getKeyCode();
+    if (code >= 'a' && code <= 'z')
+        code -= 'a' - 'A';
+    const bool deletes = code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey;
+    if (! mods.isCommandDown() || mods.isAltDown() || ! (code == 'Z' || code == 'Y' || deletes))
+        return false;
+    if (showsNoteEditor())
+        return notePanel->canvas.keyCommand (k);
+    if (deletes)
+        return false;                           // (no edits are shown)
+    if (code == 'Y' || mods.isShiftDown())
+        actions.redo();
+    else
+        actions.undo();
+    return true;
+}
+
+void MainView::setState (const ViewState& s)
+{
+    const bool dragging = timingKnob.isBeingDragged() || pitchKnob.isBeingDragged() || detailKnob.isBeingDragged()
+                          || transposeKnob.isBeingDragged() || fineKnob.isBeingDragged() || maxShiftKnob.isBeingDragged()
+                          || timingTolKnob.isBeingDragged() || pitchTolKnob.isBeingDragged();
+    const bool seekBefore = state.canSeek;
+    state = s;
+    hasState = true;
+    if (! dragging)
+        shown = s.params;
+    compareButton.setToggleState (s.compare, juce::dontSendNotification);
+    trackList.setTracks (s.tracks, s.selectedTrack);
+    juce::String empty;
+    if (s.engineIsStub)
+        empty = ko (u8"지금 들어 있는 엔진은 시험용 자리표시자입니다: 분석을 하지 않고 소리를 그대로 통과시킵니다.\n"
+                    u8"실제 엔진이 들어오면 여기에 기준·원래·보정 음정과 박자 이동이 그려집니다.");
+    else if (s.selectedTrack < 0 || s.selectedTrack >= (int) s.tracks.size() || s.tracks[(size_t) s.selectedTrack].role != Role::target)
+        empty = ko (u8"보정 대상 트랙을 누르면 기준·원래·보정 음정과 박자 이동이 여기에 그려집니다.");
+    else if (const auto now = s.tracks[(size_t) s.selectedTrack].state; isErrorState (now) || now == TrackState::noReference)
+        empty = ko (u8"이 트랙에는 그릴 분석 결과가 없습니다.");             // (no job will bring any)
+    else
+        empty = ko (u8"아직 분석 결과가 없습니다 (작업이 끝나면 그려집니다).");
+    curveView.setData (s.curves, empty, s.params.maxShiftMs, s.curvesSongStart);
+    refreshControls();
+    notePanel->setState (s);
+    refreshEditorHeader();
+    refreshPlayButton();
+    curveView.setCanSeek (s.canSeek);
+    if (seekBefore != s.canSeek || showsNoteEditor() != notePanel->isVisible() || openEditorButton.isVisible() != (! showsNoteEditor() && s.edit != nullptr))
+        resized();
+    refreshStatus();
+}
+
+bool MainView::showsNoteEditor() const noexcept { return state.edit != nullptr && editorOpen; }
+
+void MainView::setNoteEditorOpen (bool b)
+{
+    editorOpen = b;
+    resized();
+    repaint();
+    if (onNoteEditorOpenChanged)
+        onNoteEditorOpenChanged (b);
+}
+
+WindowState MainView::getWindowState() const
+{
+    WindowState w;
+    w.noteEditorOpen = editorOpen;
+    w.advancedRow = showAdvanced;
+    w.listExpanded = listExpanded;
+    notePanel->store (w);
+    return w;
+}
+
+void MainView::setWindowState (const WindowState& w)
+{
+    editorOpen = w.noteEditorOpen;
+    showAdvanced = w.advancedRow;
+    listExpanded = w.listExpanded;
+    notePanel->restore (w);
+    resized();
+}
+
+void MainView::refreshEditorHeader()
+{
+    compareChoice.setSelected (juce::jlimit (0, 2, state.compareMode));
+    undoButton.setEnabled (state.canUndo);
+    redoButton.setEnabled (state.canRedo);
+    const auto own = ko (u8" · Nazori에서 바꾼 것만 되돌립니다 (Studio One의 실행 취소와 따로)");
+    setHint (undoButton, ko (u8"실행 취소 (Ctrl+Z)") + (state.undoLabel.isNotEmpty() ? ": " + state.undoLabel : juce::String()) + own);
+    setHint (redoButton, ko (u8"다시 실행 (Ctrl+Shift+Z)") + (state.redoLabel.isNotEmpty() ? ": " + state.redoLabel : juce::String()) + own);
+}
+
+void MainView::refreshPlayButton()
+{
+    double at = 0.0;
+    bool plays = false;
+    const bool stops = state.canSeek && actions.playPosition (at, plays) && plays;
+    playButton.icon = stops ? IconButton::Icon::stop : IconButton::Icon::play;
+    const auto text = stops ? ko (u8"정지 — 재생을 멈춥니다 (Studio One의 Space와 같음)")
+                            : ko (u8"재생 — 재생바가 있는 곳부터 재생합니다 (Studio One의 Space와 같음). 재생바는 시간 눈금을 누르거나 끌어 옮깁니다");
+    if (playButton.getProperties()["hint"].toString() == text)
+        return;
+    setHint (playButton, text);
+    playButton.repaint();
+}
+
+void MainView::refreshControls()
+{
+    timingKnob.slider.setValue (shown.timingAmount, juce::dontSendNotification);
+    pitchKnob.slider.setValue (shown.pitchAmount, juce::dontSendNotification);
+    detailKnob.slider.setValue (shown.detail, juce::dontSendNotification);
+    transposeKnob.slider.setValue (shown.transpose, juce::dontSendNotification);
+    fineKnob.slider.setValue (shown.fineCents, juce::dontSendNotification);
+    maxShiftKnob.slider.setValue (shown.maxShiftMs, juce::dontSendNotification);
+    timingTolKnob.slider.setValue (shown.timingTolMs, juce::dontSendNotification);
+    pitchTolKnob.slider.setValue (shown.pitchTolCents, juce::dontSendNotification);
+    linkButton.setToggleState (shown.link, juce::dontSendNotification);
+    protectButton.setToggleState (shown.protect, juce::dontSendNotification);
+    protectButton.setButtonText (shown.protect ? ko (u8"켬") : ko (u8"끔"));
+    octaveChoice.setSelected (shown.octave == OctaveMode::keep ? 1 : 0);
+    matchChoice.setSelected (shown.matchMode == MatchMode::unisonOnly ? 1 : 0);
+    flexChoice.setSelected ((int) shown.flexibility);
+}
+
+juce::String MainView::statusText (int level) const
+{
+    if (state.tracks.empty())
+        return ko (u8"Nazori가 들어간 이벤트가 아직 없습니다");
+    juce::String refName;
+    bool automatic = false;
+    int targets = 0, done = 0, errors = 0, busy = 0, gatedTracks = 0, lostTracks = 0;
+    int longTracks = 0, memoryTracks = 0, refusedTracks = 0;
+    float progress = 0.0f;
+    bool readProblem = false, gatedEdits = false;
+    TakeState gatedState = TakeState::ok;
+    for (const auto& t : state.tracks)
+    {
+        if (t.role == Role::reference)
+        {
+            refName = t.name.isNotEmpty() ? t.name : ko (u8"(이름 없음)");
+            if (level >= 2 && refName.length() > 12)
+                refName = refName.substring (0, 11) + juce::String::fromUTF8 (u8"…");
+            automatic = t.automatic;
+            readProblem = t.state == TrackState::readError || t.state == TrackState::tooLong;
+            continue;
+        }
+        ++targets;
+        if (t.state == TrackState::done && t.gatedRegions > 0)
+        {
+            // the engine left this track's events (or some) unchanged: the first such state is named (with its
+            // manual edits: they still apply there)
+            if (gatedTracks++ == 0)
+            {
+                gatedState = t.takeState;
+                gatedEdits = t.editedNotes > 0;
+            }
+        }
+        if (t.state == TrackState::done && hasLostContent (t))
+            ++lostTracks;
+        if (t.state == TrackState::longEvent)
+            ++longTracks;
+        if (t.state == TrackState::memoryLimit)
+            ++memoryTracks;
+        if (t.state == TrackState::refused)
+            ++refusedTracks;
+        if (t.state == TrackState::done) ++done;
+        else if (isErrorState (t.state)) ++errors;
+        else if (t.state == TrackState::analysing || t.state == TrackState::aligning || t.state == TrackState::rendering
+                 || t.state == TrackState::reading || t.state == TrackState::waiting)
+        {
+            ++busy;
+            progress += t.progress;
+        }
+    }
+    juce::String s;
+    if (showsNoteEditor())
+    {
+        // the note editor's compare (DESIGN_edit 8.6)
+        if (state.compareMode == 0)
+            s << ko (u8"원본 재생 중 · ");
+        else if (state.compareMode == 1)
+            s << (state.edit != nullptr && state.edit->automaticPending ? ko (u8"자동 보정만 (준비 중) · ")
+                                                                        : ko (u8"자동 보정만 재생 중 · "));
+    }
+    else if (state.compare)
+        s << ko (u8"원본 재생 중 (A/B) · ");
+    if (! state.hasReference || refName.isEmpty())
+        s << ko (u8"기준 트랙이 없습니다 — 트랙 목록에서 [기준]을 누르세요");
+    else
+    {
+        s << ko (u8"기준: ") << refName << (automatic ? ko (u8" (자동)") : juce::String())
+          << ko (u8" · 보정 대상 ") << targets << ko (u8"개");
+        // the selected track's manual edits (DESIGN_edit 8.1: "Double L 12음 편집")
+        if (state.selectedTrack >= 0 && state.selectedTrack < (int) state.tracks.size())
+        {
+            const auto& sel = state.tracks[(size_t) state.selectedTrack];
+            if (sel.role == Role::target && sel.editedNotes > 0 && level < 3)
+                s << " · " << (level >= 2 ? juce::String() : sel.name + " ") << sel.editedNotes << ko (u8"음 편집");
+        }
+        if (errors > 0 && longTracks == errors)
+            s << (level >= 1 ? ko (u8" · 이벤트가 너무 김") : ko (u8" · 이벤트가 너무 김 (원본 재생)"));
+        else if (errors > 0 && memoryTracks == errors)
+            s << (level >= 1 ? ko (u8" · 메모리 부족") : ko (u8" · 메모리 부족 (이벤트를 나누세요)"));
+        else if (errors > 0 && refusedTracks == errors)
+            s << (level >= 1 ? ko (u8" · 처리 불가 오디오") : ko (u8" · 처리할 수 없는 오디오 (원본 재생)"));
+        else if (errors > 0)
+            s << ko (u8" · 오류 ") << errors;
+        else if (readProblem)
+            s << ko (u8" · 오류: 기준 오디오");
+        else if (busy > 0)
+            s << ko (u8" · 작업 중 ") << juce::roundToInt (100.0f * progress / (float) busy) << "%";
+        else if (targets > 0 && done == targets && gatedTracks == 0)
+            s << ko (u8" · 완료");
+        if (gatedTracks > 0 && errors == 0 && ! readProblem)
+        {
+            // which track it is shows in the list; here: what happened, and on how many tracks if not one
+            s << " · " << (gatedEdits ? (level >= 1 ? takeStateManualShortText (gatedState) : takeStateManualText (gatedState))
+                                      : (level >= 1 ? takeStateShortText (gatedState) : takeStateText (gatedState)));
+            if (gatedTracks > 1)
+                s << ko (u8" (트랙 ") << gatedTracks << ko (u8"개)");
+        }
+        else if (lostTracks > 0 && errors == 0 && ! readProblem)
+            s << (level >= 1 ? ko (u8" · 잘림") : ko (u8" · 이벤트 밖으로 잘린 소리 있음"));
+    }
+    if (state.bounceIncomplete)
+        s << (level >= 1 ? ko (u8" · 주의: 바운스가 완전하지 않음") : ko (u8" · 주의: 바운스에 보정 안 된 구간이나 빈 구간이 있었습니다"));
+    return s;
+}
+
+void MainView::refreshStatus()
+{
+    // the test engine of a test build (NAZORI_ENGINE=stub ...) says that it corrects nothing
+    subtitleLabel.setText (state.engineIsStub ? ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다 · 시험용 엔진 (소리 그대로)")
+                                              : ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다"),
+                           juce::dontSendNotification);
+    subtitleLabel.getProperties().remove ("hint");
+    // the longest form that fits the label (the gated state shortened, then the reference's name)
+    juce::String text = statusText (0);
+    const auto font = uiFont (15.0f, true);
+    for (int level = 1; level <= 3 && statusLabel.getWidth() > 0 && textWidth (text, font) > (float) statusLabel.getWidth(); ++level)
+        text = statusText (level);
+    statusLabel.setText (text, juce::dontSendNotification);
+    statusLabel.setColour (juce::Label::textColourId, state.bounceIncomplete ? pal().error : pal().text);
+    // the status line explains in the hint bar: a bounce that was not complete, an error, a gated state, content cut at
+    // an event edge (else the general hint)
+    bool gated = false, gatedEdits = false;
+    TakeState gs = TakeState::ok;
+    const TrackView* lostTrack = nullptr;
+    juce::String error;                 // of the first track with one
+    for (const auto& t : state.tracks)
+    {
+        if (error.isEmpty())
+            error = errorHint (t);
+        if (t.role != Role::target || t.state != TrackState::done)
+            continue;
+        if (! gated && t.gatedRegions > 0)
+        {
+            gated = true;
+            gs = t.takeState;
+            gatedEdits = t.editedNotes > 0;
+        }
+        if (lostTrack == nullptr && hasLostContent (t))
+            lostTrack = &t;
+    }
+    if (state.bounceIncomplete)
+        setHint (statusLabel, ko (u8"바운스 주의 — 보정이 끝나지 않았거나 오디오를 읽지 못한 이벤트가 있어, 그 부분은 원본이나 무음으로 들어갔습니다"));
+    else if (error.isNotEmpty())
+        setHint (statusLabel, error);
+    else if (gated)
+        setHint (statusLabel, gatedEdits ? takeStateManualHint (gs) : takeStateHint (gs));
+    else if (lostTrack != nullptr)
+        setHint (statusLabel, lostHint (*lostTrack));
+    else
+        statusLabel.getProperties().remove ("hint");
+}
+
+void MainView::resized()
+{
+    const int W = juce::jmax (getWidth(), kMinWidth), H = juce::jmax (getHeight(), kMinHeight);
+    // a low window (Studio One's edit panel): one row of controls at a time, switched with rowToggle; with the note
+    // editor already below the default height (the editor and its inspector get the room)
+    compact = H < kCompactBelowHeight;
+    oneRow = compact || (showsNoteEditor() && H < kEditorBothRowsHeight);
+    const int controlsH = oneRow ? kRowH + 14 : kControlsH;
+
+    headerArea = { 0, 0, W, kHeaderH };
+    barArea = { 0, H - kBarH, W, kBarH };
+    controlsArea = { 0, H - kBarH - controlsH, W, controlsH };
+
+    // the note editor (DESIGN_edit 8.1) replaces the curve view; the header gets 원본 / 자동 / 최종 and undo / redo
+    const bool editor = showsNoteEditor();
+    titleLabel.setBounds (16, 10, 112, 36);
+    gearButton.setBounds (W - 16 - 34, 12, 34, 34);
+    compareButton.setVisible (! editor);
+    compareChoice.setVisible (editor);
+    undoButton.setVisible (editor);
+    redoButton.setVisible (editor);
+    int headerRight = 0;
+    if (! editor)
+    {
+        compareButton.setBounds (gearButton.getX() - 10 - 170, 12, 170, 34);
+        headerRight = compareButton.getX();
+    }
+    else
+    {
+        redoButton.setBounds (gearButton.getX() - 12 - 34, 12, 34, 34);
+        undoButton.setBounds (redoButton.getX() - 4 - 34, 12, 34, 34);
+        const int cw = compareChoice.getIdealWidth();
+        compareChoice.setBounds (undoButton.getX() - 12 - cw, 12, cw, 34);
+        headerRight = compareChoice.getX();
+    }
+    playButton.setVisible (state.canSeek);
+    playButton.setBounds (headerRight - 12 - 34, 12, 34, 34);
+    if (state.canSeek)
+        headerRight = playButton.getX();
+    subtitleLabel.setBounds (136, 8, headerRight - 12 - 136, 20);
+    statusLabel.setBounds (136, 30, headerRight - 12 - 136, 20);
+
+    // body
+    auto body = juce::Rectangle<int> (12, kHeaderH + 4, W - 24, controlsArea.getY() - kHeaderH - 12);
+    for (auto* c : std::initializer_list<juce::Component*> { &legendRef, &legendTarget, &legendCorrected, &curveView })
+        c->setVisible (! editor);
+    notePanel->setVisible (editor);
+    if (editor)
+    {
+        // the track list folds to a strip (DESIGN_edit 8.1); it is wide again only while the editor's toolbar still
+        // fits next to it (and never in the compact layout)
+        notePanel->setCompact (compact);
+        const int wideW = juce::jlimit (320, 440, W * 36 / 100);
+        const bool roomForWide = ! compact && body.getWidth() - wideW - 10 >= notePanel->toolbarMinWidth() + 34;
+        const bool narrow = ! listExpanded || ! roomForWide;
+        trackList.setEditorMode (roomForWide, narrow);
+        trackList.setBounds (body.removeFromLeft (narrow ? 132 : wideW));
+        body.removeFromLeft (10);
+        notePanel->setBounds (body);
+        openEditorButton.setVisible (false);
+    }
+    else
+    {
+        trackList.setEditorMode (false, false);
+        const int listW = juce::jlimit (320, 440, W * 36 / 100);
+        trackList.setBounds (body.removeFromLeft (listW));
+        body.removeFromLeft (12);
+        auto legend = body.removeFromTop (22);
+        legendCorrected.setBounds (legend.removeFromRight (64));
+        legendTarget.setBounds (legend.removeFromRight (64));
+        legendRef.setBounds (legend.removeFromRight (64));
+        // an event the user closed the note editor on: the button that opens it again
+        openEditorButton.setVisible (state.edit != nullptr);
+        openEditorButton.setBounds (legend.getX(), legend.getY(),
+                                    (int) std::ceil (textWidth (openEditorButton.getButtonText(), uiFont (15.0f, true))) + 24, 22);
+        body.removeFromTop (4);
+        curveView.setBounds (body);
+    }
+
+    // controls: two rows of knobs and choices
+    auto place = [] (juce::Component& c, int& x, int y, int w, int h) { c.setBounds (x, y, w, h); x += w; };
+    const bool tight = W < kWideControls;
+    const int knobW = tight ? 90 : 104, knobH = kRowH - 6, gap = tight ? 8 : 16;
+    const int row1 = controlsArea.getY() + 6, row2 = oneRow ? row1 : row1 + kRowH + 4;
+    const bool mainRow = ! oneRow || ! showAdvanced, advancedRow = ! oneRow || showAdvanced;
+    for (auto* c : std::initializer_list<juce::Component*> { &timingKnob, &linkButton, &pitchKnob, &detailKnob, &octaveLabel,
+                                                             &octaveChoice, &transposeKnob, &fineKnob, &matchLabel, &matchChoice })
+        c->setVisible (mainRow);
+    for (auto* c : std::initializer_list<juce::Component*> { &maxShiftKnob, &timingTolKnob, &pitchTolKnob, &flexLabel,
+                                                             &flexChoice, &protectLabel, &protectButton })
+        c->setVisible (advancedRow);
+    mainTitle.setVisible (! oneRow);
+    advancedTitle.setVisible (! oneRow);
+    rowToggle.setVisible (oneRow);
+    rowToggle.setButtonText (showAdvanced ? ko (u8"< 기본") : ko (u8"고급 >"));
+    rowToggle.setBounds (6, row1 + 38, 56, 30);
+    mainTitle.setBounds (14, row1, 44, 20);
+    advancedTitle.setBounds (14, row2, 44, 20);
+
+    int x = 66;
+    place (timingKnob, x, row1, knobW, knobH);
+    x += 4;
+    linkButton.setBounds (x, row1 + 40, 58, 28);
+    x += 58 + 4;
+    place (pitchKnob, x, row1, knobW, knobH);
+    x += 8;
+    place (detailKnob, x, row1, knobW, knobH);
+    x += gap;
+    const int octW = juce::jmax (octaveChoice.getIdealWidth(), 120);
+    octaveLabel.setBounds (x, row1, octW, 20);
+    octaveChoice.setBounds (x, row1 + 38, octW, 30);
+    x += octW + gap;
+    place (transposeKnob, x, row1, knobW, knobH);
+    place (fineKnob, x, row1, knobW, knobH);
+    x += gap;
+    const int matchW = juce::jmax (matchChoice.getIdealWidth(), 150);
+    matchLabel.setBounds (x, row1, matchW, 20);
+    matchChoice.setBounds (x, row1 + 38, matchW, 30);
+
+    x = 66;
+    place (maxShiftKnob, x, row2, knobW, knobH);
+    x += 8;
+    place (timingTolKnob, x, row2, knobW + 16, knobH);
+    x += 8;
+    place (pitchTolKnob, x, row2, knobW + 16, knobH);
+    x += 16;
+    const int flexW = juce::jmax (flexChoice.getIdealWidth(), 180);
+    flexLabel.setBounds (x, row2, flexW, 20);
+    flexChoice.setBounds (x, row2 + 38, flexW, 30);
+    x += flexW + 16;
+    protectLabel.setBounds (x, row2, 110, 20);
+    protectButton.setBounds (x + 25, row2 + 38, 60, 30);
+
+    hintLabel.setBounds (16, barArea.getY(), W - 16 - 150 - 12, kBarH);
+    historyKeys.setBounds (0, H - 1, 1, 1);      // (last in the order the focus goes: the note view comes first)
+    versionLabel.setBounds (W - 12 - 150, barArea.getY(), 150, kBarH);
+    refreshStatus();        // the status text's form depends on the label's width
+}
+
+void MainView::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    g.fillAll (p.bg);
+    g.setColour (p.header);
+    g.fillRect (headerArea);
+    g.setColour (p.panelLine);
+    g.drawHorizontalLine (headerArea.getBottom() - 1, 0.0f, (float) getWidth());
+    g.setColour (p.panel.withAlpha (0.55f));
+    g.fillRoundedRectangle (controlsArea.toFloat().reduced (8.0f, 2.0f), 6.0f);
+    g.setColour (p.bar);
+    g.fillRect (barArea);
+}
+
+void MainView::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    applyTheme();
+    if (onScaleChanged && theme->getScale() != lastScale)
+        onScaleChanged (theme->getScale());
+    lastScale = theme->getScale();
+}
+
+void MainView::applyTheme()
+{
+    const auto& p = pal();
+    if (auto* lf = dynamic_cast<NazoriLookAndFeel*> (&getLookAndFeel()))
+        lf->applyPalette (p);
+    sendLookAndFeelChange();
+    noKeyboardFocus (*this);            // (a look-and-feel change makes the knobs' value boxes again)
+    for (auto* l : { &titleLabel, &subtitleLabel, &statusLabel, &mainTitle, &advancedTitle, &octaveLabel, &matchLabel,
+                     &flexLabel, &protectLabel })
+        l->setColour (juce::Label::textColourId, p.text);
+    for (auto* k : { &timingKnob, &pitchKnob, &detailKnob, &transposeKnob, &fineKnob, &maxShiftKnob, &timingTolKnob, &pitchTolKnob })
+        k->label.setColour (juce::Label::textColourId, p.text);
+    subtitleLabel.setColour (juce::Label::textColourId, p.textDim);
+    legendRef.setColour (juce::Label::textColourId, p.reference);
+    legendTarget.setColour (juce::Label::textColourId, p.target);
+    legendCorrected.setColour (juce::Label::textColourId, p.corrected);
+    hintLabel.setColour (juce::Label::textColourId, p.barText);
+    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.75f));
+    trackList.setTracks (state.tracks, state.selectedTrack);
+    if (notePanel != nullptr && hasState)
+        notePanel->setState (state);    // its colours come from the palette
+    refreshStatus();
+    repaint();
+}
+
+juce::PopupMenu MainView::createSettingsMenu() const { return ui::createSettingsMenu (theme->getScale(), theme->getFollowPlayback() ? 1 : 0); }
+
+void MainView::settingsMenuChosen (int r) { ui::settingsMenuChosen (*theme, r); }
+
+juce::String MainView::defaultHint()
+{
+    return ko (u8"컨트롤 위에 마우스를 올리면 설명이 여기에 나옵니다");
+}
+
+juce::String MainView::hintFor (juce::Component* c) const
+{
+   #if JUCE_MAC
+    const bool mac = true;
+   #else
+    const bool mac = false;
+   #endif
+    for (auto* x = c; x != nullptr && x != this; x = x->getParentComponent())
+    {
+        const auto& props = x->getProperties();
+        if (props.contains ("hint"))
+            return keyNames (props["hint"].toString(), mac);
+    }
+    return defaultHint();
+}
+
+void MainView::timerCallback()
+{
+    // what the note editor has to say about the last edit goes first (the mouse may be over the inspector, the button that
+    // was pressed or outside the window by then); else the text of what is under the mouse
+    const auto notice = showsNoteEditor() ? notePanel->canvas.getNotice() : juce::String();
+    auto* under = juce::Desktop::getInstance().getMainMouseSource().getComponentUnderMouse();
+    hintLabel.setText (notice.isNotEmpty() ? notice
+                                           : hintFor (under != nullptr && (under == this || isParentOf (under)) ? under : nullptr),
+                       juce::dontSendNotification);
+}
+
+std::vector<std::pair<juce::String, juce::Component*>> MainView::layoutParts()
+{
+    std::vector<std::pair<juce::String, juce::Component*>> v {
+        { "title", &titleLabel }, { "subtitle", &subtitleLabel }, { "status", &statusLabel },
+        { "compare", &compareButton }, { "gear", &gearButton }, { "track list", &trackList }, { "curve view", &curveView },
+        { "legend reference", &legendRef }, { "legend target", &legendTarget }, { "legend corrected", &legendCorrected },
+        { "row title main", &mainTitle }, { "row title advanced", &advancedTitle },
+        { "timing knob", &timingKnob }, { "link", &linkButton }, { "pitch knob", &pitchKnob }, { "detail knob", &detailKnob },
+        { "octave label", &octaveLabel }, { "octave choice", &octaveChoice }, { "transpose knob", &transposeKnob },
+        { "fine tune knob", &fineKnob },
+        { "match label", &matchLabel }, { "match choice", &matchChoice }, { "max shift knob", &maxShiftKnob },
+        { "timing tol knob", &timingTolKnob }, { "pitch tol knob", &pitchTolKnob }, { "flex label", &flexLabel },
+        { "flex choice", &flexChoice }, { "protect label", &protectLabel }, { "protect", &protectButton },
+        { "hint bar", &hintLabel }, { "version", &versionLabel }, { "row toggle", &rowToggle },
+        { "compare modes", &compareChoice }, { "undo", &undoButton }, { "redo", &redoButton }, { "play", &playButton },
+        { "open note editor", &openEditorButton }, { "note editor", notePanel.get() } };
+    return v;
+}
+
+//==============================================================================
+NoticeView::NoticeView()
+{
+    titleLabel.setText (ko (u8"Nazori는 ARA 이벤트 FX로 넣어야 동작합니다"), juce::dontSendNotification);
+    styleLabel (titleLabel, 24.0f, true);
+    bodyLabel.setText (ko (u8"지금은 일반 인서트(채널 효과)로 들어가 있어서 소리를 바꾸지 않고 그대로 통과시킵니다.\n\n"
+                           u8"Studio One에서 쓰는 법\n"
+                           u8"1. 기준이 될 이벤트와 보정할 이벤트를 함께 선택합니다.\n"
+                           u8"2. 브라우저의 Nazori를 선택한 이벤트 위로 끌어다 놓습니다 (Alt 없이).\n"
+                           u8"    또는 이벤트를 오른쪽 클릭 → Event FX → Add Effect… 에서 Nazori를 고릅니다.\n"
+                           u8"3. Nazori 창의 트랙 목록에서 [기준] 트랙을 고르면 나머지 트랙이 그 음정·박자를 따라갑니다.\n\n"
+                           u8"Alt를 누른 채 끌어다 놓으면 채널 인서트가 됩니다 (지금 이 상태)."),
+                       juce::dontSendNotification);
+    styleLabel (bodyLabel, 16.0f, false, juce::Justification::topLeft);
+    styleLabel (hintLabel, 15.0f);
+    styleLabel (versionLabel, 15.0f, false, juce::Justification::centredRight);
+    hintLabel.setText (ko (u8"이벤트 FX로 넣으면 이 창 대신 트랙 목록과 설정이 나옵니다"), juce::dontSendNotification);
+    versionLabel.setText (juce::String (JucePlugin_Name) + " " + JucePlugin_VersionString, juce::dontSendNotification);
+    for (auto* c : std::initializer_list<juce::Component*> { &titleLabel, &bodyLabel, &hintLabel, &versionLabel, &gearButton })
+        addAndMakeVisible (c);
+    setHint (gearButton, ko (u8"설정 — 테마(Sakura / Dark), 화면 배율"));
+    gearButton.onClick = [this]
+    {
+        juce::Component::SafePointer<NoticeView> safe (this);
+        createSettingsMenu (theme->getScale())
+            .showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&gearButton),
+                            [safe] (int r) { if (safe != nullptr) settingsMenuChosen (*safe->theme, r); });
+    };
+    theme->addChangeListener (this);
+    lastScale = theme->getScale();
+    setSize (kDefaultWidth, kDefaultHeight);
+    applyTheme();
+}
+
+NoticeView::~NoticeView() { theme->removeChangeListener (this); }
+
+void NoticeView::paint (juce::Graphics& g)
+{
+    const auto& p = pal();
+    g.fillAll (p.bg);
+    const int H = juce::jmax (getHeight(), kMinHeight);
+    g.setColour (p.bar);
+    g.fillRect (0, H - kBarH, juce::jmax (getWidth(), kMinWidth), kBarH);
+}
+
+void NoticeView::resized()
+{
+    const int W = juce::jmax (getWidth(), kMinWidth), H = juce::jmax (getHeight(), kMinHeight);
+    gearButton.setBounds (W - 16 - 34, 12, 34, 34);
+    titleLabel.setBounds (24, 20, gearButton.getX() - 24 - 12, 40);
+    bodyLabel.setBounds (24, 78, W - 48, H - kBarH - 78 - 16);
+    hintLabel.setBounds (16, H - kBarH, W - 16 - 150 - 12, kBarH);
+    versionLabel.setBounds (W - 12 - 150, H - kBarH, 150, kBarH);
+}
+
+void NoticeView::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    applyTheme();
+    if (onScaleChanged && theme->getScale() != lastScale)
+        onScaleChanged (theme->getScale());
+    lastScale = theme->getScale();
+}
+
+void NoticeView::applyTheme()
+{
+    const auto& p = pal();
+    if (auto* lf = dynamic_cast<NazoriLookAndFeel*> (&getLookAndFeel()))
+        lf->applyPalette (p);
+    sendLookAndFeelChange();
+    titleLabel.setColour (juce::Label::textColourId, p.text);
+    bodyLabel.setColour (juce::Label::textColourId, p.text);
+    hintLabel.setColour (juce::Label::textColourId, p.barText);
+    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.75f));
+    repaint();
+}
+
+std::vector<std::pair<juce::String, juce::Component*>> NoticeView::layoutParts()
+{
+    return { { "notice title", &titleLabel }, { "notice body", &bodyLabel }, { "gear", &gearButton },
+             { "hint bar", &hintLabel }, { "version", &versionLabel } };
+}
+
+} // namespace nazori::ui

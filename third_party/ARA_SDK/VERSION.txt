@@ -1,0 +1,1 @@
+﻿ARA SDK releases/2.3.0 (ARA_API 65ec5c43, ARA_Library d18a6a5e, ARA_Examples abd7c8aa), https://github.com/Celemony/ARA_SDK, Apache-2.0

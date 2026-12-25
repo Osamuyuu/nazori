@@ -1,0 +1,175 @@
+#include "NazoriTheme.h"
+
+#include <atomic>
+
+namespace nazori::ui
+{
+
+namespace
+{
+    std::atomic<int> gTheme { (int) ThemeId::Sakura };
+
+    juce::File& settingsFileOverride()
+    {
+        static juce::File f;
+        return f;
+    }
+
+    juce::PropertiesFile::Options settingsOptions()
+    {
+        juce::PropertiesFile::Options o;
+        o.applicationName = "Nazori";
+        o.filenameSuffix = ".settings";
+        o.folderName = "Nazori";
+        o.osxLibrarySubFolder = "Application Support";
+        o.storageFormat = juce::PropertiesFile::storeAsXML;
+        o.millisecondsBeforeSaving = -1;   // saved explicitly
+        return o;
+    }
+
+    juce::Colour c (juce::uint32 argb) { return juce::Colour (argb); }
+
+    // cherry-blossom paper with dark cherry ink (the default)
+    Palette makeSakura()
+    {
+        Palette p;
+        p.light = true;
+        p.bg = c (0xfff6e6ea);
+        p.header = c (0xffefd3db);
+        p.panel = c (0xfffff8fa);
+        p.panelLine = c (0xffdcb6c2);
+        p.text = c (0xff4f2836);
+        p.textDim = c (0xff7f5767);
+        p.button = c (0xfffffdfb);
+        p.buttonOn = c (0xffe0789c);
+        p.buttonText = c (0xff5a2e3f);
+        p.buttonTextOn = c (0xffffffff);
+        p.accent = c (0xffd9608a);
+        p.reference = c (0xff2f7fb8);
+        p.target = c (0xff9a8a90);
+        p.corrected = c (0xffd23f72);
+        p.grid = c (0xffecd5dc);
+        p.ok = c (0xff3c8a54);
+        p.busy = c (0xffc07a1c);
+        p.error = c (0xffc0302e);
+        p.bar = c (0xfffbe4ec);
+        p.barText = c (0xff5a3947);
+        p.popupBg = c (0xfffff7fa);
+        p.popupText = c (0xff5a3947);
+        p.popupHeader = c (0xff7f5767);
+        p.popupHighlight = c (0xfff9d6e2);
+        p.popupHighlightText = c (0xff4a2633);
+        p.editorBg = c (0xffffffff);
+        return p;
+    }
+
+    // charcoal with amber
+    Palette makeDark()
+    {
+        Palette p;
+        p.light = false;
+        p.bg = c (0xff15171c);
+        p.header = c (0xff1c1f26);
+        p.panel = c (0xff1f232b);
+        p.panelLine = c (0xff2f3440);
+        p.text = c (0xffe6e1d4);
+        p.textDim = c (0xffa49f93);
+        p.button = c (0xff262b35);
+        p.buttonOn = c (0xfff2a93b);
+        p.buttonText = c (0xffe6e1d4);
+        p.buttonTextOn = c (0xff1a1508);
+        p.accent = c (0xfff2a93b);
+        p.reference = c (0xff6fb3e8);
+        p.target = c (0xff7d8290);
+        p.corrected = c (0xfff2a93b);
+        p.grid = c (0xff2a2f3a);
+        p.ok = c (0xff7cc48c);
+        p.busy = c (0xfff2c46b);
+        p.error = c (0xffff6b5e);
+        p.bar = c (0xff10131b);
+        p.barText = c (0xffc9ced8);
+        p.popupBg = c (0xff151924);
+        p.popupText = c (0xffc9ced8);
+        p.popupHeader = c (0xff8b93a3);
+        p.popupHighlight = c (0xff2a3040);
+        p.popupHighlightText = juce::Colours::white;
+        p.editorBg = c (0xff151924);
+        return p;
+    }
+}
+
+const Palette& paletteFor (ThemeId id) noexcept
+{
+    static const Palette sakura = makeSakura();
+    static const Palette dark = makeDark();
+    return id == ThemeId::Dark ? dark : sakura;
+}
+
+const char* themeName (ThemeId id) noexcept { return id == ThemeId::Dark ? "Dark" : "Sakura"; }
+
+ThemeId currentTheme() noexcept { return gTheme.load() == (int) ThemeId::Dark ? ThemeId::Dark : ThemeId::Sakura; }
+
+const Palette& pal() noexcept { return paletteFor (currentTheme()); }
+
+//==============================================================================
+juce::File ThemeManager::getSettingsFile()
+{
+    if (settingsFileOverride() != juce::File())
+        return settingsFileOverride();
+    return settingsOptions().getDefaultFile();
+}
+
+void ThemeManager::setSettingsFileForTesting (const juce::File& f) { settingsFileOverride() = f; }
+
+ThemeId ThemeManager::loadSaved()
+{
+    const auto file = getSettingsFile();
+    if (! file.existsAsFile())
+        return ThemeId::Sakura;
+    juce::PropertiesFile props (file, settingsOptions());
+    return props.getValue ("theme") == themeName (ThemeId::Dark) ? ThemeId::Dark : ThemeId::Sakura;
+}
+
+ThemeManager::ThemeManager()
+{
+    gTheme = (int) loadSaved();
+    const auto file = getSettingsFile();
+    if (file.existsAsFile())
+    {
+        juce::PropertiesFile props (file, settingsOptions());
+        scale = juce::jlimit (0.75f, 2.0f, (float) props.getDoubleValue ("scale", 1.0));
+        followPlayback = props.getBoolValue ("followPlayback", true);
+    }
+}
+
+void ThemeManager::setScale (float s)
+{
+    scale = juce::jlimit (0.75f, 2.0f, s);
+    {
+        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
+        props.setValue ("scale", (double) scale);
+        props.saveIfNeeded();
+    }
+    sendSynchronousChangeMessage();
+}
+
+void ThemeManager::setFollowPlayback (bool b)
+{
+    followPlayback = b;
+    juce::PropertiesFile props (getSettingsFile(), settingsOptions());
+    props.setValue ("followPlayback", b);
+    props.saveIfNeeded();
+}
+
+void ThemeManager::setTheme (ThemeId id)
+{
+    gTheme = (int) id;
+    {
+        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
+        props.setValue ("theme", themeName (id));
+        props.saveIfNeeded();
+    }
+    sendSynchronousChangeMessage();
+}
+
+} // namespace nazori::ui
