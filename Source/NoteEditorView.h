@@ -249,6 +249,7 @@ public:
         int badgeKinds = 0;             // prop:: bits for which a badge was drawn
         std::vector<DrawnText> texts;   // every text painted (gutter, ruler, drag labels, empty text)
         double ms = 0.0;
+        float lanesMs = 0.0f, notesMs = 0.0f, curvesMs = 0.0f, outlinesMs = 0.0f;   // parts of it
         // P2: time handles and transition marks drawn, muted notes (outlines only), formant marks, lanes of the scale
         // and off it (a scale set), event borders (the track view)
         int handles = 0, transitionMarks = 0, muted = 0, formantMarks = 0, scaleLanes = 0, offScaleLanes = 0, eventBorders = 0;

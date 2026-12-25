@@ -3520,14 +3520,18 @@ void NoteEditorView::paint (juce::Graphics& g)
 
     const auto* e = shownEdit();
     const auto plot = plotArea();
+    auto lap = [t = started]() mutable { const double t0 = t; t = juce::Time::getMillisecondCounterHiRes(); return (float) (t - t0); };
     paintLanes (g, plot, e);
+    stats.lanesMs = lap();
     if (e != nullptr)
     {
         {
             juce::Graphics::ScopedSaveState save (g);
             g.reduceClipRegion (plot.getSmallestIntegerContainer());
             paintNotes (g, plot, *e);
+            stats.notesMs = lap();
             paintCurves (g, *e);
+            stats.outlinesMs = lap() - stats.curvesMs;
             paintDragOverlay (g, plot, *e);
         }
         const auto strip = stripArea();
@@ -3810,13 +3814,15 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         }
         flush();
         g.setColour (colour);
-        strokePieces (g, path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        strokeCurve (g, path, thickness);
         return columns;
     };
+    const double started = juce::Time::getMillisecondCounterHiRes();
     stats.referenceColumns = draw (cv.reference, p.reference.withAlpha (0.85f), 1.2f);
     if (showOriginal)
         stats.originalColumns = draw (cv.original, p.target, 1.3f);
     stats.correctedColumns = draw (cv.corrected, p.corrected, 1.9f);
+    stats.curvesMs = (float) (juce::Time::getMillisecondCounterHiRes() - started);
 
     // outlines, selection, pinned badges (over the curves)
     const auto colour = context.noteColour;

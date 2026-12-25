@@ -392,6 +392,14 @@ juce::String lostHint (const TrackView&);
 /** Strokes a path of many separate pieces (a curve with gaps, many outlines). On a Mac one by one: CoreGraphics takes ten
     times as long for them in one stroke (300 notes in view: 300 ms for each picture). */
 void strokePieces (juce::Graphics&, const juce::Path&, const juce::PathStrokeType&);
+#if JUCE_MAC
+inline constexpr bool kCurvesAsBars = true;
+#else
+inline constexpr bool kCurvesAsBars = false;
+#endif
+/** Draws a curve of straight lines that runs from left to right (each piece: x never falls), 'thickness' wide. On a Mac as one
+    bar per pixel column: stroking it takes CoreGraphics twenty times as long. 'asBars': that way or the stroke (tests). */
+void strokeCurve (juce::Graphics&, const juce::Path&, float thickness, bool asBars = kCurvesAsBars);
 /** An event further from the reference than the correction may move it: "1.02초 늦음" (with "(이벤트 2개)" in the long
     form where there are more) and its hint, which says by how much to move the event. */
 bool isFarOff (const TrackView&);

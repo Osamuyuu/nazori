@@ -219,6 +219,70 @@ void strokePieces (juce::Graphics& g, const juce::Path& path, const juce::PathSt
    #endif
 }
 
+void strokeCurve (juce::Graphics& g, const juce::Path& path, float thickness, bool asBars)
+{
+    if (! asBars)
+    {
+        g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        return;
+    }
+    const float px = 1.0f / juce::jlimit (1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor()), half = 0.5f * thickness;
+    juce::RectangleList<float> bars;
+    int column = 0;
+    float top = 0.0f, bottom = 0.0f;                // where the line is in this column
+    bool open = false;
+    auto flush = [&]
+    {
+        if (! open)
+            return;
+        const float x = (float) column * px;
+        if (bottom - top <= thickness)
+            bars.addWithoutMerging ({ x, top - half, px, bottom - top + thickness });
+        else                                        // steep: as wide as the line is thick (one by one: many tall ones in one list are slow)
+            g.fillRect (juce::Rectangle<float> (thickness, bottom - top + half).withCentre ({ x + 0.5f * px, 0.5f * (top + bottom) }));
+    };
+    auto cover = [&] (int c, float y0, float y1)
+    {
+        if (! open || c != column)
+        {
+            flush();
+            column = c;
+            top = juce::jmin (y0, y1);
+            bottom = juce::jmax (y0, y1);
+            open = true;
+            return;
+        }
+        top = juce::jmin (top, y0, y1);
+        bottom = juce::jmax (bottom, y0, y1);
+    };
+    juce::Point<float> from;
+    for (juce::Path::Iterator i (path); i.next();)
+    {
+        const juce::Point<float> to (i.x1, i.y1);
+        if (i.elementType == juce::Path::Iterator::startNewSubPath)
+        {
+            flush();
+            open = false;
+            cover ((int) std::floor (to.x / px), to.y, to.y);
+        }
+        else if (i.elementType == juce::Path::Iterator::lineTo)
+        {
+            const int c0 = (int) std::floor (from.x / px), c1 = (int) std::floor (to.x / px);
+            float y = from.y;
+            for (int c = c0; c < c1; ++c)           // as far as each column's right edge
+            {
+                const float next = from.y + (to.y - from.y) * ((float) (c + 1) * px - from.x) / (to.x - from.x);
+                cover (c, y, next);
+                y = next;
+            }
+            cover (c1, y, to.y);
+        }
+        from = to;
+    }
+    flush();
+    g.fillRectList (bars);
+}
+
 bool isFarOff (const TrackView& t) { return t.offBySeconds != 0.0f; }
 
 juce::String offText (const TrackView& t, bool shortForm)
@@ -1109,7 +1173,7 @@ void CurveView::paint (juce::Graphics& g)
         }
         flush();
         g.setColour (colour);
-        strokePieces (g, path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        strokeCurve (g, path, thickness);
     };
     // the corrected curve only on the spans where it differs from the original (pitch shifted or moved), one point
     // more on each side so a span joins the original it leaves; elsewhere (everywhere while the engine's plan is the

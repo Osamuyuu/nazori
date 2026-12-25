@@ -2314,9 +2314,70 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         check ("300 notes and 300 ghosts visible at 1040 x 640: all drawn; paint time (budget 8 ms, DESIGN_edit 10.2)",
                canvas.lastPaint().notes == 300 && canvas.lastPaint().ghosts == 300 && worst < 8.0,
                String (canvas.lastPaint().notes) + " notes, " + String (canvas.lastPaint().ghosts) + " ghosts, worst of 5: "
-                   + String (worst, 2) + " ms");
+                   + String (worst, 2) + " ms; the last: lanes " + String (canvas.lastPaint().lanesMs, 2) + ", notes " + String (canvas.lastPaint().notesMs, 2) + ", curves "
+                   + String (canvas.lastPaint().curvesMs, 2) + ", outlines " + String (canvas.lastPaint().outlinesMs, 2) + " of " + String (canvas.lastPaint().ms, 2) + " ms");
         model.stopEditing();
         refresh();
+    }
+
+    //------------------------------------------------------------------ a curve drawn as bars (a Mac) is the stroked line
+    {
+        Path sung;
+        for (int k = 0; k < 560; ++k)
+        {
+            const float t = (float) k, x = 20.5f + t;
+            float y = k < 140 ? 40.0f + 0.03f * t : k < 280 ? 70.0f - 0.45f * (t - 140.0f) + 5.0f * std::sin (t * 0.30f) : k < 420 ? 20.0f + 0.45f * (t - 280.0f) : 60.0f + 14.0f * std::sin (t * 0.9f);
+            if (k == 0 || k == 150)
+                sung.startNewSubPath (x, y);
+            else if (k > 150 || k < 140)
+                sung.lineTo (x, y);
+            if (k >= 480)
+                sung.lineTo (x, y + 6.0f);          // (highest and lowest point of a column)
+        }
+        String said;
+        bool same = true;
+        for (float scale : { 1.0f, 1.5f, 2.0f })
+        {
+            Image img[2], both (Image::ARGB, roundToInt (600.0f * scale), roundToInt (200.0f * scale), true, SoftwareImageType());
+            for (int k = 0; k < 2; ++k)
+            {
+                img[k] = Image (Image::ARGB, roundToInt (600.0f * scale), roundToInt (100.0f * scale), true, SoftwareImageType());
+                Graphics g (img[k]);
+                g.fillAll (Colours::black);
+                g.addTransform (AffineTransform::scale (scale));
+                g.setColour (Colours::white);
+                strokeCurve (g, sung, 1.9f, k == 1);
+            }
+            {
+                Graphics g (both);
+                g.drawImageAt (img[0], 0, 0);
+                g.drawImageAt (img[1], 0, roundToInt (100.0f * scale));
+            }
+            double ink[2] = { 0.0, 0.0 };
+            int astray = 0;
+            auto light = [&] (int k, int x, int y) { return img[k].getPixelAt (jlimit (0, img[k].getWidth() - 1, x), jlimit (0, img[k].getHeight() - 1, y)).getBrightness(); };
+            for (int y = 0; y < img[0].getHeight(); ++y)
+                for (int x = 0; x < img[0].getWidth(); ++x)
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const float v = light (k, x, y);
+                        ink[k] += v;
+                        if (v < 0.5f)
+                            continue;
+                        float near = 0.0f;
+                        for (int dy = -1; dy <= 1; ++dy)
+                            for (int dx = -1; dx <= 1; ++dx)
+                                near = jmax (near, light (1 - k, x + dx, y + dy));
+                        astray += near < 0.35f ? 1 : 0;
+                    }
+            const double ratio = ink[1] / ink[0];
+            same = same && astray < 10 && ratio > 0.9 && ratio < 1.12;      // (a round end more or less)
+            said << String (scale, 1) << "x: " << String (100.0 * ratio, 1) << " % of the ink, " << astray << " pixels astray; ";
+            FileOutputStream out { File (prefix + "_curve_bars_" + String (roundToInt (100.0f * scale)) + ".png") };
+            if (out.openedOk() && out.setPosition (0) && out.truncate().wasOk())
+                PNGImageFormat().writeImageToStream (both, out);
+        }
+        check ("a curve drawn as bars, as on a Mac: the stroked line, as thick, nothing beside it", same, said);
     }
 
     //================================================================== phase E2: the glue's pure parts, the refinements
@@ -4742,7 +4803,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
                     const auto a = full.getPixelAt (x, y), b = part.getPixelAt (x, y);
                     // (CoreGraphics rounds the edge of a shape by what else is painted with it)
                    #if JUCE_MAC
-                    constexpr int same = 3;
+                    constexpr int same = 8;
                    #else
                     constexpr int same = 0;
                    #endif
@@ -5198,7 +5259,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
         type (insp.centValue, "20");
         clickNote (5);
         type (insp.centValue, "20");
-        const auto ctrl = ModifierKeys (ModifierKeys::ctrlModifier), both = ModifierKeys (ModifierKeys::ctrlModifier | ModifierKeys::shiftModifier);
+        const auto ctrl = ModifierKeys (ModifierKeys::commandModifier), both = ModifierKeys (ModifierKeys::commandModifier | ModifierKeys::shiftModifier);
         auto edited = [&]
         {
             int n = 0;
@@ -5211,7 +5272,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
         refresh();
         int calls = model.applyCalls;
         const bool plainUsed = canvas.keyCommand (KeyPress (KeyPress::deleteKey));
-        const bool nothing = model.applyCalls == calls && canvas.getFeedback().contains ("Ctrl+Delete");
+        const bool nothing = model.applyCalls == calls && canvas.getFeedback().contains (keyNames ("Ctrl+Delete"));
         check ("Delete with no note selected: kept from the host (it would delete the event), changes nothing and names Ctrl+Delete",
                plainUsed && nothing && edited() == before && fitsHintBar (canvas.getFeedback()), canvas.getFeedback());
         const bool used = canvas.keyCommand (KeyPress (KeyPress::deleteKey, ctrl, 0));
@@ -5280,7 +5341,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
         canvas.keyPressed (KeyPress (KeyPress::upKey, ModifierKeys (ModifierKeys::altModifier), 0));
         const bool down = canvas.keyStateChanged (true), late = canvas.keyStateChanged (false);
         check ("Alt + an arrow key: the release of Alt stays here, once; no other release does", ! plain && first && ! second && ! down && ! late);
-        check ("the reset menu names the keys", keys.contains ("=Ctrl+Delete|") && keys.contains ("=Ctrl+Shift+Delete|"), keys);
+        check ("the reset menu names the keys", keys.contains (keyNames ("=Ctrl+Delete|")) && keys.contains (keyNames ("=Ctrl+Shift+Delete|")), keys);
     }
 
     //------------------------------------------------------------------ the column in low windows

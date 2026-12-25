@@ -147,6 +147,9 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
             recordings of another sample rate than the song, played as recorded: the same bit for bit
       Notices (2026-12-25):
         H60 an event further from the reference than 최대 이동: the window says how far and which way to move it
+      The window (2026-12-25):
+        H61 the play line, the ruler, the play button     H62 cents, the reset keys
+        H63 knobs in the undo history                     H64 the window follows a click on another event
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
@@ -4070,6 +4073,168 @@ def check_host_far_off(build: Path, work: Path):
           and all(said[k][0] == "-" for k in (0, 3, 4)), f"{said}")
 
 
+def ui_playhead(text: str) -> list:
+    """The 'ui playhead' replies, in order: numbers where they are numbers."""
+    out = []
+    for x in ui_replies(text, "playhead"):
+        d = parse_kv(x)
+        out.append({k: float(v) if re.fullmatch(r"-?[0-9.]+", v) else v for k, v in d.items()})
+    return out
+
+
+def requests(text: str) -> dict:
+    """'PLAYREQ LABEL n= last= starts= stops=' -> {label: (n, last, starts, stops)}"""
+    return {k: tuple(float(parse_kv(v)[x]) for x in ("n", "last", "starts", "stops")) for k, v in parse_lines(text, "PLAYREQ").items()}
+
+
+def check_host_play_line(build: Path, work: Path):
+    print("H61 NazoriAraHost: the play line stands where the host is, stopped and playing; a click on the ruler puts the host there, a double "
+          "click also starts it, the button starts and stops it", flush=True)
+    d = work / "h61"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    tracks = [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])]
+    P, extra = "command ui playhead", ["all-roles 1"]
+    script_spec(d / "first.txt", fresh(d / "out_first"), tracks, ["open-editor E D1", "settle", "pump 300", P, "command ui box 2", "close-editor E"], extra=extra)
+    code, text, r = run_host(build, d / "first.txt", env=HOOKS)
+    p = ui_playhead(text)
+    box = (ui_replies(text, "box") or [""])[0]
+    m = re.search(r"pxPerSec=([0-9.]+) .*viewStart=(-?[0-9.]+)", box)
+    if not check("H61 host ran the first script; no line before the host has said where it is", code == 0 and r.get("ok") == "1" and len(p) == 1 and m is not None
+                 and p[0]["known"] == 0 and p[0]["x"] == "-" and p[0]["seek"] == 1, f"exit {code}: {p}"):
+        return
+    pps, start, left, y = float(m[1]), float(m[2]), p[0]["from"], p[0]["ruler"]
+    time_at = lambda x: rd.song + start + (x - left) / pps
+    x1, x2 = round(left + 90), round(left + 260)
+    actions = ["open-editor E D1", "settle", "pump 300", "render e0 rt", "cursor 2.5 300", P, "cursor 4.0 300", P,
+               f"command ui beginxy {x1} {y} 1", "command ui drag 60 0", "command ui end", "play-requests click",
+               f"command ui beginxy {x2} {y} 2", "command ui end", "play-requests double", "command ui press play", "pump 80", "play-requests button",
+               "play-start p1 2.0 7.0", "pump 900", "where a", P, "pump 700", "where b", P, "pump 700", "where c", P,
+               "command ui press play", "pump 80", "play-requests stop", "play-stop", "cursor 3.0 400", P, "close-editor E"]
+    script_spec(d / "spec.txt", fresh(d / "out"), tracks, actions, extra=extra)
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    p, q = ui_playhead(text), requests(text)
+    where = {k: float(parse_kv(v)["song"]) for k, v in parse_lines(text, "WHERE").items()}
+    if not check("H61 host ran the script", code == 0 and r.get("ok") == "1" and len(p) == 6 and len(q) == 4 and len(where) == 3, f"exit {code}: {text[-300:] if code else ''}"):
+        return
+    check("H61 stopped: the line is at the host's cursor (0.1 ms) and at its time in the view, the button offers to play",
+          all(abs(a["song"] - s) < 1e-4 and abs(a["x"] - (left + (s - rd.song - start) * pps)) < 1.1 and a["playing"] == 0 and a["button"] == "play"
+              for a, s in ((p[0], 2.5), (p[1], 4.0), (p[5], 3.0))), f"{[(a['song'], a['x']) for a in (p[0], p[1], p[5])]}")
+    late = [1000 * (a["song"] - where[k]) for a, k in zip(p[2:5], "abc")]
+    check("H61 playing: the line runs with the player (within 80 ms), the button offers to stop", all(abs(x) < 80 for x in late)
+          and all(a["playing"] == 1 and a["button"] == "stop" for a in p[2:5]) and p[4]["song"] - p[2]["song"] > 1.0, f"line against player {[round(x) for x in late]} ms")
+    a, b, c, e = q["click"], q["double"], q["button"], q["stop"]
+    check("H61 a click on the ruler puts the host there, its drag along; it does not start it", a[0] >= 2 and abs(a[1] - time_at(x1 + 60)) < 1.5 / pps and a[2:] == (0, 0),
+          f"{a}, wanted {time_at(x1 + 60):.4f} s")
+    check("H61 a double click puts the host there and starts it; the button starts it, and stops it while it plays",
+          b[0] > a[0] and abs(b[1] - time_at(x2)) < 1.5 / pps and b[2:] == (1, 0) and c[2:] == (2, 0) and c[0] == b[0] and e[2:] == (2, 1),
+          f"{b}, wanted {time_at(x2):.4f} s; button {c}, stop {e}")
+
+
+def check_host_cents_and_reset(build: Path, work: Path):
+    print("H62 NazoriAraHost: cents by field, buttons and keys; Delete puts the chosen notes back, Ctrl+Delete the event's, Ctrl+Shift+Delete "
+          "the track's, each in one step to undo; what is played follows", flush=True)
+    d = work / "h62"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    rl2, rd2 = Region("L2", d / "L1.wav", 8.0), Region("D2", d / "D1.wav", 8.0)
+    out = fresh(d / "out")
+    N, V, H = "command ui notes 0 9", "command ui value cent", "command history"
+    say = lambda *c: [x for k in c for x in (f"command {k}", "pump 120")]
+    actions = ["open-editor E D1", "settle", "pump 300", "render auto rt", N, "click-event E D2", "pump 300", "settle", "command edit Double 1 pitchorig 1 100", "pump 300",
+               "click-event E D1", "pump 300", "command ui select 2"] \
+        + say("ui typed cent -12") + [V, N] + say("ui press centup") + [V] + say("ui press centdown", "ui press centdown") + [V] \
+        + say("ui key up alt") + [V] + say("ui key down shift") + [V] + say("ui typed cent +30") + [V, N, H, "settle", "render cents rt"] \
+        + say("ui select 4", "ui key up") + say("ui select 2 4") + [N, H] + say("ui key delete") + [N, H, "settle", "render back rt"] + say("undo") + [N] \
+        + say("ui select 4", "ui key delete") + [N] + say("ui key delete ctrl") \
+        + [N, "command edit-state Double 1", H, "settle", "render event rt"] + say("undo") + [N] + say("ui key delete ctrl shift") \
+        + [N, "command edit-state Double 1", H, "settle", "render track rt", "close-editor E"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    n, v = [ui_notes(x) for x in ui_replies(text, "notes")], [x.partition("ok ")[2] for x in ui_replies(text, "value cent")]
+    undo = [int(x["undo"]) for x in cmd_replies(text, "history")]
+    es = cmd_replies(text, "edit-state Double 1")
+    if not check("H62 host ran the script", code == 0 and r.get("ok") == "1" and len(n) == 10 and len(v) == 6 and len(undo) == 5 and len(es) == 2,
+                 f"exit {code}: {len(n)} {len(v)} {undo} {len(es)} {text[-300:] if code else ''}"):
+        return
+    get = lambda name, rid="D1": read_out(out, rid, name)
+    off = lambda k, i: n[k][i]["centre"] - 100.0 * round(n[k][i]["centre"] / 100.0)         # from the nearest note name
+    auto = n[0]
+    check("H62 the field takes the cents from the note's name, the buttons and Alt+arrow move by one, Shift+arrow by ten",
+          v == ["-12¢", "-11¢", "-13¢", "-12¢", "-22¢", "+30¢"] and abs(off(1, 2) + 12.0) < 0.02 and abs(off(2, 2) - 30.0) < 0.02
+          and all(n[2][i]["centre"] == auto[i]["centre"] for i in range(len(auto)) if i != 2), f"{v}; {off(1, 2):.2f}, {off(2, 2):.2f} cents")
+    same = lambda k, notes: all(n[k][i]["pinned"] == 0 and n[k][i]["centre"] == auto[i]["centre"] and n[k][i]["u0"] == auto[i]["u0"] for i in notes)
+    check("H62 Delete: the two chosen notes are automatic again, one step; undo brings both back; then only the one chosen",
+          n[3][2]["pinned"] != 0 and n[3][4]["pinned"] != 0 and same(4, range(len(auto))) and undo[2] == undo[1] + 1
+          and [x["centre"] for x in n[5]] == [x["centre"] for x in n[3]] and same(6, [4]) and n[6][2]["centre"] == n[3][2]["centre"], f"undo steps {undo}")
+    check("H62 Ctrl+Delete: the event of the window only, one step, undo brings it back; Ctrl+Shift+Delete: the track's other event too",
+          same(7, range(len(auto))) and es[0].get("source_notes") == "1" and n[8][2]["centre"] == n[3][2]["centre"] and same(9, range(len(auto)))
+          and es[1].get("source_notes") == "0", f"other event {[e.get('source_notes') for e in es]}, steps {undo}")
+    check("H62 the sound: other with the cents, the automatic correction's bit for bit after every reset",
+          differing(get("cents"), get("auto")) != "identical" and all(differing(get(p), get("auto")) == "identical" for p in ("back", "event", "track"))
+          and differing(get("track", "D2"), get("auto", "D2")) == "identical", f"{[differing(get(p), get('auto')) for p in ('cents', 'back', 'event', 'track')]}")
+
+
+def check_host_knob_history(build: Path, work: Path):
+    print("H63 NazoriAraHost: knobs in the window's undo history: one drag is one step, a drag that ends where it began none; notes and knobs in "
+          "the order they were changed", flush=True)
+    d = work / "h63"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    out = fresh(d / "out")
+    H, N = "command history", "command ui notes 2 2"
+    p = lambda *names: [f"command param {x}" for x in names]
+    actions = ["open-editor E D1", "settle", "pump 300", "render r0 rt", N] + p("fineTune", "pitchAmount") + ["command ui knob fine 5 9 0", H, "command ui knob fine 3 8 16", H] \
+        + p("fineTune") + ["command ui select 2", "command ui typed cent -12", "pump 100", "command ui knob pitch 0.5 0.8", H] + p("pitchAmount") + ["settle", "render r1 rt"] \
+        + ["command undo"] + p("pitchAmount", "fineTune") + ["settle", "pump 200", N, "command undo", "settle", "pump 200", N] + p("fineTune") + ["command undo"] + p("fineTune") + [H, "settle", "render r2 rt"] \
+        + ["command redo", "command redo", "command redo", "settle", "pump 200"] + p("fineTune", "pitchAmount") + [N, H, "render r3 rt", "close-editor E"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])], actions, extra=["all-roles 1"])
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    val = lambda name: [float(l.split("=> ok ")[1]) for l in text.splitlines() if l.startswith(f"CMD param {name} =>")]
+    fine, pitch, undo = val("fineTune"), val("pitchAmount"), [int(x["undo"]) for x in cmd_replies(text, "history")]
+    n = [ui_notes(x)[0]["centre"] for x in ui_replies(text, "notes")]
+    get = lambda name: read_out(out, "D1", name)
+    if not check("H63 host ran the script", code == 0 and r.get("ok") == "1" and len(fine) == 6 and len(pitch) == 4 and len(undo) == 5 and len(n) == 4,
+                 f"exit {code}: {fine} {pitch} {undo} {n}"):
+        return
+    check("H63 the steps: none for a drag back to its start, one for a whole drag, one for the note, one for the next knob", undo == [0, 1, 3, 0, 3], str(undo))
+    check("H63 undo and redo: the knob, then the note, then the other knob, and forward again", fine == [0, 16, 16, 16, 0, 16] and pitch[1:] == [0.8, pitch[0], 0.8]
+          and n[1] != n[0] and n[2] == n[0] + 16 and n[3] == n[1], f"미세 조율 {fine}, 음정 강도 {pitch}, note {n}")
+    check("H63 what is played goes with them, bit for bit", differing(get("r1"), get("r0")) != "identical" and differing(get("r2"), get("r0")) == "identical"
+          and differing(get("r3"), get("r1")) == "identical", f"{differing(get('r2'), get('r0'))}, {differing(get('r3'), get('r1'))}")
+
+
+def check_host_window_follows(build: Path, work: Path):
+    print("H64 NazoriAraHost: a click on another event as Studio One takes it (the window closes, the next instance's opens): the clicked event is "
+          "shown, tool, page, place and history are as they were left", flush=True)
+    d = work / "h64"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    rl2, rd2 = Region("L2", d / "L1.wav", 8.0), Region("D2", d / "D1.wav", 8.0)
+    W = "command ui window"
+    actions = ["open-editor E D1", "settle", "pump 300", "command ui select 2", "command ui typed cent -12", "pump 100", "command ui tool 3", "command ui snap 2",
+               "command ui page 1", "command ui zoom 3", "command ui scroll 0.7", "pump 200", W, "click-event E D2", "pump 300", W, "command history", "click-event E D1", "pump 300", W,
+               "command ui notes 2 2", "command undo", "pump 100", "command ui notes 2 2", "click-event E L2", "pump 300", W, "click-event E -", "pump 200", "open-editor E D2", "pump 300", W,
+               "close-editor E"]
+    script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    w, n = [parse_kv(x) for x in ui_replies(text, "window")], [ui_notes(x)[0] for x in ui_replies(text, "notes")]
+    if not check("H64 host ran the script", code == 0 and r.get("ok") == "1" and len(w) == 5 and len(n) == 2, f"exit {code}: {len(w)} {len(n)}"):
+        return
+    shown = [(x["track"], x["event"]) for x in w]
+    check("H64 the window shows the event that was clicked", shown == [("Double", "0"), ("Double", "1"), ("Double", "0"), ("Lead", "1"), ("Double", "1")], str(shown))
+    kept = [{k: x[k] for k in ("tool", "snap", "page", "open", "trackView", "compare")} for x in w]
+    place = lambda x: (float(x["start"]), float(x["pps"]))
+    check("H64 tool, snap, page and layout stay; the first event is back at the place where it was left", all(k == kept[0] for k in kept)
+          and abs(place(w[2])[0] - place(w[0])[0]) < 1e-3 and abs(place(w[2])[1] - place(w[0])[1]) < 1e-2, f"{kept[0]}; {place(w[0])} / {place(w[2])}")
+    check("H64 the note keeps its cents over the change of windows, and its step can still be undone", cmd_replies(text, "history")[0].get("undo") == "1"
+          and n[0]["pinned"] != 0 and n[1]["pinned"] == 0, f"{n[0]['centre']} -> {n[1]['centre']}")
+
+
 def check_host_failed_neighbours(build: Path, work: Path):
     print("H57 NazoriAraHost: two events of one recording, cut inside a note, both too long to be corrected here: they play as recorded and the "
           "jobs come to an end (what one event gets tells the other one how to treat the cut)", flush=True)
@@ -4211,6 +4376,10 @@ def main():
         ("check_host_area_notice", lambda: check_host_area_notice(build, work)),
         ("check_host_failed_neighbours", lambda: check_host_failed_neighbours(build, work)),
         ("check_host_far_off", lambda: check_host_far_off(build, work)),
+        ("check_host_play_line", lambda: check_host_play_line(build, work)),
+        ("check_host_cents_and_reset", lambda: check_host_cents_and_reset(build, work)),
+        ("check_host_knob_history", lambda: check_host_knob_history(build, work)),
+        ("check_host_window_follows", lambda: check_host_window_follows(build, work)),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
         ("check_plain", lambda: check_plain(build, work)),

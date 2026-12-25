@@ -25,6 +25,9 @@ directly and needs no real-time capture pass.
    recording; after a change the previous correction until the new one is ready). A bounce or Event FX rendering never
    contains uncorrected audio: what is still missing is computed first.
 
+The window says so when an event lies further from the reference than the correction may move it (how far, and which way to move it), and when a
+note got less of the correction because the match was not certain.
+
 Loaded as an ordinary insert (Alt-drag), Nazori passes the audio through untouched and shows how to add it as an
 Event FX instead:
 
@@ -59,7 +62,8 @@ The notes of the selected target, on the reference's notes. By hand, at any stre
 cents, typed or dragged), timing and length, drift, vibrato, the strengths of the automatic correction per note, protected areas,
 splitting and merging, volume and mute, formant, transition speed, attack, 디테일 and time handles; many notes at once (음정 맞춤), scales,
 a view of the whole track. The host's play position runs through the view; a click on the time ruler moves it, a double click plays from
-there. 원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
+there. Delete takes the chosen notes' edits back, Ctrl+Delete the event's, Ctrl+Shift+Delete the track's.
+원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
 (`packaging/*/사용법.txt`, Korean).
 
 The window is resizable down to 900 × 330: below 440 px of height the controls show one row at a time, for Studio One's edit panel:
