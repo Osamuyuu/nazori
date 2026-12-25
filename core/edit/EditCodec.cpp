@@ -3,9 +3,9 @@
 #include "EditCodec.h"
 
 #include "../dsp/Common.h"
+#include "../dsp/NumberText.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -695,13 +695,7 @@ namespace
             }
             double x = 0.0;
             const char* b = s_.data() + start;
-            const auto res = std::from_chars (b, s_.data() + j, x);   // correctly rounded, as Python's float ()
-            if (res.ec == std::errc::result_out_of_range)
-            {
-                // from_chars refuses overflow / underflow; Python gives +-inf / 0 (or a subnormal)
-                x = std::strtod (std::string (b, s_.data() + j).c_str(), nullptr);
-            }
-            else if (res.ec != std::errc() || res.ptr != s_.data() + j)
+            if (! dsp::parseDouble (b, s_.data() + j, x))       // correctly rounded, as Python's float ()
                 return fail ("invalid JSON number");
             v.t = JVal::T::number;
             v.num = x;

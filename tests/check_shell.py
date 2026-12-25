@@ -537,6 +537,10 @@ def check_cli(build: Path, work: Path):
     r = parse_result(out)
     check("C cancellation through the progress interface", code == 3 and r.get("status") == "cancelled" and r.get("written") == "0",
           f"exit {code}, {r.get('status')}")
+    code, out = run([cli, "numbers"])
+    r = parse_result(out)
+    fails = [l for l in out.splitlines() if l.startswith("CHECK FAIL")]
+    check("C numbers read and written: exact, whatever the system's library offers", code == 0 and r.get("failed") == "0", f"{r.get('checks')} cases; {fails[:2]}")
     code, out = run([cli, "states"])
     r = parse_result(out)
     fails = [l for l in out.splitlines() if l.startswith("CHECK FAIL")]

@@ -48,6 +48,7 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
+        id: build
         run: cmake --build build --target Nazori_VST3 Nazori_AU NazoriCli NazoriAraHost NazoriUiShot
 
       - name: Both kinds of Mac in both plug-ins, and the oldest macOS each half runs on
@@ -61,13 +62,13 @@ jobs:
         run: python -u tests/check_shell.py --jobs 3 --skip check_validator,check_ara_testhost,check_host_edit_latency
 
       - name: Tests, Intel half through Rosetta
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           NAZORI_ARCH: x86_64
         run: python -u tests/check_shell.py --jobs 3 --only check_cli,check_host_basic,check_host_rates,check_host_real_correction,check_host_edits,check_host_archive_analyses,check_uishot
 
       - name: Release build (without the test entry point), the same sound as the tested one
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           cmake -S . -B build -DNAZORI_TEST_HOOKS=OFF
           cmake --build build --target Nazori_VST3 Nazori_AU
@@ -77,7 +78,7 @@ jobs:
           python -u tests/check_shell.py --only check_same_sound,check_runtime
 
       - name: Package
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           mkdir -p dist/Nazori-mac
           cp -R $PLUGINS/VST3/Nazori.vst3 $PLUGINS/AU/Nazori.component dist/Nazori-mac/
@@ -89,7 +90,7 @@ jobs:
           cd dist && ditto -c -k --sequesterRsrc --keepParent Nazori-mac Nazori-mac.zip && shasum -a 256 Nazori-mac.zip
 
       - name: The package installed with its own script; Apple's Audio Unit validation on both halves
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           mkdir -p unpacked && ditto -x -k dist/Nazori-mac.zip unpacked
           xattr -w com.apple.quarantine "0081;00000000;Safari;" unpacked/Nazori-mac/Nazori.component unpacked/Nazori-mac/Nazori.vst3

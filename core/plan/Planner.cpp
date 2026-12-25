@@ -4,10 +4,10 @@
 #include "PlannerParts.h"
 
 #include "../dsp/Numeric.h"
+#include "../dsp/NumberText.h"
 #include "../edit/EditTypes.h"   // PlanOptions::layers: the note editor's automatic layers (additive)
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -158,9 +158,7 @@ std::string pythonFloatRepr (double x)
         return "nan";
     if (std::isinf (x))
         return x > 0 ? "inf" : "-inf";
-    char buf[64];
-    const auto res = std::to_chars (buf, buf + sizeof buf, x, std::chars_format::scientific);   // shortest round trip
-    std::string s (buf, res.ptr);
+    std::string s = dsp::shortestScientific (x);        // shortest round trip
     std::string sign;
     if (! s.empty() && s[0] == '-')
     {

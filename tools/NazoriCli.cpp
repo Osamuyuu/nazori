@@ -32,6 +32,8 @@
 //                                                         archives; prints a table, exit 0 when every one is refused
 //   NazoriCli states                                      refineTakeState (pipeline.correct's 'too short' / 'mid mix
 //                                                         silent') on synthetic takes; exit 0 when every case is right
+//   NazoriCli numbers                                     doubles from and to text (core/dsp/NumberText), the way of
+//                                                         this system's library against the one without <charconv>
 //   NazoriCli restore ref.wav tgt.wav [--threads N] [--offset S] [options]
 //                                                         what reopening a song costs with archived analyses: analyse,
 //                                                         serialise, deserialise, complete (features), align the
@@ -93,6 +95,7 @@
 // correct / curves also report the process's peak private memory (peak_mb, Windows) and that before the call (base_mb).
 #include "../core/Engine.h"
 #include "../core/dsp/Numeric.h"
+#include "../core/dsp/NumberText.h"
 #include "../core/edit/EditCodec.h"
 #include "../core/edit/Compose.h"
 #include "../core/engine/AnalysisData.h"
@@ -2875,6 +2878,57 @@ namespace
     //==============================================================================
     /** pipeline.correct's refinement of the plan's take-level state (refineTakeState, what correct () reports in
         JobResult::state), on synthetic takes. */
+    int cmdNumbers()
+    {
+        Battery b;
+        auto bits = [] (double x) { uint64_t u; std::memcpy (&u, &x, sizeof u); return u; };
+        auto read = [] (const std::string& s, double& x) { return dsp::parseDouble (s.data(), s.data() + s.size(), x); };
+        const struct { const char* text; double value; } known[] = {
+            { "0", 0.0 }, { "-0", -0.0 }, { "1", 1.0 }, { "-2.5e-3", -0.0025 }, { "0.1", 0.1 }, { "1E+2", 100.0 }, { "123456789012345678901234567890", 1.2345678901234568e29 },
+            { "9007199254740993", 9007199254740992.0 }, { "4.9406564584124654e-324", 4.9406564584124654e-324 }, { "1e-400", 0.0 }, { "1.7976931348623157e308", 1.7976931348623157e308 },
+            { "1e400", std::numeric_limits<double>::infinity() }, { "-1e400", -std::numeric_limits<double>::infinity() } };
+        for (const auto& k : known)
+        {
+            double x = 7.0;
+            const bool ok = read (k.text, x);
+            b.expectTrue ((std::string ("reads ") + k.text).c_str(), ok && bits (x) == bits (k.value));
+        }
+        for (const char* text : { "", "-", "abc", "1x", "1e", "1 " })
+        {
+            double x = 7.0;
+            b.expectTrue ((std::string ("refuses '") + text + "'").c_str(), ! read (text, x) && x == 7.0);
+        }
+        const struct { double value; const char* text; } shown[] = { { 0.1, "1e-01" }, { 2.0, "2e+00" }, { 1.5, "1.5e+00" }, { -120.25, "-1.2025e+02" }, { 0.30000000000000004, "3.0000000000000004e-01" } };
+        for (const auto& s : shown)
+            b.expectTrue ((std::string ("writes ") + s.text).c_str(), dsp::shortestScientific (s.value) == s.text, dsp::shortestScientific (s.value));
+        std::mt19937_64 rng (5);
+        int back = 0, sameRead = 0, sameShown = 0, n = 0;
+        while (n < 200000)
+        {
+            double x;
+            uint64_t u = rng();
+            if (n % 2 == 1)                             // every other one a decimal of a few digits, as settings are
+                x = (double) ((int64_t) (u % 2000001) - 1000000) / (double) (n % 4 == 1 ? 1000 : 64000);
+            else
+                std::memcpy (&x, &u, sizeof x);
+            if (! std::isfinite (x))
+                continue;
+            ++n;
+            const std::string s = dsp::shortestScientific (x);
+            double y = 0.0, z = 0.0;
+            back += read (s, y) && bits (y) == bits (x) ? 1 : 0;
+            char longer[80];                            // more digits than a double has
+            std::snprintf (longer, sizeof longer, "%.25e", x);
+            sameRead += read (longer, y) && dsp::detail::parseDoubleC (longer, longer + std::strlen (longer), z) && bits (y) == bits (z) && bits (y) == bits (x) ? 1 : 0;
+            sameShown += dsp::detail::shortestScientificC (x) == s ? 1 : 0;
+        }
+        b.expectTrue ("200,000 numbers written and read: the same bits", back == n, std::to_string (back));
+        b.expectTrue ("... read from 26 digits, either way: the same bits", sameRead == n, std::to_string (sameRead));
+        b.expectTrue ("... written either way: the same text", sameShown == n, std::to_string (sameShown));
+        std::printf ("RESULT checks=%d failed=%d\n", b.total, b.failed);
+        return b.failed == 0 ? 0 : 1;
+    }
+
     int cmdStates()
     {
         Battery b;
@@ -3116,6 +3170,8 @@ int main (int argc, char* argv[])
         return cmdInvalid();
     if (cmd == "states")
         return cmdStates();
+    if (cmd == "numbers")
+        return cmdNumbers();
     const bool sub = cmd == "correct" || cmd == "analyse" || cmd == "align" || cmd == "curves" || cmd == "cache"
                      || cmd == "cancel" || cmd == "gaps" || cmd == "restore" || cmd == "edit" || cmd == "notes";
     const Args a = parse (argc, argv, sub ? 2 : 1);
