@@ -392,6 +392,16 @@ juce::String NoteEditorView::featureRefusal()
     return ko (u8"이 기능은 아직 쓸 수 없습니다 — Nazori 다음 버전에서 엔진과 연결됩니다");
 }
 
+/** What the row's texts need of an event further from the reference than the correction may move it. */
+static TrackView offOf (const EditView& e)
+{
+    TrackView t;
+    t.offRegions = 1;
+    t.offBySeconds = e.offBySeconds;
+    t.reachSeconds = e.reachSeconds;
+    return t;
+}
+
 juce::String editBanner (const EditView& e)
 {
     switch (e.mode)
@@ -427,6 +437,9 @@ juce::String editBanner (const EditView& e)
     }
     if (e.noReference)
         return ko (u8"기준 없음 · 수동 편집만");
+    if (const auto t = offOf (e); isFarOff (t))
+        return ko (u8"기준보다 ") + offText (t, true)
+               + (t.offBySeconds > 0.0f ? ko (u8" — 이벤트를 그만큼 뒤로 옮기세요") : ko (u8" — 이벤트를 그만큼 앞으로 옮기세요"));
     if (e.shared)
         return ko (u8"공유 이벤트: 편집이 복사본에도 적용됩니다");
     const bool head = e.headLostSeconds >= kLostShownSeconds, tail = e.tailLostSeconds >= kLostShownSeconds;
@@ -462,6 +475,8 @@ juce::String editBannerHint (const EditView& e)
         return ko (u8"자동 보정 안 함 — 이 이벤트는 기준과 맞지 않아 자동 보정이 꺼져 있지만, 손으로 한 편집은 적용됩니다");
     if (e.noReference)
         return ko (u8"기준 없음 — 이 이벤트 밑에 기준 이벤트가 없어 자동 보정은 없고, 손으로 한 편집만 적용됩니다");
+    if (e.offBySeconds != 0.0f)
+        return offHint (offOf (e));
     if (e.shared)
         return ko (u8"공유 이벤트 — 같은 오디오를 쓰는 복사본(Ctrl+끌기)이 있어 여기서 한 편집이 복사본에도 적용됩니다");
     TrackView t;
@@ -3331,6 +3346,10 @@ juce::String NoteEditorView::hoverHintAt (juce::Point<float> p) const
             const auto& n = e->notes[(size_t) i];
             if (n.muted)
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" — 음소거됨 (재생되지 않음). 볼륨 도구로 두 번 클릭하면 다시 들립니다");
+            if (isDoubtful (n))
+                return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
+                       + ko (u8") — 기준과 맞는지 확실하지 않아 음정 보정을 ") + juce::String (juce::roundToInt (100.0 * n.autoWeight))
+                       + ko (u8" %만 했습니다. 맞는 음이면 [기준에 맞추기]");
             return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
                    + ko (u8") — 진한 선: 보정된 음높이, 회색 선: 녹음 그대로, 빗금: 자음·숨 (음높이를 바꾸지 않음)");
         }
@@ -3713,7 +3732,7 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
     g.setColour (colour.withAlpha (0.45f));
     g.fillPath (hoverFill);
     g.setColour (colour.withAlpha (0.8f));
-    g.strokePath (connectors, juce::PathStrokeType (2.0f));
+    strokePieces (g, connectors, juce::PathStrokeType (2.0f));
     // the ghosts' dashed outlines over the blobs: a ghost under a corrected note stays visible
     // (dashed one by one: each ghost's dashes start at its own corner, whatever else is painted with it, a strip or all)
     juce::Path dashed;
@@ -3791,7 +3810,7 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         }
         flush();
         g.setColour (colour);
-        g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        strokePieces (g, path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         return columns;
     };
     stats.referenceColumns = draw (cv.reference, p.reference.withAlpha (0.85f), 1.2f);
@@ -3976,9 +3995,9 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         }
     }
     g.setColour (colour.withAlpha (0.85f));
-    g.strokePath (outlines, juce::PathStrokeType (1.0f));
+    strokePieces (g, outlines, juce::PathStrokeType (1.0f));
     g.setColour (p.text);
-    g.strokePath (selectedOutlines, juce::PathStrokeType (2.0f));
+    strokePieces (g, selectedOutlines, juce::PathStrokeType (2.0f));
 }
 
 void NoteEditorView::paintDragOverlay (juce::Graphics& g, juce::Rectangle<float> plot, const EditView& e)
@@ -4145,7 +4164,7 @@ void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip
             started = true;
         }
         g.setColour (p.accent);
-        g.strokePath (path, juce::PathStrokeType (1.2f));
+        strokePieces (g, path, juce::PathStrokeType (1.2f));
     }
     // protected areas in the strip too
     for (const auto& a : e.protectedAreas)
@@ -4596,7 +4615,24 @@ void NoteInspector::refreshValues()
     resetButton.setVisible (have);
     resetMenuButton.setVisible (have);
     const bool gated = e != nullptr && (e->takeState != TakeState::ok || e->noReference);
-    gatedNote.setVisible (have && gated && page == 0);
+    // ... and notes that got less of it, the alignment being unsure there
+    int doubtful = 0;
+    double least = 1.0;
+    if (have && ! gated)
+        for (int i : sel)
+            if (const auto& n = e->notes[(size_t) i]; isDoubtful (n))
+            {
+                ++doubtful;
+                least = juce::jmin (least, n.autoWeight);
+            }
+    gatedNote.setVisible (have && (gated || doubtful > 0) && page == 0);
+    if (doubtful > 0)
+    {
+        gatedNote.setText (doubtful == 1 ? ko (u8"불확실: 자동 보정 ") + juce::String (juce::roundToInt (100.0 * least)) + ko (u8" %만")
+                                         : ko (u8"불확실한 음 ") + juce::String (doubtful) + ko (u8"개: 덜 보정함"),
+                           juce::dontSendNotification);
+        setHint (gatedNote, ko (u8"불확실한 음 — 기준과 맞는지 확실하지 않아 음정 보정을 덜 했습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
+    }
     if (gated)
     {
         // per-note strengths act on the automatic layer: with none (DESIGN_edit 3.4, 3.5) they change nothing
@@ -5608,6 +5644,11 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
         v->revision += e->revision;                 // (another one after an edit of any event)
         v->pending = v->pending || e->pending;
         v->areaMissed = v->areaMissed || e->areaMissed;
+        if (e->eventId == current)
+        {
+            v->offBySeconds = e->offBySeconds;      // (the banner is about the shown event)
+            v->reachSeconds = e->reachSeconds;
+        }
         if (e->ghostsPending)
         {
             v->ghostsPending = true;

@@ -123,7 +123,8 @@ juce::String takeStateManualHint (TakeState s)
     switch (s)
     {
         case TakeState::referenceMismatch:
-            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 절반이 안 되어 자동 보정은 하지 않고 손 편집만 적용합니다");
+            return ko (u8"기준과 맞지 않음 — 기준과 같은 내용으로 정렬된 소리가 너무 적어 (")
+                   + juce::String (juce::roundToInt (100.0 * kGateShare)) + ko (u8" % 미만) 자동 보정은 하지 않고 손 편집만 적용합니다");
         case TakeState::referenceNotCovering:
             return ko (u8"기준이 덮지 않음 — 이 이벤트의 소리가 기준 이벤트들이 있는 구간 밖에 있어 자동 보정은 하지 않고 손 편집만 적용합니다");
         case TakeState::targetTooShort:
@@ -194,6 +195,63 @@ juce::String lostHint (const TrackView& t)
     return {};
 }
 
+void strokePieces (juce::Graphics& g, const juce::Path& path, const juce::PathStrokeType& stroke)
+{
+   #if JUCE_MAC
+    juce::Path piece;
+    using I = juce::Path::Iterator;
+    for (I i (path); i.next();)
+        switch (i.elementType)
+        {
+            case I::startNewSubPath:
+                g.strokePath (piece, stroke);           // (nothing for an empty one)
+                piece.clear();
+                piece.startNewSubPath (i.x1, i.y1);
+                break;
+            case I::lineTo:      piece.lineTo (i.x1, i.y1); break;
+            case I::quadraticTo: piece.quadraticTo (i.x1, i.y1, i.x2, i.y2); break;
+            case I::cubicTo:     piece.cubicTo (i.x1, i.y1, i.x2, i.y2, i.x3, i.y3); break;
+            case I::closePath:   piece.closeSubPath(); break;
+        }
+    g.strokePath (piece, stroke);
+   #else
+    g.strokePath (path, stroke);
+   #endif
+}
+
+bool isFarOff (const TrackView& t) { return t.offBySeconds != 0.0f; }
+
+juce::String offText (const TrackView& t, bool shortForm)
+{
+    if (! isFarOff (t))
+        return {};
+    juce::String s (std::abs (t.offBySeconds), 2);
+    s << (t.offBySeconds > 0.0f ? ko (u8"초 빠름") : ko (u8"초 늦음"));
+    if (! shortForm && t.offRegions > 1)
+        s << ko (u8" (이벤트 ") << t.offRegions << ko (u8"개)");
+    return s;
+}
+
+juce::String offHint (const TrackView& t)
+{
+    if (! isFarOff (t))
+        return {};
+    const auto by = juce::String (std::abs (t.offBySeconds), 2) + ko (u8"초");
+    const bool early = t.offBySeconds > 0.0f;
+    juce::String s = ko (u8"기준보다 ") + by + (early ? ko (u8" 빠름") : ko (u8" 늦음")) + ko (u8" — 최대 이동(")
+                     + juce::String (juce::roundToInt (t.reachSeconds * 1000.0f)) + ko (u8" ms)까지만 옮겼습니다. 이벤트를 ") + by
+                     + (early ? ko (u8" 뒤로 옮기세요") : ko (u8" 앞으로 옮기세요"));
+    if (std::abs (t.offBySeconds) <= 0.5f)
+        s << ko (u8" (또는 고급의 최대 이동을 올리세요)");
+    return s;
+}
+
+bool isDoubtful (const EditNote& n) noexcept
+{
+    return n.autoWeight < 0.9 && std::abs (n.autoLeftCents) >= 15.0 && (n.pinned & prop::centre) == 0
+           && ! ((n.pinned & prop::pitchStrength) != 0 && n.pitchStrength <= 0.0);
+}
+
 juce::String shareText (float share)
 {
     if (! std::isfinite (share))
@@ -209,7 +267,9 @@ namespace
         if (t.gatedRegions <= 0)
         {
             juce::String s = ko (u8"완료");
-            if (hasLostContent (t))
+            if (isFarOff (t))
+                s << ko (u8" · ") << offText (t, shortForm);
+            else if (hasLostContent (t))
                 s << ko (u8" · ") << lostText (t, shortForm);
             if (t.uncoveredRegions > 0)
                 s << (shortForm ? ko (u8" · 기준 없음 ") : ko (u8" · 기준 없는 이벤트 ")) << t.uncoveredRegions << ko (u8"개");
@@ -592,6 +652,8 @@ juce::String narrowStateText (const TrackView& t)
             if (t.gatedRegions > 0)
                 return t.editedNotes > 0 ? ko (u8"수동 편집 ") + juce::String (t.editedNotes)
                        : t.gatedRegions < t.doneRegions ? ko (u8"일부 원본") : ko (u8"원본 재생");
+            if (isFarOff (t))
+                return offText (t, true);
             if (hasLostContent (t))
                 return ko (u8"완료 · 잘림");
             if (t.editedNotes > 0)
@@ -640,13 +702,14 @@ void TrackRow::update (const TrackView& v, bool sel)
     shareLabel.setColour (juce::Label::textColourId, p.textDim);
     const bool isError = isErrorState (v.state);
     const bool gated = v.role == Role::target && v.state == TrackState::done && v.gatedRegions > 0;
+    const bool off = v.role == Role::target && v.state == TrackState::done && isFarOff (v);
     const bool lost = v.role == Role::target && v.state == TrackState::done && hasLostContent (v);
     const bool uncovered = v.role == Role::target && v.state == TrackState::done && v.uncoveredRegions > 0;
     const auto error = errorHint (v);
     const bool manualOnly = v.role == Role::target && v.state == TrackState::noReference && v.manualOnly;
     statusLabel.setColour (juce::Label::textColourId,
                            isError ? p.error
-                           : gated || lost ? p.busy
+                           : gated || off || lost ? p.busy
                            : v.state == TrackState::done ? p.ok
                            : (v.state == TrackState::analysing || v.state == TrackState::aligning
                               || v.state == TrackState::rendering || v.state == TrackState::reading) ? p.busy
@@ -656,9 +719,9 @@ void TrackRow::update (const TrackView& v, bool sel)
     // how to see the curves
     setHint (*this, error.isNotEmpty() ? error
                     : gated ? (v.editedNotes > 0 ? takeStateManualHint (v.takeState) : takeStateHint (v.takeState))
-                    : lost ? lostHint (v) : uncovered ? uncoveredHint (v) : manualOnly ? manualOnlyHint()
+                    : off ? offHint (v) : lost ? lostHint (v) : uncovered ? uncoveredHint (v) : manualOnly ? manualOnlyHint()
                     : showShare ? takeStateHint (TakeState::ok) : selectHint());
-    if (narrow && error.isEmpty() && ! gated && ! lost)
+    if (narrow && error.isEmpty() && ! gated && ! off && ! lost)
     {
         // the narrow row shows a short status: its hint names the track's full state (and the share)
         const bool share = v.role == Role::target && v.state == TrackState::done && std::isfinite (v.matchedShare);
@@ -1046,7 +1109,7 @@ void CurveView::paint (juce::Graphics& g)
         }
         flush();
         g.setColour (colour);
-        g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        strokePieces (g, path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     };
     // the corrected curve only on the spans where it differs from the original (pitch shifted or moved), one point
     // more on each side so a span joins the original it leaves; elsewhere (everywhere while the engine's plan is the
@@ -1550,6 +1613,7 @@ juce::String MainView::statusText (int level) const
     float progress = 0.0f;
     bool readProblem = false, gatedEdits = false;
     TakeState gatedState = TakeState::ok;
+    const TrackView* offTrack = nullptr;
     for (const auto& t : state.tracks)
     {
         if (t.role == Role::reference)
@@ -1572,6 +1636,8 @@ juce::String MainView::statusText (int level) const
                 gatedEdits = t.editedNotes > 0;
             }
         }
+        if (offTrack == nullptr && t.state == TrackState::done && isFarOff (t))
+            offTrack = &t;
         if (t.state == TrackState::done && hasLostContent (t))
             ++lostTracks;
         if (t.state == TrackState::longEvent)
@@ -1636,6 +1702,8 @@ juce::String MainView::statusText (int level) const
             if (gatedTracks > 1)
                 s << ko (u8" (트랙 ") << gatedTracks << ko (u8"개)");
         }
+        else if (offTrack != nullptr && errors == 0 && ! readProblem)
+            s << (level >= 1 ? ko (u8" · ") + offText (*offTrack, true) : ko (u8" · 기준보다 ") + offText (*offTrack, true) + ko (u8": 이벤트를 옮기세요"));
         else if (lostTracks > 0 && errors == 0 && ! readProblem)
             s << (level >= 1 ? ko (u8" · 잘림") : ko (u8" · 이벤트 밖으로 잘린 소리 있음"));
     }
@@ -1663,6 +1731,7 @@ void MainView::refreshStatus()
     bool gated = false, gatedEdits = false;
     TakeState gs = TakeState::ok;
     const TrackView* lostTrack = nullptr;
+    const TrackView* offTrack = nullptr;
     juce::String error;                 // of the first track with one
     for (const auto& t : state.tracks)
     {
@@ -1678,6 +1747,8 @@ void MainView::refreshStatus()
         }
         if (lostTrack == nullptr && hasLostContent (t))
             lostTrack = &t;
+        if (offTrack == nullptr && isFarOff (t))
+            offTrack = &t;
     }
     if (state.bounceIncomplete)
         setHint (statusLabel, ko (u8"바운스 주의 — 보정이 끝나지 않았거나 오디오를 읽지 못한 이벤트가 있어, 그 부분은 원본이나 무음으로 들어갔습니다"));
@@ -1685,6 +1756,8 @@ void MainView::refreshStatus()
         setHint (statusLabel, error);
     else if (gated)
         setHint (statusLabel, gatedEdits ? takeStateManualHint (gs) : takeStateHint (gs));
+    else if (offTrack != nullptr)
+        setHint (statusLabel, offHint (*offTrack));
     else if (lostTrack != nullptr)
         setHint (statusLabel, lostHint (*lostTrack));
     else

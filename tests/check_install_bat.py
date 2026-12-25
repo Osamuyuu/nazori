@@ -135,7 +135,7 @@ info = os.path.join("Contents", "Resources", "moduleinfo.json")
 admin = None if IS_ADMIN else True
 print("running as administrator: " + ("yes (the real administrator test is used)" if IS_ADMIN else "no (the test is answered 'yes')"))
 
-with tempfile.TemporaryDirectory(prefix="kohaku_bat_") as work:
+with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
     payload(work, NEW)
     bat, dst, marker = make(work, script(0), admin)
 
@@ -196,7 +196,7 @@ def last(text):
     return " / ".join(l.strip() for l in text.strip().splitlines()[-2:])
 
 
-with tempfile.TemporaryDirectory(prefix="kohaku_bat_") as work:
+with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
     system = os.path.join(os.environ["SystemRoot"], "System32")
     real_old = open(os.path.join(system, "version.dll"), "rb").read()   # a real DLL, so that a process can load it
     payload(work, NEW)

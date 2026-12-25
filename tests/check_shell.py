@@ -145,6 +145,8 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H59 a song with edits beside an event that is played as recorded, or with one passage used several times, opened again: the same sound
             from the first bounce on, the identical archive, nothing told to the host; the same after a knob was tried and put back;
             recordings of another sample rate than the song, played as recorded: the same bit for bit
+      Notices (2026-12-25):
+        H60 an event further from the reference than 최대 이동: the window says how far and which way to move it
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
@@ -4040,6 +4042,34 @@ def check_host_saved_references(build: Path, work: Path):
           same == ["identical"] * 8 and len(states) == 4 and "ok" not in states, f"{same}, {states}")
 
 
+def check_host_far_off(build: Path, work: Path):
+    print("H60 NazoriAraHost: an event further from the reference than the correction may move it: how far, on its row, over its notes and in the status line; "
+          "gone once the event or 최대 이동 reaches, and where the timing is not corrected", flush=True)
+    d = work / "h60"
+    d.mkdir(exist_ok=True)
+    write_unique_pair(d / "L1.wav", d / "D1.wav", 8.0, 77, 0.03)
+    at = lambda name: ["settle", "pump 600", f"state {name}", "command editview Double 0", "command ui state"]
+    script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [Region("L1", d / "L1.wav", 2.0)]), ("Double", 1, "-", [Region("D1", d / "D1.wav", 2.0)])],
+                ["open-editor E", "select-in-host - D1"] + at("near") + ["shift 1.0 D1"] + at("late") + ["shift -1.4 D1"] + at("early")
+                + ["command param maxShift 500"] + at("reached") + ["command param maxShift 250", "command param timingAmount 0"] + at("untimed") + ["close-editor E"])
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    st = {k: parse_state(v).get("off", "").split(":") for k, v in parse_lines(text, "STATE").items()}
+    views, uis = cmd_replies(text, "editview Double"), ui_replies(text, "state")
+    if not check("H60 host ran the script", code == 0 and r.get("ok") == "1" and len(st) == 5 and len(views) == 5 and len(uis) == 5, f"exit {code}: {text[-300:] if code else ''}"):
+        return
+    by = {k: float(v[1]) for k, v in st.items() if len(v) == 3}
+    ui = [parse_kv(u) for u in uis]
+    want = {"near": 0.0, "late": -1.03, "early": 0.37, "reached": 0.0, "untimed": 0.0}
+    check("H60 the distance: the event's place and the double's own 30 ms, within 40 ms; none within reach or without timing correction",
+          set(by) == set(want) and all((by[k] == 0.0) == (want[k] == 0.0) and abs(by[k] - want[k]) <= 0.04 for k in want)
+          and all(abs(float(v.get("off_by", "nan")) - by[k]) < 0.002 for v, k in zip(views, want)), f"{by}")
+    said = [(u.get("banner", ""), "이벤트를_옮기세요" in u.get("status", "")) for u in ui]
+    check("H60 the banner and the status line say it with the way to move the event, and only then",
+          "늦음_—_이벤트를_그만큼_앞으로" in said[1][0] and "빠름_—_이벤트를_그만큼_뒤로" in said[2][0] and [s[1] for s in said] == [False, True, True, False, False]
+          and all(said[k][0] == "-" for k in (0, 3, 4)), f"{said}")
+
+
 def check_host_failed_neighbours(build: Path, work: Path):
     print("H57 NazoriAraHost: two events of one recording, cut inside a note, both too long to be corrected here: they play as recorded and the "
           "jobs come to an end (what one event gets tells the other one how to treat the cut)", flush=True)
@@ -4180,6 +4210,7 @@ def main():
         ("check_host_area_at_cut", lambda: check_host_area_at_cut(build, work)),
         ("check_host_area_notice", lambda: check_host_area_notice(build, work)),
         ("check_host_failed_neighbours", lambda: check_host_failed_neighbours(build, work)),
+        ("check_host_far_off", lambda: check_host_far_off(build, work)),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
         ("check_plain", lambda: check_plain(build, work)),

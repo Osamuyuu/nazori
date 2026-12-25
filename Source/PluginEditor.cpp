@@ -231,6 +231,9 @@ void NazoriAudioProcessorEditor::poll()
         v.matchedShare = t.matchedShare;
         v.headLostSeconds = t.headLostSeconds;
         v.tailLostSeconds = t.tailLostSeconds;
+        v.offRegions = t.offRegions;
+        v.offBySeconds = t.offBySeconds;
+        v.reachSeconds = (float) s.params.maxShiftSeconds();
         v.uncoveredRegions = t.uncoveredRegions;
         v.longRegions = t.longRegions;
         v.maxEventMinutes = t.maxEventMinutes;

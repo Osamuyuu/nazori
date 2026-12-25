@@ -99,6 +99,9 @@ struct TrackInfo
     // the most content one finished, corrected event of the track lost beyond its start / end (Plan::headLostSeconds
     // / tailLostSeconds: moved outside the event, not played; the editor asks to extend the event)
     float headLostSeconds = 0.0f, tailLostSeconds = 0.0f;
+    // events further from the reference than the correction may move them, and the furthest (CorrectedRender::offBySeconds)
+    int offRegions = 0;
+    float offBySeconds = 0.0f;
     int uncoveredRegions = 0;           // target events with no reference under them (state: of the others, if any)
     // state longEvent: how many of its events are too long to be corrected, and the longest one that would be
     int longRegions = 0, maxEventMinutes = 0;

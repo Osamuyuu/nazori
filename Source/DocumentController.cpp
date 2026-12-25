@@ -2196,6 +2196,51 @@ namespace
         }
     }
 
+    /** CorrectedRender::offBySeconds: the median displacement the alignment asks for, over the sung frames it is sure
+        of, where more than half of them ask for more than the plan may move them. */
+    double beyondReach (const Curves& c, const Params& p)
+    {
+        if (p.timingAmount <= 0.0)
+            return 0.0;
+        const double reach = p.maxShiftSeconds() + 0.01;
+        std::vector<float> wanted;
+        size_t beyond = 0;
+        for (size_t k = 0; k < std::min ({ c.size(), c.displacement.size(), c.confidence.size() }); ++k)
+            if (std::isfinite (c.target[k]) && std::isfinite (c.displacement[k]) && c.confidence[k] >= 0.55f)
+            {
+                wanted.push_back (c.displacement[k]);
+                beyond += std::abs (c.displacement[k]) > reach ? 1 : 0;
+            }
+        if ((double) wanted.size() * c.step < 0.3 || 2 * beyond <= wanted.size())
+            return 0.0;
+        std::nth_element (wanted.begin(), wanted.begin() + (std::ptrdiff_t) (wanted.size() / 2), wanted.end());
+        const double median = wanted[wanted.size() / 2];
+        return std::abs (median) > reach ? median : 0.0;
+    }
+
+    /** ui::EditNote::autoWeight / autoLeftCents: what the alignment's confidence left of a note's pitch correction (the
+        median weight over the points of [t0, t1] with a correction of their own), and how far from the reference's
+        pitch the note stays at full strength. */
+    std::pair<double, double> weightOfNote (const AutomaticLayers& L, double t0, double t1)
+    {
+        std::vector<double> weight, left;
+        const auto from = (size_t) std::max (0.0, std::ceil (t0 / L.step)), to = std::min (L.n, (size_t) std::max (0.0, t1 / L.step) + 1);
+        for (size_t k = from; k < to; ++k)
+            if (L.ok[k] != 0 && std::isfinite (L.r[k]) && std::isfinite (L.c[k]))
+            {
+                weight.push_back (L.wp[k]);
+                left.push_back (L.r[k] - L.c[k] - L.slow[k]);
+            }
+        if ((double) weight.size() * L.step < 0.03)
+            return { 1.0, 0.0 };
+        auto median = [] (std::vector<double>& v)
+        {
+            std::nth_element (v.begin(), v.begin() + (std::ptrdiff_t) (v.size() / 2), v.end());
+            return v[v.size() / 2];
+        };
+        return { median (weight), median (left) };
+    }
+
     /** The view's curves in OUTPUT time (ui::EditCurves) from a render's curves on the take's input grid: the
         recording's and the final pitch where the content plays (t + applied), the reference where it sings
         (t + displacement), the timing still between them (displacement - applied) and the confidence. */
@@ -2372,6 +2417,8 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
     v->noReference = c->manualOnly;
     v->headLostSeconds = (float) c->headLostSeconds;
     v->tailLostSeconds = (float) c->tailLostSeconds;
+    v->offBySeconds = (float) c->offBySeconds;
+    v->reachSeconds = (float) getParams().maxShiftSeconds();
     // (F5) the track's key / scale, and the answer of 기준에서 찾기 for these analyses (synchronous: never pending)
     v->scale = toUiScale (mod->edits->scale);
     if (const auto it = suggestions.find (&r); it != suggestions.end() && it->second.baseHash == c->baseHash)
@@ -2453,6 +2500,8 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
             n.centre = n.autoCentre = note.centre;
         }
         n.levelDb = levels[i];
+        if (es->plan.layers != nullptr && es->plan.layers->consistent() && ! c->manualOnly && c->state == TakeState::ok)
+            std::tie (n.autoWeight, n.autoLeftCents) = weightOfNote (*es->plan.layers, note.t0, note.t1);
         if (fillRoom)
         {
             NoteRoom room;
@@ -3966,6 +4015,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             out->soundSeconds = result.plan.soundSeconds;
             out->headLostSeconds = std::isfinite (result.plan.headLostSeconds) ? std::max (0.0, result.plan.headLostSeconds) : 0.0;
             out->tailLostSeconds = std::isfinite (result.plan.tailLostSeconds) ? std::max (0.0, result.plan.tailLostSeconds) : 0.0;
+            out->offBySeconds = result.state == TakeState::ok ? beyondReach (out->curves, s.params) : 0.0;
             out->referenceKey = s.referenceKey;
             out->targetKey = s.targetKey;
             // the analyses the archive stores for this event (DESIGN.md 8): the previous render's when it was made
@@ -5372,6 +5422,10 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
                     {
                         ti.headLostSeconds = std::max (ti.headLostSeconds, (float) c->headLostSeconds);
                         ti.tailLostSeconds = std::max (ti.tailLostSeconds, (float) c->tailLostSeconds);
+                        if (c->offBySeconds != 0.0)
+                            ++ti.offRegions;
+                        if (std::abs (c->offBySeconds) > std::abs ((double) ti.offBySeconds))
+                            ti.offBySeconds = (float) c->offBySeconds;
                     }
                 }
         }
@@ -5554,6 +5608,11 @@ juce::String NazoriDocumentController::testCommand (const juce::String& command)
                 s << ti.name << ":" << takeStateKey (ti.takeState) << ":" << num (ti.matchedShare) << ":"
                   << ti.gatedRegions << "/" << ti.doneRegions << ":" << num (ti.coveredShare) << ":"
                   << num (ti.headLostSeconds) << ":" << num (ti.tailLostSeconds) << ",";
+        s = s.trimCharactersAtEnd (",");
+        s << " off=";                               // name:seconds:events (further from the reference than 최대 이동)
+        for (const auto& ti : tracks)
+            if (ti.resolved == Role::target)
+                s << ti.name << ":" << num (ti.offBySeconds) << ":" << ti.offRegions << ",";
         s = s.trimCharactersAtEnd (",");
         s << " uncovered=";
         for (const auto& ti : tracks)
@@ -6164,7 +6223,13 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
               << " revision=" << (juce::int64) v->revision << " preview_serial=" << (juce::int64) v->previewSerial
               << " event=" << v->eventIndex << "/" << v->eventCount << " take_state=" << takeStateKey (v->takeState)
               << " same=" << (getEditView (region) == v ? 1 : 0) << " lead=" << juce::String (v->lead, 9)
-              << " song_start=" << juce::String (v->songStart, 9) << " length=" << juce::String (v->length, 9);
+              << " song_start=" << juce::String (v->songStart, 9) << " length=" << juce::String (v->length, 9)
+              << " off_by=" << juce::String (v->offBySeconds, 3);
+            s << " weights=";                       // per note: how much of the pitch correction, cents left
+            for (const auto& n : v->notes)
+                if (s.length() < 60000)
+                    s << juce::String (n.autoWeight, 3) << ":" << juce::String (n.autoLeftCents, 1) << ",";
+            s = s.trimCharactersAtEnd (",");
             int pinned = 0, muted = 0, handles = 0, attackKnown = 0, missed[4] = {};
             double lowestLevel = 0.0;
             for (const auto& n : v->notes)

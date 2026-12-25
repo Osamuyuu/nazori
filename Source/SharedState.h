@@ -364,6 +364,9 @@ struct CorrectedRender
     /** Plan::headLostSeconds / tailLostSeconds: content the plan moved before the event's start / after its end,
         which the render (the event's own samples) does not play: the editor asks to extend the event. */
     double headLostSeconds = 0.0, tailLostSeconds = 0.0;
+    /** How far the event as a whole sings from the reference (seconds, + = before it) where that is more than
+        Params::maxShiftMs lets the correction move it: the editor asks to move the event. 0: within reach. */
+    double offBySeconds = 0.0;
     /** The analyses this correction was made from, as the ARA archive stores them (target take, reference window;
         DESIGN.md 8); null when there is nothing to store (the stub analyses nothing). Shared with the next render
         of the same takes (a parameter change re-uses it). */

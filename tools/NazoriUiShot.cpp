@@ -2090,6 +2090,8 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         { "note_apply_failed", nullptr, [] (EditView& v) { v.applyFailed = true; }, u8"편집 반영 실패 · 다시 시도 중", true },
         { "note_unreadable", nullptr, [] (EditView& v) { v.editsUnreadable = true; }, u8"편집 기록을 읽지 못했습니다", true },
         { "note_lost", nullptr, [] (EditView& v) { v.headLostSeconds = 0.12f; }, u8"앞 0.12초 잘림", true },
+        { "note_far_off", nullptr, [] (EditView& v) { v.offBySeconds = -1.02f; v.headLostSeconds = 0.12f; }, u8"기준보다 1.02초 늦음 — 이벤트를 그만큼 앞으로 옮기세요", true,
+          [] (ViewState& s) { s.tracks[1].offBySeconds = -1.02f; s.tracks[1].offRegions = 2; s.tracks[1].headLostSeconds = 0.12f; } },
         { "note_readonly", [] (FakeEvent& e) { e.mode = EditMode::readOnly; }, nullptr, u8"읽기 전용", false },
         { "note_reference", [] (FakeEvent& e) { e.mode = EditMode::reference; e.rec.clear(); e.pins.clear(); }, nullptr,
           u8"기준 트랙은 편집하지 않습니다", false },
@@ -2188,6 +2190,43 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
     model.decorate = nullptr;
     model.state.tracks = plainTracks;
     model.state.selectedTrack = 1;
+
+    //------------------------------------------------------------------ notes the alignment was not sure of (EditNote::autoWeight)
+    {
+        model.decorate = [] (EditView& v)
+        {
+            v.notes[2].autoWeight = 0.4;
+            v.notes[2].autoLeftCents = -38.0;
+            v.notes[4].autoWeight = 0.72;
+            v.notes[4].autoLeftCents = 21.0;
+            v.notes[1].autoWeight = 0.4;            // nothing to hear
+            v.notes[1].autoLeftCents = 6.0;
+        };
+        begin (sampleEvent());
+        clickNote (2);
+        refresh();
+        const auto one = insp.gatedNote.isVisible() ? insp.gatedNote.getText() : String();
+        const auto hover = canvas.hoverHintAt (canvas.noteBox (2).getCentre());
+        const auto plainHover = canvas.hoverHintAt (canvas.noteBox (1).getCentre());
+        png ("note_doubtful");
+        checkLayoutNow ("a doubtful note");
+        checkSizes ("a doubtful note");
+        clickNote (1);
+        refresh();
+        const bool quiet = ! insp.gatedNote.isVisible();
+        canvas.setSelection ({ 1, 2, 4 });
+        refresh();
+        const auto more = insp.gatedNote.isVisible() ? insp.gatedNote.getText() : String();
+        canvas.setSelection ({ 2 });
+        insp.pitchValue.onTyped ("+1");             // set by hand: the notice goes
+        refresh();
+        const bool gone = ! insp.gatedNote.isVisible() && ! canvas.hoverHintAt (canvas.noteBox (2).getCentre()).contains (ko (u8"확실하지"));
+        check (ko (u8"a note that got less of the correction says so in the inspector and under the mouse, with what to do; not one with nothing to hear, nor one set by hand"),
+               one == ko (u8"불확실: 자동 보정 40 %만") && hover.contains (ko (u8"음정 보정을 40 %만")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
+                   && ! plainHover.contains (ko (u8"확실하지")) && quiet && more == ko (u8"불확실한 음 2개: 덜 보정함") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
+               one + " | " + more + " | " + hover + " | " + String ((int) quiet) + String ((int) gone));
+        model.decorate = nullptr;
+    }
 
     //------------------------------------------------------------------ the compact layout (height < 440)
     {
@@ -4699,11 +4738,20 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
             const auto r = strip.getIntersection (canvas.getLocalBounds());
             for (int y = r.getY(); y < r.getBottom(); ++y)
                 for (int x = r.getX(); x < r.getRight(); ++x)
-                    if (full.getPixelAt (x, y) != part.getPixelAt (x, y))
+                {
+                    const auto a = full.getPixelAt (x, y), b = part.getPixelAt (x, y);
+                    // (CoreGraphics rounds the edge of a shape by what else is painted with it)
+                   #if JUCE_MAC
+                    constexpr int same = 3;
+                   #else
+                    constexpr int same = 0;
+                   #endif
+                    if (jmax (std::abs (a.getRed() - b.getRed()), std::abs (a.getGreen() - b.getGreen()), std::abs (a.getBlue() - b.getBlue()), std::abs (a.getAlpha() - b.getAlpha())) > same)
                     {
                         if (wrong++ < 12)
-                            say ("      k=" + String (k) + " x=" + String (x - strip.getX()) + " y=" + String (y) + " " + full.getPixelAt (x, y).toString() + " / " + part.getPixelAt (x, y).toString());
+                            say ("      k=" + String (k) + " x=" + String (x - strip.getX()) + " y=" + String (y) + " " + a.toString() + " / " + b.toString());
                     }
+                }
         }
         check ("while playing only a strip is painted, pixel for pixel the whole picture's", strips == 24 && wrong == 0, String (wrong) + " pixels differ");
         say ("      a strip took at most " + String (worst, 2) + " ms, a whole picture " + String (whole, 2) + " ms");
@@ -4968,11 +5016,16 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
         check ("... several notes; it goes where there is no room for it, and is not there beside the inspector", mixed && bad.isEmpty() && narrow && ! box.isVisible(), bad.joinIntoString ("; "));
     }
 
-    //------------------------------------------------------------------ typing, with real mouse and key events (a window off the screens)
+    //------------------------------------------------------------------ typing, with real mouse and key events (a window off the screens;
+    // on a Mac on them: the system does not find a window under the mouse where there is no screen)
     {
         applySize (1692, 403, 1.0f);
         begin (sampleEvent());
+       #if JUCE_MAC
+        frame.setTopLeftPosition (0, 40);
+       #else
         frame.setTopLeftPosition (-9000, -9000);
+       #endif
         frame.addToDesktop (ComponentPeer::windowIsTemporary);
         frame.setVisible (true);
         settle();
@@ -5606,6 +5659,41 @@ int main (int argc, char* argv[])
                     String err;
                     check ("wrote the lost-content PNG", savePng (frame, File (prefix + "_lost.png"), err), err);
                 }
+            }
+            // events further from the reference than the correction may move them: how far, and to move them
+            struct OffCase { float by; int events; float lost; const char* rowText; const char* way; };
+            const OffCase offCases[] = { { -1.02f, 1, 0.0f, u8"완료 · 1.02초 늦음", u8"1.02초 앞으로 옮기세요" }, { 0.34f, 1, 0.2f, u8"완료 · 0.34초 빠름", u8"0.34초 뒤로 옮기세요" },
+                                         { -3.40f, 3, 0.0f, u8"완료 · 3.40초 늦음 (이벤트 3개)", u8"3.40초 앞으로 옮기세요" } };
+            for (const auto& k : offCases)
+            {
+                auto s = sampleState();
+                s.tracks[1].offBySeconds = k.by;
+                s.tracks[1].offRegions = k.events;
+                s.tracks[1].headLostSeconds = k.lost;
+                s.tracks[2].state = TrackState::done;
+                s.tracks[2].doneRegions = 2;
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                view.setState (s);
+                settle();
+                const auto rowText = view.trackList.rows[1]->statusLabel.getText(), rowHint = view.hintFor (view.trackList.rows[1]), statusHint = view.hintFor (&view.statusLabel);
+                int bad = 0;
+                String firstProblem;
+                for (auto [w, h, sc] : { std::tuple<int, int, float> { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f }, { kMinWidth, 560, 1.0f }, { kDefaultWidth, kDefaultHeight, 0.75f },
+                                         { kDefaultWidth, kDefaultHeight, 1.0f }, { kDefaultWidth, kDefaultHeight, 2.0f }, { 2400, 1300, 1.0f } })
+                {
+                    applySize (w, h, sc);
+                    settle();
+                    int texts = 0;
+                    const auto problems = layoutProblems (view, view.layoutParts(), texts);
+                    if (! problems.isEmpty() && firstProblem.isEmpty())
+                        firstProblem = String (w) + "x" + String (h) + ": " + problems[0];
+                    bad += problems.size();
+                }
+                check ("off by " + String (k.by, 2) + " s: the row and the status line say so before anything cut off, both hints say where to move the event and fit; laid out at 7 sizes / scales",
+                       rowText == ko (k.rowText) && view.statusLabel.getText().contains (offText (s.tracks[1], true)) && rowHint == offHint (s.tracks[1]) && statusHint == rowHint
+                           && rowHint.contains (ko (k.way)) && rowHint.contains (ko (u8"최대 이동을 올리세요")) == (std::abs (k.by) <= 0.5f)
+                           && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth() && bad == 0,
+                       rowText + " | " + view.statusLabel.getText() + " | " + rowHint + " | " + firstProblem);
             }
             // the bounce warning: the status line and its hint (an event can also have been silent)
             auto s = sampleState();

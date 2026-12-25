@@ -389,6 +389,16 @@ bool hasLostContent (const TrackView&);
 /** "앞 0.12초 잘림" / "뒤 ..." / "앞뒤 잘림" ("잘림" short; empty when nothing is lost) and its hint. */
 juce::String lostText (const TrackView&, bool shortForm);
 juce::String lostHint (const TrackView&);
+/** Strokes a path of many separate pieces (a curve with gaps, many outlines). On a Mac one by one: CoreGraphics takes ten
+    times as long for them in one stroke (300 notes in view: 300 ms for each picture). */
+void strokePieces (juce::Graphics&, const juce::Path&, const juce::PathStrokeType&);
+/** An event further from the reference than the correction may move it: "1.02초 늦음" (with "(이벤트 2개)" in the long
+    form where there are more) and its hint, which says by how much to move the event. */
+bool isFarOff (const TrackView&);
+juce::String offText (const TrackView&, bool shortForm);
+juce::String offHint (const TrackView&);
+/** A note that got less of the automatic pitch correction because the alignment was not sure there, by enough to hear. */
+bool isDoubtful (const EditNote&) noexcept;
 /** The error states (error, readError, tooLong, longEvent, memoryLimit, refused). */
 bool isErrorState (TrackState);
 /** What an error state means and what to do about it: tooLong (cut away what is not used), longEvent (split the event;

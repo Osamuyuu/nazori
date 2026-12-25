@@ -138,6 +138,9 @@ extern "C" __declspec (dllimport) int __stdcall K32GetProcessMemoryInfo (void*, 
 extern "C" __declspec (dllimport) void* __stdcall GetCurrentProcess();
 extern "C" __declspec (dllimport) void* __stdcall GetCurrentThread();
 extern "C" __declspec (dllimport) int __stdcall QueryThreadCycleTime (void*, unsigned __int64*);
+#elif JUCE_MAC
+ #include <mach/mach.h>
+ #include <time.h>
 #endif
 
 /** This process's private memory in bytes ('do mem'); -1: unknown. */
@@ -152,6 +155,11 @@ static int64 privateBytes()
     c.cb = sizeof (c);
     if (K32GetProcessMemoryInfo (GetCurrentProcess(), &c, sizeof (c)) != 0)
         return (int64) c.privateUsage;
+   #elif JUCE_MAC
+    task_vm_info_data_t info {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info (mach_task_self(), TASK_VM_INFO, (task_info_t) &info, &count) == KERN_SUCCESS)
+        return (int64) info.phys_footprint;
    #endif
     return -1;
 }
@@ -164,6 +172,8 @@ static int64 threadCycles()
     unsigned __int64 c = 0;
     if (QueryThreadCycleTime (GetCurrentThread(), &c) != 0)
         return (int64) c;
+   #elif JUCE_MAC
+    return (int64) clock_gettime_nsec_np (CLOCK_THREAD_CPUTIME_ID);     // (ns: the callers count what they get per ms)
    #endif
     return 0;
 }

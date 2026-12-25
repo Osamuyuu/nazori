@@ -53,6 +53,10 @@ struct TrackView
     // content of a corrected event moved past its start / end and not played (seconds; the most of any event):
     // the row and the hint ask to extend the event
     float headLostSeconds = 0.0f, tailLostSeconds = 0.0f;
+    // events further from the reference (seconds, + = before it: the furthest) than 최대 이동 (reachSeconds) lets the
+    // correction move them: the row and the hint ask to move the event
+    int offRegions = 0;
+    float offBySeconds = 0.0f, reachSeconds = 0.25f;
     int uncoveredRegions = 0;           // events of a target with no reference under them (state: the others')
     // state longEvent: how many events are too long, and the length that would be corrected (whole minutes)
     int longRegions = 0, maxEventMinutes = 0;
@@ -281,6 +285,9 @@ struct EditNote
     // predecessor and the attack as speeds 0.25..4 (100 % = as recorded), 디테일 0..1
     double gainDb = 0.0, formantCents = 0.0, transitionIn = 1.0, attack = 1.0, detail = 0.0;
     std::vector<std::pair<double, double>> timeHandles;     // F6: (take time, output time) inside the note, sorted
+    // how much of the pitch correction the note got by the alignment's confidence there (0..1), and the cents it stays
+    // from the reference's pitch at full strength (EditorView.h isDoubtful)
+    double autoWeight = 1.0, autoLeftCents = 0.0;
     double levelDb = 0.0;                   // F9: the recording's level of the note against the event's loudest (<= 0)
     // (F6, owner decision 2026-12-23) the attack speeds the composition can meet on this note (the renderer's slope
     // limit and the rigid transient: proto reports/edit.md 11.3), from the model like the free room: NaN = not known
@@ -436,6 +443,7 @@ struct EditView
     bool pending = false;                   // the newest committed edits are still being rendered: the notes are those before
     float progress = 0.0f;                  // analysing, ghostsPending: 0..1
     float headLostSeconds = 0.0f, tailLostSeconds = 0.0f;   // content moved past the event's edges (7.8)
+    float offBySeconds = 0.0f, reachSeconds = 0.25f;        // as TrackView's, of this event
     juce::String message;                   // unavailable, or a reference without notes: why; analysing: what it waits for
     std::vector<EditNote> notes;            // sorted by u0, not overlapping
     std::vector<EditGhost> ghosts;          // sorted by u0
