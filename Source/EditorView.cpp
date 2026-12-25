@@ -1673,9 +1673,9 @@ juce::String MainView::statusText (int level) const
     juce::String refName;
     bool automatic = false;
     int targets = 0, done = 0, errors = 0, busy = 0, gatedTracks = 0, lostTracks = 0;
-    int longTracks = 0, memoryTracks = 0, refusedTracks = 0;
+    int longTracks = 0, memoryTracks = 0, refusedTracks = 0, gatedEvents = 0, doneEvents = 0;
     float progress = 0.0f;
-    bool readProblem = false, gatedEdits = false;
+    bool readProblem = false, gatedEdits = false, gatedMixed = false;
     TakeState gatedState = TakeState::ok;
     const TrackView* offTrack = nullptr;
     for (const auto& t : state.tracks)
@@ -1690,6 +1690,11 @@ juce::String MainView::statusText (int level) const
             continue;
         }
         ++targets;
+        if (t.state == TrackState::done)
+        {
+            gatedEvents += t.gatedRegions;
+            doneEvents += t.doneRegions;
+        }
         if (t.state == TrackState::done && t.gatedRegions > 0)
         {
             // the engine left this track's events (or some) unchanged: the first such state is named (with its
@@ -1699,6 +1704,8 @@ juce::String MainView::statusText (int level) const
                 gatedState = t.takeState;
                 gatedEdits = t.editedNotes > 0;
             }
+            else if (t.takeState != gatedState)
+                gatedMixed = true;
         }
         if (offTrack == nullptr && t.state == TrackState::done && isFarOff (t))
             offTrack = &t;
@@ -1760,10 +1767,22 @@ juce::String MainView::statusText (int level) const
             s << ko (u8" · 완료");
         if (gatedTracks > 0 && errors == 0 && ! readProblem)
         {
-            // which track it is shows in the list; here: what happened, and on how many tracks if not one
-            s << " · " << (gatedEdits ? (level >= 1 ? takeStateManualShortText (gatedState) : takeStateManualText (gatedState))
-                                      : (level >= 1 ? takeStateShortText (gatedState) : takeStateText (gatedState)));
-            if (gatedTracks > 1)
+            // which track it is shows in the list; here: what happened, and to how many events if not to all of them
+            const bool some = gatedEvents < doneEvents;
+            auto what = gatedEdits ? (level >= 1 ? takeStateManualShortText (gatedState) : takeStateManualText (gatedState))
+                                   : (level >= 1 ? takeStateShortText (gatedState) : takeStateText (gatedState));
+            if (some && level == 0)
+            {
+                if (gatedMixed)                                     // (one sentence for several reasons: each row and event says its own)
+                    what = ko (u8"원본 그대로 재생");
+                else if (what.startsWith (ko (u8"이벤트가 ")))      // "이벤트 4개 중 1개는 너무 짧음"
+                    what = what.substring (5);
+                what = ko (u8"이벤트 ") + juce::String (doneEvents) + ko (u8"개 중 ") + juce::String (gatedEvents) + ko (u8"개는 ") + what;
+            }
+            s << " · " << what;
+            if (some && level > 0)
+                s << " (" << gatedEvents << "/" << doneEvents << ")";
+            else if (! some && gatedTracks > 1)
                 s << ko (u8" (트랙 ") << gatedTracks << ko (u8"개)");
         }
         else if (offTrack != nullptr && errors == 0 && ! readProblem)

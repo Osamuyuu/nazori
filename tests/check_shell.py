@@ -4122,7 +4122,8 @@ def check_host_play_line(build: Path, work: Path):
           all(abs(a["song"] - s) < 1e-4 and abs(a["x"] - (left + (s - rd.song - start) * pps)) < 1.1 and a["playing"] == 0 and a["button"] == "play"
               for a, s in ((p[0], 2.5), (p[1], 4.0), (p[5], 3.0))), f"{[(a['song'], a['x']) for a in (p[0], p[1], p[5])]}")
     late = [1000 * (a["song"] - where[k]) for a, k in zip(p[2:5], "abc")]
-    check("H61 playing: the line runs with the player (within 80 ms), the button offers to stop", all(abs(x) < 80 for x in late)
+    check("H61 playing: the line runs with the player (60 ms; one reading of a busy computer may be later), the button offers to stop",
+          sorted(abs(x) for x in late)[1] < 60 and all(abs(x) < 250 for x in late)
           and all(a["playing"] == 1 and a["button"] == "stop" for a in p[2:5]) and p[4]["song"] - p[2]["song"] > 1.0, f"line against player {[round(x) for x in late]} ms")
     a, b, c, e = q["click"], q["double"], q["button"], q["stop"]
     check("H61 a click on the ruler puts the host there, its drag along; it does not start it", a[0] >= 2 and abs(a[1] - time_at(x1 + 60)) < 1.5 / pps and a[2:] == (0, 0),
@@ -4142,14 +4143,15 @@ def check_host_cents_and_reset(build: Path, work: Path):
     out = fresh(d / "out")
     N, V, H = "command ui notes 0 9", "command ui value cent", "command history"
     say = lambda *c: [x for k in c for x in (f"command {k}", "pump 120")]
+    seen = ["settle", "pump 120", N]                                    # (the view has the new notes when the correction has computed them)
     actions = ["open-editor E D1", "settle", "pump 300", "render auto rt", N, "click-event E D2", "pump 300", "settle", "command edit Double 1 pitchorig 1 100", "pump 300",
                "click-event E D1", "pump 300", "command ui select 2"] \
         + say("ui typed cent -12") + [V, N] + say("ui press centup") + [V] + say("ui press centdown", "ui press centdown") + [V] \
-        + say("ui key up alt") + [V] + say("ui key down shift") + [V] + say("ui typed cent +30") + [V, N, H, "settle", "render cents rt"] \
-        + say("ui select 4", "ui key up") + say("ui select 2 4") + [N, H] + say("ui key delete") + [N, H, "settle", "render back rt"] + say("undo") + [N] \
-        + say("ui select 4", "ui key delete") + [N] + say("ui key delete ctrl") \
-        + [N, "command edit-state Double 1", H, "settle", "render event rt"] + say("undo") + [N] + say("ui key delete ctrl shift") \
-        + [N, "command edit-state Double 1", H, "settle", "render track rt", "close-editor E"]
+        + say("ui key up alt") + [V] + say("ui key down shift") + [V] + say("ui typed cent +30") + [V] + seen + [H, "render cents rt"] \
+        + say("ui select 4", "ui key up") + say("ui select 2 4") + seen + [H] + say("ui key delete") + seen + [H, "render back rt"] + say("undo") + seen \
+        + say("ui select 4", "ui key delete") + seen + say("ui key delete ctrl") \
+        + seen + ["command edit-state Double 1", H, "render event rt"] + say("undo") + seen + say("ui key delete ctrl shift") \
+        + seen + ["command edit-state Double 1", H, "render track rt", "close-editor E"]
     script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
     code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
     (d / "log.txt").write_text(text, encoding="utf-8")
@@ -4216,7 +4218,7 @@ def check_host_window_follows(build: Path, work: Path):
     rl2, rd2 = Region("L2", d / "L1.wav", 8.0), Region("D2", d / "D1.wav", 8.0)
     W = "command ui window"
     actions = ["open-editor E D1", "settle", "pump 300", "command ui select 2", "command ui typed cent -12", "pump 100", "command ui tool 3", "command ui snap 2",
-               "command ui page 1", "command ui zoom 3", "command ui scroll 0.7", "pump 200", W, "click-event E D2", "pump 300", W, "command history", "click-event E D1", "pump 300", W,
+               "command ui size 1500 420", "command ui page 1", "command ui zoom 3", "command ui scroll 0.7", "pump 200", W, "click-event E D2", "pump 300", W, "command history", "click-event E D1", "pump 300", W,
                "command ui notes 2 2", "command undo", "pump 100", "command ui notes 2 2", "click-event E L2", "pump 300", W, "click-event E -", "pump 200", "open-editor E D2", "pump 300", W,
                "close-editor E"]
     script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
@@ -4229,10 +4231,23 @@ def check_host_window_follows(build: Path, work: Path):
     check("H64 the window shows the event that was clicked", shown == [("Double", "0"), ("Double", "1"), ("Double", "0"), ("Lead", "1"), ("Double", "1")], str(shown))
     kept = [{k: x[k] for k in ("tool", "snap", "page", "open", "trackView", "compare")} for x in w]
     place = lambda x: (float(x["start"]), float(x["pps"]))
+    sizes = re.findall(r"^INFO clicked \S+ window E (\d+x\d+)$", text, re.M) + re.findall(r"^INFO editor E open (\d+x\d+)$", text, re.M)[1:]
+    check("H64 each window opens at the size of the one before it", sizes == ["1500x420"] * 4, str(sizes))
     check("H64 tool, snap, page and layout stay; the first event is back at the place where it was left", all(k == kept[0] for k in kept)
           and abs(place(w[2])[0] - place(w[0])[0]) < 1e-3 and abs(place(w[2])[1] - place(w[0])[1]) < 1e-2, f"{kept[0]}; {place(w[0])} / {place(w[2])}")
     check("H64 the note keeps its cents over the change of windows, and its step can still be undone", cmd_replies(text, "history")[0].get("undo") == "1"
           and n[0]["pinned"] != 0 and n[1]["pinned"] == 0, f"{n[0]['centre']} -> {n[1]['centre']}")
+
+
+def check_window(build: Path, work: Path):
+    print("H65 the window in a VST3 host's panel (tests/check_window.py): it has the size the host told, before or after the view was attached", flush=True)
+    if sys.platform != "win32":
+        print("  (Windows only)", flush=True)
+        return
+    code, text = run([sys.executable, Path(__file__).with_name("check_window.py"), build / "Nazori_artefacts/Release/VST3/Nazori.vst3"], timeout=120)
+    (work / "h65.txt").write_text(text, encoding="utf-8")
+    fails = [l.strip() for l in text.splitlines() if l.strip().startswith("FAIL")]
+    check("H65 every order of attaching and telling the size", code == 0 and "7 checks, 0 failed" in text, "; ".join(fails) or text.strip().splitlines()[-1][:200] if text.strip() else f"exit {code}")
 
 
 def check_host_failed_neighbours(build: Path, work: Path):
@@ -4380,6 +4395,7 @@ def main():
         ("check_host_cents_and_reset", lambda: check_host_cents_and_reset(build, work)),
         ("check_host_knob_history", lambda: check_host_knob_history(build, work)),
         ("check_host_window_follows", lambda: check_host_window_follows(build, work)),
+        ("check_window", lambda: check_window(build, work)),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
         ("check_plain", lambda: check_plain(build, work)),

@@ -2000,7 +2000,8 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                 ed->setVisible (true);
                 doc.editors[a[1]] = std::move (ed);
             }
-            say ("INFO clicked " + a[2] + " window " + a[1]);
+            const auto shown = doc.editors.find (a[1]);
+            say ("INFO clicked " + a[2] + " window " + a[1] + (shown != doc.editors.end() ? " " + String (shown->second->getWidth()) + "x" + String (shown->second->getHeight()) : String()));
         }
         else if (k == "cursor")
         {

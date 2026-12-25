@@ -240,6 +240,7 @@ public:
     {
         bool any = false;                       // a window has closed: 'state' is how it was
         ui::WindowState state;
+        int width = 0, height = 0;              // its size
         std::map<const juce::ARARegionSequence*, const juce::ARAPlaybackRegion*> lastEventOfTrack;     // compared only
     };
     WindowMemory& getWindowMemory() noexcept { return windowMemory; }

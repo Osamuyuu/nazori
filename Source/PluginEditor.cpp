@@ -22,6 +22,10 @@ NazoriAudioProcessorEditor::NazoriAudioProcessorEditor (NazoriAudioProcessor& p)
     // Studio One embeds ARA editors and needs them resizable; any size at or above the minimum lays out
     setResizable (true, true);
     applyScale (scale);
+    // at the size of this document's last window: a host with a window per event (Studio One) shows the new one before it tells its size
+    if (doc != nullptr)
+        if (const auto& memory = doc->getWindowMemory(); memory.width > 0 && memory.height > 0)
+            setSize (juce::jmax (memory.width, juce::roundToInt ((float) ui::kMinWidth * scale)), juce::jmax (memory.height, juce::roundToInt ((float) ui::kMinHeight * scale)));
     startTimerHz (15);
 }
 
@@ -37,6 +41,8 @@ NazoriAudioProcessorEditor::~NazoriAudioProcessorEditor()
         {
             doc->rememberWindow (mainView->getWindowState());
             doc->getWindowMemory().lastEventOfTrack = lastEventOfTrack;
+            doc->getWindowMemory().width = getWidth();
+            doc->getWindowMemory().height = getHeight();
         }
         // this window showed the editor's event (another open window keeps its own): a window that opens at once goes on with
         // it, else the controller lets it go
@@ -140,6 +146,19 @@ void NazoriAudioProcessorEditor::applyScale (float s)
         c->setTransform (juce::AffineTransform::scale (scale));
     setSize (juce::roundToInt ((float) ui::kDefaultWidth * scale), juce::roundToInt ((float) ui::kDefaultHeight * scale));
     resized();
+}
+
+void NazoriAudioProcessorEditor::parentHierarchyChanged()
+{
+    // A host may give the new size before it attaches the view (Studio One does, at the first change of event after its start). The
+    // format's wrapper then lays this editor out at that size, but makes its native window at the size from before it, and hears of no
+    // other size again: part of the panel stays black. The window takes the size of what it holds as soon as it exists.
+    auto* holder = getParentComponent();
+    if (holder == nullptr || holder != getTopLevelComponent() || ! holder->isOnDesktop() || dynamic_cast<juce::TopLevelWindow*> (holder) != nullptr)
+        return;
+    const auto area = holder->getLocalArea (this, getLocalBounds());
+    if (area.getPosition().isOrigin() && (area.getWidth() != holder->getWidth() || area.getHeight() != holder->getHeight()))
+        holder->setSize (area.getWidth(), area.getHeight());
 }
 
 void NazoriAudioProcessorEditor::resized()

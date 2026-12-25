@@ -29,6 +29,7 @@ public:
 
     void mouseDown (const juce::MouseEvent&) override { clicked = true; }      // (of every part: the constructor)
     void resized() override;
+    void parentHierarchyChanged() override;
     void paint (juce::Graphics&) override;
     void applyScale (float scale);
 
