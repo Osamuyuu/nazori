@@ -857,7 +857,7 @@ private:
     ViewState state;
     /** This tool is in the 더 보기 menu now, not on the row. */
     bool isInMenu (int tool) const noexcept;
-    bool compact = false, simple = false, inspectorShown = true, inspectorNow = true;
+    bool compact = false, simple = false, pitchBoxFits = false, inspectorShown = true, inspectorNow = true;
     bool hasState = false;              // the model's state came (its features are known)
     // what the toolbar had no room for: in the 더 보기 menu (the P2 tools, the scale, 음정 맞춤, the view switch)
     bool menuTools = false, menuScale = false, menuMacro = false, menuTrack = false;

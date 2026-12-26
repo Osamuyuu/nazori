@@ -5553,7 +5553,7 @@ void PitchBox::refresh()
     cents.setEditable (false, usable, false);
     cents.setWantsKeyboardFocus (false);        // (setEditable asks for it) typing opens an editor that takes it itself
     for (auto id : { juce::Label::textColourId, juce::Label::textWhenEditingColourId })
-        cents.setColour (id, usable ? p.text : faded (p.text));
+        cents.setColour (id, p.text);           // (the field draws it weaker while it is off)
 }
 
 int PitchBox::getIdealWidth() const
@@ -6662,7 +6662,12 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     canvas.summary = [this] { return isInspectorShown() ? juce::String() : inspector.summary(); };
     canvas.onModalEscape = [this] { closeOverlays(); };
     canvas.onResetEdits = [this] (bool track) { inspector.resetEdits (track); };
-    inspector.onRefreshed = [this] { pitchBox.refresh(); };
+    inspector.onRefreshed = [this]
+    {
+        pitchBox.refresh();
+        if (simple)
+            pitchBox.setVisible (pitchBoxFits && inspector.hasSelection());
+    };
     trackAdapter.onRefused = [this] { canvas.commitAnswered (EditAnswer::refused); };
 
     // the panels over the editor (modal: the shade under them takes every other click)
@@ -7261,7 +7266,7 @@ void NoteEditorPanel::resized()
         menuMacro = fMacro;
         menuTrack = fTrack;
         left.push_back ({ &toolMoreButton, simpleMoreWidth(), 8, false });
-        // (which event of the track, and the zoom: where the row has room for them)
+        // (which event of the track, the zoom, and the chosen note's name and cents: where the row has room for them)
         const auto* e = state.edit.get();
         const bool several = e != nullptr && e->eventCount > 1;
         for (auto* c : std::initializer_list<juce::Component*> { &prevButton, &eventLabel, &nextButton })
@@ -7274,7 +7279,12 @@ void NoteEditorPanel::resized()
             left.push_back ({ &eventLabel, eventW, 2, false });
             left.push_back ({ &nextButton, rowH, 2, false });
         }
+        const int boxW = pitchBox.getIdealWidth();
+        pitchBoxFits = total (left, false) + total (right, false) + boxW + 40 <= r.getWidth();
+        if (pitchBoxFits)
+            left.push_back ({ &pitchBox, boxW, 20, false });
         placeRow (r.removeFromTop (rowH), left, right);
+        pitchBox.setVisible (pitchBoxFits && inspector.hasSelection());         // (nothing to say without a chosen note)
     }
     else if (compact)
     {
