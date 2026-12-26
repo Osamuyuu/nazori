@@ -422,6 +422,22 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_", dir=far(tempfile.gettempd
     if not os.path.isdir(share):
         print("[ -- ] network folder: not tried, this machine's own share cannot be opened")
 
+    # xcopy passes over files whose path has 260 characters or more: the path of the folder Nazori.vst3 may have 224 at most
+    for length, fits in ((224, True), (225, False), (240, False)):
+        for kind, what in SCRIPTS:
+            folder, goal = os.path.join(work, "long"), length - len("\\Nazori.vst3")
+            while goal - len(folder) > 60:
+                folder += "\\" + "p" * 40
+            folder += "\\" + "p" * (goal - len(folder) - 1)
+            result = in_folder(folder, kind, work)
+            if fits or kind == 1:
+                wrong = judge(folder, kind, result)
+                check(f"{what}, the path of the new Nazori.vst3 has {length} characters: asks and does its work", not wrong, tell(wrong, result[1]))
+            else:
+                starts, said, err, given, after = result
+                check(f"{what}, the path of the new Nazori.vst3 has {length} characters: too long to copy from, says so before anything is touched",
+                      "[FAIL]" in said and "too long" in said and ADVICE in said and given is None and after == old_state and not err, plain(last(said)))
+
 # Guards: how rights are asked for cannot be tested here (it takes a real Windows prompt), so these lines may only
 # change together with a test by hand.
 RELAUNCH = ("powershell -NoProfile -Command \"try { Start-Process -FilePath $env:NAZORI_SELF -ArgumentList '/elevated' -Verb RunAs -Wait"
