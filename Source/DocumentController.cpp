@@ -3364,7 +3364,9 @@ NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (Nazor
     spec.targetKey = takeKey (contentT, spec.a, spec.b, F);     // (as with a reference: the analysis of the take is shared)
     spec.referenceKey = 0;
     Hash64 h;
-    h.add (std::string ("manual")).add (spec.targetKey).add (spec.start).add (spec.params);
+    // (where the event lies in the song is in it, as for one with a reference: its render's copies for other playback rates and
+    // its curves have their place there)
+    h.add (std::string ("manual")).add (spec.targetKey).add (spec.start).add (spec.songA).add (spec.params);
     spec.baseHash = h.get();
     spec.hash = editedHash (spec.baseHash, spec.editsHash);
     Hash64 pl;
