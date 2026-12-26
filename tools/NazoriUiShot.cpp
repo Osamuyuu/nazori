@@ -6543,6 +6543,19 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
     }
     applySize (kDefaultWidth, kDefaultHeight, 1.0f);
 
+    // ---------------------------------------------------------------- a short event in a wide window
+    {
+        fresh (false);
+        model.state.curves = makeCurves (8.0);              // (800 points; sung 80 % of the time)
+        applySize (1902, 402, 1.0f);
+        refresh();
+        (void) snapshot (frame);
+        const int columns = view.curveView.getWidth() - 20, shaded = view.curveView.lastShadedColumns;
+        check ("the timing strip of a short event is shaded without gaps in a wide window", columns > 1200 && shaded > columns * 3 / 4,
+               String (shaded) + " of " + String (columns) + " columns, 800 points");
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    }
+
     // ---------------------------------------------------------------- the hint bar
     {
         fresh (true);

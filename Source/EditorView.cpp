@@ -1502,13 +1502,16 @@ void CurveView::paint (juce::Graphics& g)
     if (! cv.confidence.empty())
     {
         std::vector<float> colConf ((size_t) columns, 0.0f);
+        auto columnOf = [&] (size_t k) { return juce::jlimit (0, columns, (int) (xOf (cv.start + (double) k * cv.step) * (float) columns)); };
         for (size_t k = 0; k < cv.confidence.size(); ++k)
         {
             const float v = cv.confidence[k];
             if (! (v > 0.0f))
                 continue;
-            const int c = juce::jlimit (0, columns - 1, (int) (xOf (cv.start + (double) k * cv.step) * (float) columns));
-            colConf[(size_t) c] = juce::jmax (colConf[(size_t) c], juce::jmin (1.0f, v));
+            // a point reaches to the next one (a short event in a wide window has fewer points than columns: no stripes)
+            const int c = juce::jmin (columns - 1, columnOf (k)), end = juce::jmin (columns, juce::jmax (c + 1, columnOf (k + 1)));
+            for (int i = c; i < end; ++i)
+                colConf[(size_t) i] = juce::jmax (colConf[(size_t) i], juce::jmin (1.0f, v));
         }
         // runs of columns with the same shade (quantised to 16 steps) are filled as one rectangle
         int c0 = 0;
