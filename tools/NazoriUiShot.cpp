@@ -6279,6 +6279,13 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
             s.mouseDoubleClick (mk (s, at, at, 2, false));
             refresh();
             if (now() != 1.0) wrong.add ("double click " + String (now(), 3));
+            for (auto mode : { ViewMode::full, ViewMode::simple })          // (a click on the number opens it, in both views)
+            {
+                theme->setView (mode);
+                settle();
+                if (! valueLabel (*k.knob).isEditableOnSingleClick())
+                    wrong.add ("a click on the number does not open it");
+            }
             for (const auto& [typed, value] : { std::pair<const char*, double> { "37", 0.37 }, { "62 %", 0.62 }, { " 8,0 ", 0.08 }, { "abc", 0.08 }, { "", 0.08 }, { "250", 1.0 }, { "-3", 0.0 }, { "45", 0.45 } })
             {
                 s.showTextBox();
