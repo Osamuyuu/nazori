@@ -1815,7 +1815,7 @@ std::vector<OctaveStretch> foldStretches (const std::vector<double>& change, con
 {
     std::vector<OctaveStretch> out;
     const size_t n = change.size();
-    auto octaves = [&] (size_t k) { return std::floor (change[k] / 1200.0 + 0.5); };
+    auto octaves = [&] (size_t k) { return std::isfinite (change[k]) ? std::floor (change[k] / 1200.0 + 0.5) : 0.0; };
     for (size_t a = 0, b = 0; a < n; a = b)
     {
         const double oct = octaves (a);

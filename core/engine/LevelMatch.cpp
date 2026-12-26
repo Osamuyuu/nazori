@@ -437,7 +437,8 @@ namespace
 const std::vector<double>* levelOf (const Plan& plan) noexcept
 {
     const std::vector<double>& level = plan.layers != nullptr ? plan.layers->level : plan.gainLin;
-    return level.empty() || level.size() != plan.outTime.size() ? nullptr : &level;
+    const size_t n = plan.outTime.size();
+    return n == 0 || level.size() != n || plan.gainLin.size() != n ? nullptr : &level;
 }
 
 bool findLevelLimits (const std::vector<std::vector<double>>& y, int64_t outStart, int64_t takeSamples, double sr, const Plan& plan,
