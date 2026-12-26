@@ -6609,6 +6609,31 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
         const int columns = view.curveView.getWidth() - 20, shaded = view.curveView.lastShadedColumns;
         check ("the timing strip of a short event is shaded without gaps in a wide window", columns > 1200 && shaded > columns * 3 / 4,
                String (shaded) + " of " + String (columns) + " columns, 800 points");
+
+        // ... and the note editor's strip, the event fitted and zoomed in
+        fresh (true);
+        applySize (1600, 1000, 1.0f);
+        refresh();
+        canvas.fitEvent();
+        settle();
+        int looked = 0, gaps = 0;
+        for (int zoomed = 0; zoomed < 2; ++zoomed)
+        {
+            if (zoomed != 0)
+                canvas.zoomTime (4.0, canvas.plotArea().getCentreX());
+            settle();
+            const auto im = snapshot (frame);
+            const auto strip = frame.getLocalArea (&canvas, canvas.stripArea().toNearestInt());
+            const int left = frame.getLocalPoint (&canvas, Point<int>()).x;
+            for (const auto& n : model.state.edit->notes)
+                for (int x = jmax (strip.getX() + 4, left + (int) canvas.xForTime (n.u0) + 4); x < jmin (strip.getRight() - 4, left + (int) canvas.xForTime (n.u1) - 4); ++x)
+                {
+                    ++looked;
+                    gaps += im.getPixelAt (x, strip.getY() + 4) == pal().well ? 1 : 0;
+                }
+        }
+        check ("the note editor's timing strip is shaded without gaps, too, fitted and zoomed in", looked > 1500 && gaps == 0,
+               String (gaps) + " gaps in " + String (looked) + " columns");
         applySize (kDefaultWidth, kDefaultHeight, 1.0f);
     }
 

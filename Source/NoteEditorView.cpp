@@ -4125,15 +4125,17 @@ void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip
     if (! cv.confidence.empty() && cv.step > 0.0)
     {
         std::vector<float> conf ((size_t) columns, 0.0f);
+        auto columnOf = [&] (size_t k) { return (int) std::floor (juce::jlimit (-2.0f, strip.getWidth() + 2.0f, xForTime (cv.start + (double) k * cv.step) - strip.getX())); };
         const auto range = points (cv.confidence);
         for (size_t k = range.first; k < range.second; ++k)
         {
             const float v = cv.confidence[k];
             if (! (v > 0.0f))
                 continue;
-            const int c = (int) std::floor (xForTime (cv.start + (double) k * cv.step) - strip.getX());
-            if (c >= 0 && c < columns)
-                conf[(size_t) c] = juce::jmax (conf[(size_t) c], juce::jmin (1.0f, v));
+            // (a point reaches to the next one: zoomed in there are fewer points than columns)
+            const int c = columnOf (k), end = juce::jmin (columns, juce::jmax (c + 1, columnOf (k + 1)));
+            for (int i = juce::jmax (0, c); i < end; ++i)
+                conf[(size_t) i] = juce::jmax (conf[(size_t) i], juce::jmin (1.0f, v));
         }
         int c0 = 0;
         while (c0 < columns)
