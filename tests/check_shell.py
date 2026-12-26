@@ -158,6 +158,13 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H72 a phrase the reference hardly sings under stays as sung, and says so
         H73 음정 맞춤 on the whole reference track: the target follows
         H74 a hum inside the consonants is not drawn as a pitch
+      1.1.2 (each failed on 1.1.1):
+        H75 an edited event without a reference (the reference's own events), moved: its own sound at its new place
+        H76 the chosen reference track keeps its role while its events are deleted, replaced, moved, copied, brought back
+        H77 a track keeps its key when an event comes from another track or song, and through undo
+        H78 nothing is made against silence while the reference's audio is read again
+        H79 the track view of 300 events: no view is made again while nothing changes
+        H80 undo passes over the steps of deleted events; they can be undone when the events are back
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
@@ -4755,6 +4762,226 @@ def check_host_follow_patches(build: Path, work: Path):
     check("H69 every target's new sound was published (edit of the reference -> patches, plug-in measured)", all(x >= 0 for x in lat), "ms: " + ", ".join(f"{x:.0f}" for x in lat))
 
 
+def check_host_moved_alone(build: Path, work: Path):
+    print("H75 NazoriAraHost: an edited event that plays without a reference, moved in the song: its own sound at its new place", flush=True)
+    d = work / "h75"
+    d.mkdir(exist_ok=True)
+    for name, F, S, other in (("44.1 kHz recordings in a 48 kHz song", 44100, 48000, 96000), ("48 kHz recordings in a 48 kHz song", 48000, 48000, 44100)):
+        q = d / str(F)
+        q.mkdir(exist_ok=True)
+        write_sung_pair(q / "L1.wav", q / "D1.wav", F, 4.0, 751, 1, 45.0, 0.06)
+        regs = {k: Region(k, q / f, at) for k, f, at in (("L1", "L1.wav", 1.0), ("D1", "D1.wav", 1.0), ("E1", "D1.wav", 12.0))}     # (no reference under E1)
+        out = fresh(d / f"out{F}")
+        actions = ["settle", "command select Lead 0", "settle", "command edit Lead 0 gain 2 -9", "wait-consolidated e1 Lead 0 60000", "command select Double 1", "settle",
+                   "command edit Double 1 gain 2 -9", "wait-consolidated e2 Double 1 60000", "command select none", "settle", "render a offline", "render art rt", f"render-rate ax offline {other}",
+                   "shift 2.0 L1 D1 E1", "settle", "render b offline", "render brt rt", f"render-rate bx offline {other}",
+                   "shift -2.5 L1 D1 E1", "settle", "render c offline", "render crt rt", f"render-rate cx offline {other}"]
+        script_spec(d / f"spec{F}.txt", out, [("Lead", 0, "-", [regs["L1"]]), ("Double", 1, "-", [regs["D1"], regs["E1"]])], actions, rate=S)
+        code, text, r = run_host(build, d / f"spec{F}.txt", env=HOOKS)
+        (d / f"log{F}.txt").write_text(text, encoding="utf-8")
+        dn = edit_done(text)
+        if not check(f"H75 host ran the script ({name})", code == 0 and r.get("ok") == "1" and all(dn.get(k, {}).get("ok") == "1" for k in ("e1", "e2")),
+                     f"exit {code}: {text[-300:] if code else ''}"):
+            continue
+        for k, what in (("L1", "the reference's event"), ("E1", "a target's event with no reference under it")):
+            was = {x: read_out(out, k, "a" + x) for x in ("", "rt", "x")}
+            off = {p + x: rel_diff(read_out(out, k, p + x), was[x]) for p in "bc" for x in was}
+            check(f"H75 {name}: {what}, edited, then moved by +2.0 and by -2.5 s: what it played before, in a bounce, in playback and in an export at {other} Hz",
+                  float(np.max(np.abs(was[""]))) > 0.05 and all(v < 1e-5 for v in off.values()), f"off by {({p: f'{v:.1e}' for p, v in off.items()})} of the peak")
+
+
+def check_host_reference_kept(build: Path, work: Path):
+    print("H76 NazoriAraHost: the chosen reference track while its events are deleted, replaced, moved and copied; the host's undo; the song opened again", flush=True)
+    d = work / "h76"
+    d.mkdir(exist_ok=True)
+    for i, k in enumerate(("L1", "D1", "H1")):
+        write_noise(d / f"{k}.wav", 48000, 3.0, 1, 760 + i)
+    tracks = [("Double", 0, "-", [Region("D1", d / "D1.wav", 1.0)]), ("Lead", 1, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Harm", 2, "-", [Region("H1", d / "H1.wav", 1.0)]),
+              ("Spare", 3, "-", [])]
+    new = lambda k, track, at=1.0: f"add {k} {(d / 'L1.wav').as_posix()} {track} {at} 0 3.0"
+    song = (d / "other_song.bin").as_posix()
+    # (name, what is done after Lead was chosen, the reference at each 'state' of it; None: no track)
+    cases = [
+        ("its event deleted, a new one put there", ["remove L1", "state 1", new("L2", "Lead"), "state 2"], [None, "Lead"]),
+        ("the new one put there first", [new("L2", "Lead", 5.0), "remove L1", "state 1"], ["Lead"]),
+        ("both in one step of the host", ["begin-edit", "remove L1", new("L2", "Lead"), "end-edit", "state 1"], ["Lead"]),
+        ("its event deleted, the host's undo", ["remove L1 history", "state 1", "undelete L1", "state 2"], [None, "Lead"]),
+        ("another track chosen while it was deleted, the host's undo", ["remove L1 history", "command role Harm reference", "undelete L1", "state 1"], ["Harm"]),
+        ("a target's event put beside its own", ["move H1 Lead", "state 1"], ["Lead"]),
+        ("a target's event put on it once it is empty", ["remove L1", "move H1 Lead", "state 1"], ["Lead"]),
+        ("its event moved onto a target's track, the host's undo", ["move L1 Double", "state 1", "move L1 Lead", "state 2"], [None, "Lead"]),
+        ("its event moved to an empty track, the host's undo", ["move L1 Spare", "state 1", "move L1 Lead", "state 2"], ["Spare", "Lead"]),
+        ("its event moved to an empty track, a new one put there", ["move L1 Spare", new("L2", "Lead"), "state 1"], ["Spare"]),
+        ("two of its three events moved to an empty track", [new("L2", "Lead", 5.0), new("L3", "Lead", 9.0), "move-together Spare L1 L2", "state 1"], ["Lead"]),
+        ("two of its three events moved onto a target's track", [new("L2", "Lead", 5.0), new("L3", "Lead", 9.0), "move-together Harm L1 L2", "state 1"], ["Lead"]),
+        ("every event dragged one track down", ["begin-edit", "move H1 Spare", "move L1 Harm", "move D1 Lead", "end-edit", "state 1"], ["Harm"]),
+        ("the track duplicated, then its own event replaced", ["duplicate-track Lead Spare", "state 1", "remove L1", "state 2", new("L2", "Lead"), "state 3"], ["Lead", None, "Lead"]),
+        ("its event copied to another track (shared), then replaced", ["add-shared C1 L1 Spare 9.0", "state 1", "remove L1", "state 2", new("L2", "Lead"), "state 3"], ["Lead", None, "Lead"]),
+        ("a shared copy of an event whose track was chosen as a target later put beside its own, stored, opened again",
+         ["command role Harm target", "add-shared C1 H1 Lead 9.0", "state 1", "reload r placed", "settle", "state 2"], ["Lead", "Lead"]),
+        ("the host keeps no empty track", ["remove L1", "remove-track Lead", "add-track Lead 1", new("L2", "Lead"), "state 1"], ["Lead"]),
+        ("... and another one was chosen meanwhile", ["remove L1", "remove-track Lead", "command role Harm reference", "add-track Lead 1", new("L2", "Lead"), "state 1"], ["Harm"]),
+        ("replaced, stored, opened again", ["remove L1 destroy", new("L2", "Lead"), "settle", "store s1", "reload r placed", "settle", "state 1", "store s2", "pump 300", "notified n"], ["Lead"]),
+    ]
+    chosen = ["command role Lead reference", "state 0"]
+    # nothing was chosen here, the top track is the reference; events of a song in which Lead was
+    automatic = [
+        (f"an event that was a {what} in another song pasted onto {where}", ["store s", new("P1", track, 9.0), f"paste-archive {song} 4711 {k}=P1", "state 1"], ["Double"])
+        for k, what in (("H1", "target"), ("L1", "reference")) for where, track in (("an empty track", "Spare"), ("a target's track", "Harm"))]
+    script_spec(d / "spec_song.txt", fresh(d / "out_song"), tracks, chosen + [f"store s {song}"])
+    code, text, _ = run_host(build, d / "spec_song.txt", env=HOOKS)
+    check("H76 another song stored", code == 0 and Path(song).exists(), f"exit {code}")
+    for i, (name, actions, expected) in enumerate(cases + automatic):
+        own = actions in [c[1] for c in cases]
+        script_spec(d / f"spec{i}.txt", fresh(d / f"out{i}"), tracks, (chosen if own else ["state 0"]) + actions)
+        code, text, r = run_host(build, d / f"spec{i}.txt", env=HOOKS)
+        (d / f"log{i}.txt").write_text(text, encoding="utf-8")
+        st = {k: parse_state(v).get("tracks", {}) for k, v in parse_lines(text, "STATE").items()}
+        got = [[t for t, v in st.get(str(k), {}).items() if v[0] == "reference"] for k in range(len(expected) + 1)]
+        want = [["Lead" if own else "Double"]] + [[x] if x else [] for x in expected]
+        check(f"H76 {name}: the reference is " + ", then ".join(x or "none" for x in expected), code == 0 and r.get("ok") == "1" and got == want, f"exit {code}: {got}")
+        if "s2" in parse_lines(text, "STORE"):
+            h = {k: parse_kv(v) for k, v in parse_lines(text, "STORE").items()}
+            told = parse_lines(text, "NOTIFIED").get("n", "")
+            check("H76 ... the identical archive, the host told of no change", h["s1"].get("hash") == h["s2"].get("hash") and "modifications=0,modification_data=0" in told,
+                  f"{h['s1'].get('hash')} / {h['s2'].get('hash')}, {told}")
+    # heard: the targets are corrected to the new event as they were to the old one
+    q = d / "sung"
+    q.mkdir(exist_ok=True)
+    write_sung_pair(q / "L1.wav", q / "D1.wav", 48000, 4.0, 761, 1, 45.0, 0.06)
+    rl, rd = Region("L1", q / "L1.wav", 1.0), Region("D1", q / "D1.wav", 1.0)
+    out = fresh(q / "out")
+    script_spec(q / "spec.txt", out, [("Double", 0, "-", [rd]), ("Lead", 1, "-", [rl])],
+                ["command role Lead reference", "settle", "render a offline", "remove L1", "settle", "render gone offline", f"add L2 {rl.file.as_posix()} Lead 1.0 0 4.0", "settle", "render b offline", "render brt rt"])
+    code, text, r = run_host(build, q / "spec.txt", env=HOOKS)
+    (q / "log.txt").write_text(text, encoding="utf-8")
+    get = lambda p: read_out(out, "D1", p)
+    orig = expected_same_rate(rd, sf.read(str(rd.file), dtype="float32", always_2d=True)[0], 48000)
+    check("H76 the reference's only event replaced by another of the same take: the target's correction again, bit for bit (between them its recording plays)",
+          code == 0 and [differing(get(p), get("a")) for p in ("b", "brt")] == ["identical"] * 2 and differing(get("gone"), orig) == "identical" and differing(get("a"), orig) != "identical",
+          f"exit {code}: {[differing(get(p), get('a')) for p in ('b', 'brt')]}, without it {differing(get('gone'), orig)}")
+
+
+def check_host_track_key_kept(build: Path, work: Path):
+    print("H77 NazoriAraHost: a track keeps its key when an event comes from another track or another song, and through undo", flush=True)
+    d = work / "h77"
+    d.mkdir(exist_ok=True)
+    write_sung_pair(d / "L1.wav", d / "D1.wav", 48000, 4.0, 771, 1, 45.0, 0.06)
+    write_sung_pair(d / "unused.wav", d / "H1.wav", 48000, 4.0, 771, 1, 30.0, 0.03)
+    tracks = [("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Double", 1, "-", [Region("D1", d / "D1.wav", 1.0)]), ("Harm", 2, "-", [Region("H1", d / "H1.wav", 1.0)]),
+              ("Spare", 3, "-", [])]
+    song = (d / "other_song.bin").as_posix()
+    harm = ["command scale Harm 0", "command scale Harm 1"]
+    note = ["command edit-state Harm 1"]
+    move = ["shift 8 D1", "move D1 Harm", "settle"]
+    add = lambda t: f"add P1 {(d / 'D1.wav').as_posix()} {t} 9.0 0 4.0"
+
+    def go(label, actions):
+        script_spec(d / f"spec_{label}.txt", fresh(d / f"out_{label}"), tracks, ["settle"] + actions)
+        code, text, r = run_host(build, d / f"spec_{label}.txt", env=HOOKS)
+        (d / f"log_{label}.txt").write_text(text, encoding="utf-8")
+        check(f"H77 host ran the script ({label})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}")
+        return [(x.get("type"), x.get("key")) for x in cmd_replies(text, "scale ")], [x.get("source_notes") for x in cmd_replies(text, "edit-state Harm")], text
+
+    keys, notes, _ = go("undo_note", ["command scale-set Harm 0 1 2", "command select Double 0", "settle", "command edit Double 0 gain 2 -6", "settle"] + move + harm + note
+                        + ["command undo", "settle"] + harm + note + ["command redo", "settle"] + harm + note)
+    check("H77 a note changed, its event moved to a track with a key, undo and redo: the note's change goes and comes back, the key stays on both events",
+          keys == [("1", "2")] * 6 and notes == ["1", "0", "1"], f"{keys}, edited notes {notes}")
+    keys, _, _ = go("undo_key", ["command scale-set Harm 0 1 2", "command scale-set Double 0 2 9"] + move + harm + ["command undo", "settle"] + harm + ["command redo", "settle"] + harm)
+    check("H77 an event of a track whose key was set later moved onto one with a key: that track's key stays, also when the other key is undone and redone",
+          keys == [("1", "2")] * 6, f"{keys}")
+    keys, _, _ = go("undo_key_here", ["command scale-set Double 0 1 5", "command scale-set Double 0 1 7", "command undo", "settle", "command scale Double 0", "command undo", "settle", "command scale Double 0",
+                                      "command redo", "command redo", "settle", "command scale Double 0"])
+    check("H77 two keys of a track undone and redone in order", [k if k[0] != "0" else ("0", "-") for k in keys] == [("1", "5"), ("0", "-"), ("1", "7")], f"{keys}")
+    go("song", ["command scale-set Double 0 1 5", "command scale-set Double 0 1 6", "command scale-set Double 0 1 7", f"store s {song}"])
+    keys, _, _ = go("paste", ["command scale-set Harm 0 1 2", "command role Lead reference", add("Harm"), f"paste-archive {song} 0 D1=P1", "settle"] + harm)
+    check("H77 an event of another song (its key set later there) pasted onto a track with a key: the track's key stays, on both events", keys == [("1", "2")] * 2, f"{keys}")
+    keys, _, _ = go("paste_alone", ["command role Lead reference", add("Spare"), f"paste-archive {song} 0 D1=P1", "settle", "command scale Spare 0"])
+    check("H77 ... onto a track of its own: it keeps the key it had", keys == [("1", "7")], f"{keys}")
+
+
+def check_host_reference_read_again(build: Path, work: Path):
+    print("H78 NazoriAraHost: the reference's audio is being read again while the note editor asks for a target: nothing is made against silence", flush=True)
+    d = work / "h78"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    back = ["access L1 0", "deactivate L1 1", "pump 100", "deactivate L1 0", "pump 100"]                 # the event is back, its audio not yet
+    runs = {"select": ["settle", "render a offline"] + back + ["command select Double 0", "pump 600", "access L1 1", "settle", "state s", "render b offline", "render brt rt"],
+            "edit": ["settle", "command select Double 0", "settle", "command edit Double 0 gain 2 -6", "wait-consolidated c Double 0 60000", "render a offline", "command undo", "settle",
+                     "command edit Double 0 gain 2 -6", "wait-edit e Double 0 20000"] + back + ["pump 2500", "access L1 1", "settle", "wait-consolidated f Double 0 60000", "state s",
+                                                                                               "render b offline", "render brt rt"]}
+    for name, actions in runs.items():
+        out = fresh(d / f"out_{name}")
+        script_spec(d / f"spec_{name}.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])], actions)
+        code, text, r = run_host(build, d / f"spec_{name}.txt", env=HOOKS)
+        (d / f"log_{name}.txt").write_text(text, encoding="utf-8")
+        if not check(f"H78 host ran the script ({name})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}"):
+            continue
+        takes = re.search(r" takes=(\S+)", parse_lines(text, "STATE").get("s", ""))
+        same = [differing(read_out(out, "D1", p), read_out(out, "D1", "a")) for p in ("b", "brt")]
+        check("H78 " + ("the event shown in the note editor" if name == "select" else "the full correction after an edit due") + " while the reference is back but not read yet: afterwards the target is corrected "
+              "as before, bit for bit", same == ["identical"] * 2 and differing(read_out(out, "D1", "a"), expected_same_rate(rd, tgt, 48000)) != "identical", f"{same}, {takes.group(1) if takes else '-'}")
+
+
+def check_host_many_events(build: Path, work: Path):
+    print("H79 NazoriAraHost: the track view of a track with 300 events: nothing is made again while nothing changes", flush=True)
+    d = work / "h79"
+    d.mkdir(exist_ok=True)
+    n, each = 300, 0.5
+    write_sung_pair(d / "L1.wav", d / "D0.wav", 16000, n * each, 791, 1, 45.0, 0.06)
+    dbl = [Region("D0", d / "D0.wav", 0.0, 0.0, each)] + [Region(f"D{i}", d / "D0.wav", each * i, each * i, each, share_of="D0") for i in range(1, n)]
+    look = "command trackview-data Double 3"
+    script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [Region("L1", d / "L1.wav", 0.0)]), ("Double", 1, "-", dbl)],
+                ["settle", "command select Double 3", "command trackview on", "settle", look, look, "time t0"] + [look] * 10 + ["time t1", "command edit Double 3 gain 0 -3", "wait-consolidated c Double 3 60000",
+                 "settle", look, look, "remove D7", "settle", look, look], rate=16000)
+    code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    v = cmd_replies(text, "trackview-data")
+    if not check("H79 host ran the script", code == 0 and r.get("ok") == "1" and len(v) == 16 and [x.get("events") for x in v] == [str(n)] * 14 + [str(n - 1)] * 2,
+                 f"exit {code}: {[x.get('events') for x in v]}: {text[-300:] if code else ''}"):
+        return
+    ms = [float(parse_kv(x)["ms"]) for x in parse_lines(text, "TIME").values()]
+    check("H79 looked at again with nothing changed, after an edit, after a deletion: every event's view is the one it had", all(x.get("built") == "0" for x in v[1:12] + v[13:14] + v[15:16]),
+          f"made: {[x.get('built') for x in v]}")
+    print(f"     {(ms[1] - ms[0]) / 10:.1f} ms per look at {n} events", flush=True)
+
+
+def check_host_undo_gone(build: Path, work: Path):
+    print("H80 NazoriAraHost: undo of edits whose events were deleted: the next older step that is still in the song; back when the host brings them back", flush=True)
+    d = work / "h80"
+    d.mkdir(exist_ok=True)
+    write_sung_pair(d / "L1.wav", d / "D1.wav", 48000, 4.0, 801, 1, 45.0, 0.06)
+    write_sung_pair(d / "unused.wav", d / "H1.wav", 48000, 4.0, 801, 1, 30.0, 0.03)
+    regs = [Region("D1", d / "D1.wav", 1.0), Region("D2", d / "D1.wav", 6.0)]
+    tracks = [("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Double", 1, "-", regs), ("Harm", 2, "-", [Region("H1", d / "H1.wav", 1.0)])]
+    edits = ["settle", "command select Harm 0", "settle", "command edit Harm 0 gain 1 -6", "command select Double 0", "settle", "command edit Double 0 gain 1 -6", "settle"]
+
+    def go(label, actions):
+        script_spec(d / f"spec_{label}.txt", fresh(d / f"out_{label}"), tracks, actions)
+        code, text, r = run_host(build, d / f"spec_{label}.txt", env=HOOKS)
+        (d / f"log_{label}.txt").write_text(text, encoding="utf-8")
+        check(f"H80 host ran the script ({label})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}")
+        steps = [m.groups() for m in re.finditer(r"^CMD (?:undo|redo) => (\w+) can_undo=(\d) can_redo=(\d)", text, re.M)]
+        return steps, [x.get("source_notes") for x in cmd_replies(text, "edit-state")], cmd_replies(text, "history")
+
+    for how in ("", " history", " destroy"):
+        steps, notes, hist = go("deleted" + how.strip(), edits + [f"remove D1{how}", "settle", "command undo", "command edit-state Harm 0", "command history", "command undo", "command redo", "command edit-state Harm 0"])
+        where = {"": "", " history": " (it is in the host's undo history)", " destroy": " for good"}[how]
+        check(f"H80 the event edited last is deleted{where}: undo takes back the edit before it at once, and then has nothing left; redo",
+              steps == [("ok", "0", "1"), ("none", "0", "1"), ("ok", "1", "0")] and notes == ["0", "1"], f"{steps}, edited notes {notes}, {hist}")
+    steps, notes, hist = go("back", edits + ["remove D1 history", "settle", "command undo", "command edit-state Harm 0", "undelete D1", "settle", "command history", "command edit-state Double 1", "command undo",
+                                            "command edit-state Double 1", "command redo", "command redo", "command edit-state Double 1", "command edit-state Harm 0"])
+    check("H80 ... and once the host has brought the event back: its edit, still there, is the next to undo; both redone", [s[0] for s in steps] == ["ok"] * 4 and notes == ["0", "1", "0", "1", "1"]
+          and hist[0].get("undo") == "1" and hist[0].get("undo_label") == "gain", f"{steps}, edited notes {notes}, {hist}")
+    # one step over two events of a track (the window: notes of both selected, an arrow key)
+    steps, notes, hist = go("two", ["settle", "open-editor E", "command select Double 0", "settle", "pump 500", "command ui trackview 1", "pump 500", "settle", "pump 500", "command ui select 1 9", "command ui key up",
+                                    "pump 1500", "settle", "command edit-state Double 0", "command edit-state Double 1", "remove D2 history", "settle", "command undo", "command edit-state Double 0", "command history",
+                                    "undelete D2", "settle", "command edit-state Double 1", "command undo", "command edit-state Double 1", "command redo", "command redo", "command edit-state Double 0",
+                                    "command edit-state Double 1", "command history", "close-editor E"])
+    check("H80 one step over two events, one of them deleted: undone for the other one, and for this one when it is back", [s[0] for s in steps] == ["ok"] * 4 and notes == ["1", "1", "0", "1", "0", "1", "1"]
+          and hist[0].get("undo") == "1" and hist[0].get("redo") == "1" and hist[1].get("undo") == "2" and hist[1].get("redo") == "0", f"{steps}, edited notes {notes}, {hist}")
+
+
 TIMED = ["check_host_edit_latency", "check_host_first_sound", "check_uishot"]        # these measure times: alone, after the others
 
 
@@ -4879,6 +5106,12 @@ def main():
         ("check_host_unfollowed", lambda: check_host_unfollowed(build, work)),
         ("check_host_macro_follow", lambda: check_host_macro_follow(build, work)),
         ("check_host_strays", lambda: check_host_strays(build, work)),
+        ("check_host_moved_alone", lambda: check_host_moved_alone(build, work)),
+        ("check_host_reference_kept", lambda: check_host_reference_kept(build, work)),
+        ("check_host_track_key_kept", lambda: check_host_track_key_kept(build, work)),
+        ("check_host_reference_read_again", lambda: check_host_reference_read_again(build, work)),
+        ("check_host_many_events", lambda: check_host_many_events(build, work)),
+        ("check_host_undo_gone", lambda: check_host_undo_gone(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
