@@ -1307,7 +1307,9 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                         s.track = r->spec.track;
                     }
             if (a.contains ("placed"))
+            {
                 for (size_t i = 0; i < spec.regions.size();)
+                {
                     if (findRegion (doc, spec.regions[i].id) == nullptr)
                     {
                         spec.regions.erase (spec.regions.begin() + (long long) i);      // deleted in the song
@@ -1315,6 +1317,8 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                     }
                     else
                         ++i;
+                }
+            }
             docPtr.reset();             // 'doc' is gone from here on
             AudioFormatManager afm;
             afm.registerBasicFormats();
