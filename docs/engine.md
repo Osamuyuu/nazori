@@ -265,7 +265,8 @@ The curves travel with the render snapshot (`CorrectedRender::curves`, computed 
 - the reference (mapped through tau, + K), the original pitch and the corrected pitch; the corrected curve is drawn only
   where it differs from the original (pitch or position), at `t + applied`. Where a pitch track is an octave off and the
   plan took it so (`Plan::targetFolds`, `referenceFolds`, from the octave spans), it is drawn in the octave the plan, the
-  notes and the sound are in; a point the plan did not compare goes with the ones beside it in the same span;
+  notes and the sound are in; a point the plan did not compare goes with the ones beside it in the same span, a span
+  without any compared point is drawn as the notes have it;
 - the strip shows the alignment's displacement as min / max per pixel column, on a background shaded by the alignment's
   confidence (16 shades), and the plan's applied displacement as a second, thinner line when it is not 0.
 

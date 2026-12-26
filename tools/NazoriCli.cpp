@@ -3357,9 +3357,9 @@ namespace
     {
         Battery b;
         const double sr = 44100.0, pi = 3.141592653589793;
-        auto sung = [&] (double detune)
+        const double cents[] = { 0, 200, 400, 200 };
+        auto sung = [&] (double detune, double odd)
         {
-            const double cents[] = { 0, 200, 400, 200 };
             std::vector<float> x ((size_t) (4.0 * sr));
             double phase = 0.0;
             for (size_t i = 0; i < x.size(); ++i)
@@ -3370,21 +3370,24 @@ namespace
                 phase = std::fmod (phase + 36.0 * std::pow (2.0, (cents[(size_t) t] + detune) / 1200.0) / sr, 1.0);
                 double v = 0.0;
                 for (int h = 1; h <= 30; ++h)
-                    v += (h % 2 != 0 ? 0.25 : 1.0) / (double) h * std::sin (2.0 * pi * h * phase + 0.3 * h * h);
+                    v += (h % 2 != 0 ? odd : 1.0) / (double) h * std::sin (2.0 * pi * h * phase + 0.3 * h * h);
                 x[i] = (float) (0.15 * v * std::min (1.0, std::min (in - 0.1, 0.9 - in) / 0.03));
             }
             return x;
         };
-        const std::vector<float> one = sung (0.0), two = sung (-40.0);
+        // (the tracker finds no pitch at all in the full tone: nothing to compare the target with)
+        const std::vector<float> one = sung (0.0, 0.25), full = sung (0.0, 1.0), two = sung (-40.0, 0.25);
         const float* r[1] = { one.data() };
+        const float* f[1] = { full.data() };
         const float* t[1] = { two.data() };
         Job job;
-        job.reference = Take { r, 1, (int64_t) one.size(), sr };
         job.target = Take { t, 1, (int64_t) two.size(), sr };
         job.keepLayers = true;
-        for (const bool alone : { false, true })
+        for (const int which : { 0, 1, 2 })
         {
-            const std::string at = alone ? "a take without a reference: " : "a pair: ";
+            const bool alone = which == 1, compared = which == 0;
+            const std::string at = which == 0 ? "a pair: " : which == 1 ? "a take without a reference: " : "a reference without a pitch: ";
+            job.reference = Take { which == 2 ? f : r, 1, (int64_t) one.size(), sr };
             job.noReference = alone;
             JobResult res;
             const Status s = correct (job, res);
@@ -3404,7 +3407,8 @@ namespace
                     if (! std::isfinite (c.target[k]) || frame >= track.size())
                         continue;
                     ++points;
-                    up += std::fabs (track.f0Cents[frame] - 1200.0 - L.c[g]) < 1.0 ? 1 : 0;
+                    const double truth = 6900.0 + 1200.0 * std::log2 (36.0 / 440.0) + cents[std::min<size_t> (3, (size_t) ((double) k * c.step))] - 40.0;
+                    up += std::fabs (track.f0Cents[frame] - 1200.0 - truth) < 100.0 ? 1 : 0;
                     target += std::fabs (c.target[k] - L.c[g]) < 1.0 ? 1 : 0;
                     corrected += std::fabs (c.corrected[k] - L.c[g] - plan.shiftCents[g]) < 1.0 ? 1 : 0;
                     reference += alone ? std::isnan (c.reference[k]) : std::fabs (c.reference[k] - L.r[g]) < 1.0;
@@ -3437,9 +3441,10 @@ namespace
                     }
                 }
                 b.expectTrue ((at + what + "the tracker is an octave up").c_str(), points > 200 && up >= points - 4, std::to_string (up) + " of " + std::to_string (points) + " points");
-                b.expectTrue ((at + what + "the pitch of the take, the corrected one and the reference's are drawn where the plan has them").c_str(),
-                              target >= points - 8 && corrected >= points - 8 && reference >= points - 8,   // (a note's ends are not compared: folded with it)
-                              std::to_string (target) + ", " + std::to_string (corrected) + ", " + std::to_string (reference) + " of " + std::to_string (points) + " points");
+                if (compared || alone)
+                    b.expectTrue ((at + what + "the pitch of the take, the corrected one and the reference's are drawn where the plan has them").c_str(),
+                                  target >= points - 8 && corrected >= points - 8 && reference >= points - 8,   // (a note's ends are not compared: folded with it)
+                                  std::to_string (target) + ", " + std::to_string (corrected) + ", " + std::to_string (reference) + " of " + std::to_string (points) + " points");
                 b.expectTrue ((at + what + "... on the notes").c_str(), offNote == 0, std::to_string (offNote) + " points beside them");
                 if (audio != nullptr)
                 {
