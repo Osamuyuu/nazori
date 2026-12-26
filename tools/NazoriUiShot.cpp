@@ -5699,6 +5699,7 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
             p.matchMode = MatchMode::unisonOnly;
             model.state.compare = true;
             model.state.compareMode = 0;
+            model.state.canSeek = true;                     // (the play button in the header, too)
         }
         view.setNoteEditorOpen (sc.editor);
         refresh();
@@ -6553,6 +6554,7 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
                 p.pitchTolCents = 30.0; p.flexibility = Flexibility::wide; p.protect = false; p.matchMode = MatchMode::unisonOnly;
                 model.state.compare = true;
                 model.state.compareMode = 0;
+                model.state.canSeek = true;                 // (the play button in the header, too)
             }
             for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1000, 380 }, { 1902, 402 }, { 1200, 439 }, { 1200, 440 }, { kMinWidth, 560 }, { kMinWidth, 620 },
                                  { 999, 640 }, { 1000, 640 }, { kDefaultWidth, kDefaultHeight }, { 1111, 777 }, { 1600, 1000 }, { 2400, 1300 }, { kMinWidth, 1300 } })
@@ -6572,8 +6574,36 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
         }
         check (String (editor ? "with the note editor" : "with the curves") + ": nothing outside, overlapping or cut off, at " + String (looked) + " sizes",
                wrong.isEmpty(), wrong.joinIntoString (", ").substring (0, 700));
+        applySize (kMinWidth, kMinHeight, 2.0f);            // (the fullest header there is)
+        refresh();
+        png (editor ? "simple_notes_busy_min" : "simple_busy_min");
     }
     applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    // ---------------------------------------------------------------- an event too far from the reference: the status line says what to do
+    {
+        StringArray wrong;
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (const bool editor : { false, true })
+                for (const bool small : { false, true })
+                {
+                    theme->setView (mode);
+                    fresh (editor);
+                    model.state.canSeek = true;
+                    model.state.tracks[1].offBySeconds = -1.02f;
+                    model.state.tracks[1].offRegions = 1;
+                    model.state.tracks[2].state = TrackState::done;
+                    model.state.tracks[2].doneRegions = 2;
+                    applySize (small ? kMinWidth : kDefaultWidth, small ? kMinHeight : kDefaultHeight, 1.0f);
+                    refresh();
+                    const auto text = view.statusLabel.getText();
+                    const bool fits = GlyphArrangement::getStringWidth (view.statusLabel.getLookAndFeel().getLabelFont (view.statusLabel), text) <= (float) view.statusLabel.getWidth() + 0.5f;
+                    if (! fits || ! text.contains (ko (u8"1.02초 늦음")) || (! small && ! text.contains (ko (u8"이벤트를 옮기세요"))))
+                        wrong.add (String (mode == ViewMode::simple ? "Simple" : "Full") + (editor ? ", notes" : "") + (small ? ", smallest" : "") + ": " + text);
+                }
+        check ("an event too far from the reference: the status line says how far and, at the default size, what to do", wrong.isEmpty(), wrong.joinIntoString (" | "));
+        theme->setView (ViewMode::simple);
+    }
 
     // ---------------------------------------------------------------- the marks of an edited note in the smallest window
     for (auto mode : { ViewMode::simple, ViewMode::full })

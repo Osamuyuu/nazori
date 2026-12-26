@@ -2123,6 +2123,11 @@ juce::String MainView::statusText (int level) const
             progress += t.progress;
         }
     }
+    // where the header has little room: when something is the matter with a track the reference's name goes first (the list
+    // shows it), then the edits and the count, and what to do about it last
+    const bool matter = errors > 0 || readProblem || gatedTracks > 0 || offTrack != nullptr || lostTracks > 0;
+    const int nameGoes = matter ? 1 : 4, countGoes = matter ? 4 : 5;
+    const bool brief = level >= (matter ? 5 : 1);
     juce::String s;
     if (simple)
     {
@@ -2145,7 +2150,7 @@ juce::String MainView::statusText (int level) const
     {
         const auto reference = ko (u8"기준: ") + refName + (automatic ? ko (u8" (자동)") : juce::String()) + ko (u8" · ");
         const auto count = ko (u8"보정 대상 ") + juce::String (targets) + ko (u8"개");
-        s << (level >= 4 ? juce::String() : reference) << count;
+        s << (level >= nameGoes ? juce::String() : reference) << count;
         // the selected track's manual edits (DESIGN_edit 8.1: "Double L 12음 편집")
         if (state.selectedTrack >= 0 && state.selectedTrack < (int) state.tracks.size())
         {
@@ -2154,11 +2159,11 @@ juce::String MainView::statusText (int level) const
                 s << " · " << (level >= 2 ? juce::String() : sel.name + " ") << sel.editedNotes << ko (u8"음 편집");
         }
         if (errors > 0 && longTracks == errors)
-            s << (level >= 1 ? ko (u8" · 이벤트가 너무 김") : ko (u8" · 이벤트가 너무 김 (원본 재생)"));
+            s << (brief ? ko (u8" · 이벤트가 너무 김") : ko (u8" · 이벤트가 너무 김 (원본 재생)"));
         else if (errors > 0 && memoryTracks == errors)
-            s << (level >= 1 ? ko (u8" · 메모리 부족") : ko (u8" · 메모리 부족 (이벤트를 나누세요)"));
+            s << (brief ? ko (u8" · 메모리 부족") : ko (u8" · 메모리 부족 (이벤트를 나누세요)"));
         else if (errors > 0 && refusedTracks == errors)
-            s << (level >= 1 ? ko (u8" · 처리 불가 오디오") : ko (u8" · 처리할 수 없는 오디오 (원본 재생)"));
+            s << (brief ? ko (u8" · 처리 불가 오디오") : ko (u8" · 처리할 수 없는 오디오 (원본 재생)"));
         else if (errors > 0)
             s << ko (u8" · 오류 ") << errors;
         else if (readProblem)
@@ -2171,9 +2176,9 @@ juce::String MainView::statusText (int level) const
         {
             // which track it is shows in the list; here: what happened, and to how many events if not to all of them
             const bool some = gatedEvents < doneEvents;
-            auto what = gatedEdits ? (level >= 1 ? takeStateManualShortText (gatedState) : takeStateManualText (gatedState))
-                                   : (level >= 1 ? takeStateShortText (gatedState) : takeStateText (gatedState));
-            if (some && level == 0)
+            auto what = gatedEdits ? (brief ? takeStateManualShortText (gatedState) : takeStateManualText (gatedState))
+                                   : (brief ? takeStateShortText (gatedState) : takeStateText (gatedState));
+            if (some && ! brief)
             {
                 if (gatedMixed)                                     // (one sentence for several reasons: each row and event says its own)
                     what = ko (u8"원본 그대로 재생");
@@ -2182,16 +2187,16 @@ juce::String MainView::statusText (int level) const
                 what = ko (u8"이벤트 ") + juce::String (doneEvents) + ko (u8"개 중 ") + juce::String (gatedEvents) + ko (u8"개는 ") + what;
             }
             s << " · " << what;
-            if (some && level > 0)
+            if (some && brief)
                 s << " (" << gatedEvents << "/" << doneEvents << ")";
             else if (! some && gatedTracks > 1)
                 s << ko (u8" (트랙 ") << gatedTracks << ko (u8"개)");
         }
         else if (offTrack != nullptr && errors == 0 && ! readProblem)
-            s << (level >= 1 ? ko (u8" · ") + offText (*offTrack, true) : ko (u8" · 기준보다 ") + offText (*offTrack, true) + ko (u8": 이벤트를 옮기세요"));
+            s << (brief ? ko (u8" · ") + offText (*offTrack, true) : ko (u8" · 기준보다 ") + offText (*offTrack, true) + ko (u8": 이벤트를 옮기세요"));
         else if (lostTracks > 0 && errors == 0 && ! readProblem)
-            s << (level >= 1 ? ko (u8" · 잘림") : ko (u8" · 이벤트 밖으로 잘린 소리 있음"));
-        if (level >= 5 && s.contains (count + ko (u8" · ")))
+            s << (brief ? ko (u8" · 잘림") : ko (u8" · 이벤트 밖으로 잘린 소리 있음"));
+        if (level >= countGoes && s.contains (count + ko (u8" · ")))
             s = s.replaceFirstOccurrenceOf (count + ko (u8" · "), {});
     }
     if (state.bounceIncomplete)
