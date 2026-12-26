@@ -14,7 +14,7 @@ document the plug-in was written from; it is not part of this repository.)
 | Document controller | `Source/DocumentController.*` | roles, jobs, snapshots, host notifications, persistence |
 | Renderer | `Source/PlaybackRenderer.*` | real-time safe copy from snapshots / source cache; bounce path |
 | Shared state | `Source/SharedState.*` | `Rcu` (epoch reclamation), `Published<T>`, `EditGate`, `JobTicket` (with its outcome), one shared `ThreadPool`, `AnalysisCache`, per-source / per-region state and snapshot slots |
-| Editor | `Source/EditorView.*`, `ViewState.h`, `PluginEditor.*`, theme, look-and-feel | view built on a plain `ViewState` + `EditorActions`; ARA adapter polls the document controller |
+| Editor | `Source/EditorView.*`, `ViewState.h`, `PluginEditor.*`, theme, look-and-feel | view built on a plain `ViewState` + `EditorActions`; ARA adapter polls the document controller. Two views of the same controls, Simple (간단히) and Full (전체): `ThemeManager::getView`, key `view` in the settings file (`simple` / `full`; nothing saved: Simple), changes every open window and nothing of the document. `MainView::hiddenSettings()` lists what only the full view shows, is not at its default and has an effect now (the number on the switch) |
 
 - **Readers** are created only in `didEnableAudioSourceSamplesAccess (true)` and used one chunk at a time under a
   per-source mutex by workers (and by a bounce thread when it must); `willEnableAudioSourceSamplesAccess (false)`
@@ -118,5 +118,6 @@ document the plug-in was written from; it is not part of this repository.)
   (`setTrackRole`, `setParams`, `setComparing`) and reports the document's state, so `NazoriAraHost` can test those
   paths without a mouse; `ui ...` uses the open window's own fields, keys, drags and buttons
   (`NazoriAudioProcessorEditor::uiTest`). With `NAZORI_TEST_HOOKS` and `NAZORI_TEST_READ_BADALLOC` set, every audio read's allocation
-  fails (out-of-memory test). Both are compiled out with `-DNAZORI_TEST_HOOKS=OFF` (default ON, as the tests need
+  fails (out-of-memory test). `NAZORI_TEST_SETTINGS` names the settings file (theme, view), so that a test never reads or writes the
+  user's. All are compiled out with `-DNAZORI_TEST_HOOKS=OFF` (default ON, as the tests need
   them); use that for a release build.

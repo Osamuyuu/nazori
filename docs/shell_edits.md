@@ -271,6 +271,7 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 | H70 tracks of nothing but shared copies (1.1.0) | two tracks whose only event is the same modification keep a mix each, also after the song was opened again, whichever event comes first; a copy of the reference's own event plays the gain of an edited note once |
 | H71 a reference moved as a whole (1.1.0) | every note of the reference 0.3 s later by hand with a largest shift of 100 ms: the target follows, and nothing says that it is too far off |
 | H72 a phrase that is not followed (1.1.0) | the reference sings one note under a phrase of five: the phrase stays as it was sung, from its first note on; the note over the reference's says 기준 소리 적음, with its distance, and takes the reference's pitch with [기준에 맞추기] |
+| H75 the Simple view (1.2.0) | the plug-in's own window in a host: opens in Simple with nothing saved; the switch changes both open windows, is in the settings file, is no step of the history, tells the host of no change, and what plays is the same bit for bit; two settings of the full view are counted, not while they have no effect |
 | H74 strays (1.1.1) | 42 ms of 185 Hz in the gaps between the notes: the analysis hears a pitch there, the note view draws none of it (`ui::hideStrays`: shorter than about 50 ms, alone, more than seven semitones from both neighbours, without a note of its own) |
 | H73 음정 맞춤 on the reference (1.1.0) | every note of a reference 28 cents sharp put on its semitone at once: the target follows within 5 cents; undone, both as before bit for bit |
 | H69 following by patches (1.1.0) | after each edit of the reference two targets (48 and 44.1 kHz in a 48 kHz song) play patches: bit for bit as before outside them, equal to the full correction that follows, also patch on patch, after an undo and in a song that was stored and opened; a bounce is the full correction. On 15 pairs of joined singing (46 to 70 s) with 166 random edits of the reference, 156 went by patches, at most 2.8e-8 of the peak from the full correction |
@@ -405,8 +406,8 @@ pitch pins. So 자동 plays the per-note 디테일 but no gain or formant. No sh
   - `trackview on|off`, `trackview-data TRACK N`.
   - `editview` and `edit-state` print the P2 fields (`features`, `scale`, `suggestions`, `muted`, `handles`,
     `attack_known`, `lowest_level`, `event_id`; `edits_format`, `macro_engine`, `macro_editor`).
-- `ui ...` / `ui1 ...`: the first / second open window itself, used as a person uses it (fields, keys, drags, buttons; the
-  list is above `NazoriAudioProcessorEditor::uiTest`). A fault between the window, its 15 Hz state and the controller shows
+- `ui ...` / `ui1 ...`: the first / second open window itself, used as a person uses it (fields, keys, drags, buttons,
+  `view simple|full`; the list is above `NazoriAudioProcessorEditor::uiTest`). A fault between the window, its 15 Hz state and the controller shows
   in neither the controller's commands nor NazoriUiShot's fake model; `check_shell.py` H46-H48 use it.
 - `NazoriAraHost` STORE adds `p2=ID:format:p1reader:scaletype:key:tuning:epoch` per record: the edits blob's format,
   what a P1 reader (format 1, P1 bits) makes of it, and the scale field. `do editor-cycle LABEL` opens the plug-in's

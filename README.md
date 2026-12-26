@@ -1,7 +1,57 @@
 # Nazori — reference-matching pitch and timing correction (VST3 / AU, ARA 2)
 
-![Nazori](docs/screenshot.png)
-![Nazori, Dark theme](docs/screenshot_dark.png)
+기준 트랙을 하나 고르면, 다른 트랙의 박자와 음정과 크기를 거기에 맞춰 주는 플러그인입니다. (English below)
+
+![Nazori, 간단히](docs/screenshot_simple.png)
+
+## 한눈에 보기
+
+| 컨트롤 | 하는 일 | 이럴 때 만집니다 |
+|---|---|---|
+| **박자 강도** | 기준 트랙의 박자에 얼마나 맞출지 정합니다. 0 %면 부른 그대로, 100 %면 기준에 맞춥니다. | 겹친 목소리가 너무 똑같이 붙어 한 사람처럼 들리면 내립니다. |
+| **연동** | 박자 강도와 음정 강도가 함께 움직입니다. | 박자만, 또는 음정만 바꾸고 싶으면 끕니다. |
+| **음정 강도** | 기준 트랙의 음정에 얼마나 맞출지 정합니다. | 보정한 티가 나면 내립니다. 음정은 그대로 두고 박자만 맞추려면 0 %로 둡니다. |
+| **레벨 맞춤** | 구절마다 소리 크기를 기준 트랙에 맞춥니다. | 부른 사람의 세기를 그대로 두고 싶으면 내립니다. |
+| **음 편집** | 음을 하나씩 손으로 고치는 화면을 열고 닫습니다. | 한두 음만 이상하게 들릴 때 씁니다. |
+| 트랙 줄의 **기준 / 보정 대상** | 어느 트랙에 맞출지 고릅니다. | 고르지 않으면 맨 위 트랙이 기준입니다. 다른 트랙이 기준이면 그 트랙의 [기준]을 누릅니다. |
+| 트랙 줄의 **음정 / 박자 / 레벨** 막대 | 그 트랙에만 덜 맞춥니다. 노브의 값에 이 비율을 곱합니다. | 여러 트랙 가운데 하나만 덜 맞추고 싶을 때 씁니다. |
+| **원본 듣기 (A/B)** | 보정하기 전 소리를 들려줍니다. 한 번 더 누르면 보정한 소리로 돌아옵니다. | 보정이 나은지 비교할 때 누릅니다. |
+| **간단히 / 전체** | 창에 얼마나 보여 줄지 고릅니다. 소리는 바뀌지 않습니다. | 조옮김, 디테일, 최대 이동 같은 설정이 필요하면 [전체]를 누릅니다. |
+
+[전체]에서 바꾼 설정이 지금 소리에 영향을 주고 있으면 간단히에서도 버튼에 "전체 (3)"처럼 개수가 나오고, 마우스를 올리면 무엇을 바꿨는지
+보입니다.
+
+## 이렇게 쓰세요
+
+1. Studio One에서 기준이 될 이벤트와 맞출 이벤트를 함께 고르고, 오른쪽 클릭 > 이벤트 FX > Nazori를 넣습니다. 기준 이벤트에도 들어가야 합니다.
+2. Nazori 창의 트랙 목록에서 기준 트랙의 [기준]을 누릅니다. 나머지 트랙 줄에 "완료"가 나오면 재생해서 들어 봅니다.
+3. [원본 듣기]로 비교하면서 노브 세 개를 조절합니다. 그래도 이상한 음이 있으면 [음 편집]을 눌러 그 음만 고칩니다.
+
+## 받기와 설치
+
+[최신 버전 받기](https://github.com/Osamuyuu/nazori/releases/latest)
+
+- Windows: 받은 압축을 풀고 `설치.bat`을 두 번 누릅니다. 관리자 권한을 한 번 묻습니다. 지울 때는 `제거.bat`입니다.
+- macOS: 터미널에 아래 한 줄을 붙여 넣습니다. 암호는 묻지 않습니다.
+
+  ```
+  curl -fsSL https://raw.githubusercontent.com/Osamuyuu/nazori/main/install-mac.sh | bash
+  ```
+
+자세한 사용법은 압축 파일에 든 `사용법.txt`에 있습니다.
+
+## Full view
+
+![Nazori, the full view](docs/screenshot.png)
+
+The window opens in the Simple view (간단히): the tracks, the curves or the note editor, and one row with the controls that are needed most. The
+switch beside the gear shows everything (전체) and goes back. The choice is saved on the computer; it changes neither the sound nor the song. A
+setting that only the full view shows, is not at its default and has an effect now, is counted on the switch, and the hint names it with its
+value. The rest of this page is about the full view.
+
+| Simple, Dark theme | Full, Dark theme |
+|---|---|
+| ![Simple view, Dark theme](docs/screenshot_simple_dark.png) | ![Full view, Dark theme](docs/screenshot_dark.png) |
 
 **Nazori** (なぞり, *tracing*) makes one take follow another: pick a reference track, and every other track that
 carries Nazori is corrected towards its pitch, timing and level, with adjustable strength, for all tracks together and for
@@ -58,6 +108,9 @@ Event FX instead:
 | 늘이기 범위 | flexibility | 좁게 / 보통 / 넓게 | 보통 | voiced slope limits 0.8–1.25 / 0.67–1.5 / 0.5–2.0 |
 | 자음·숨 보호 | protect | on/off | on | consonants and breaths are moved, not stretched or shifted |
 
+The Simple view has 박자 강도, 연동, 음정 강도 and 레벨 맞춤; the others are in the full view only. A knob is turned by dragging or with the wheel, a
+double click brings the default back, a click on its value types one.
+
 Settings are ARA state, stored with the song, not host parameters (Event FX are not automatable). A knob's change is a step
 of Nazori's own undo history, like an edit.
 
@@ -72,13 +125,16 @@ a view of the whole track. The host's play position runs through the view; a cli
 there. Delete takes the chosen notes' edits back, Ctrl+Delete the event's, Ctrl+Shift+Delete the track's.
 The reference's notes are edited the same way; every target follows in pitch, timing and level (a reference note that is muted
 is not followed).
+In the Simple view [음 편집] opens the note editor; its row has 선택, 음높이, 박자 and 나누기, and [더 보기] holds everything else. The inspector at the
+right is in the full view.
 원본 / 자동 / 최종 compares the recording, the automatic correction and the result. The keys are in the hints and in the guide
 (`packaging/*/사용법.txt`, Korean).
 
 An event that the host stretches (Studio One: a Speedup other than 1.00) plays at its recorded speed with Nazori on it: the plug-in does not
 offer ARA's time-stretch transformation, and Studio One neither stretches the result nor tells the plug-in. Bounce such an event first.
 
-The window is resizable down to 900 × 330: below 440 px of height the controls show one row at a time, for Studio One's edit panel:
+The window is resizable down to 900 × 330: below 440 px of height the full view's controls show one row at a time, for Studio One's edit panel
+(the Simple view has one row at every size):
 
 ![Compact layout at 900 x 330](docs/screenshot_compact.png)
 
@@ -114,7 +170,7 @@ On a Mac: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` (or `-G Xcod
 |---|---|
 | `NazoriCli ref.wav tgt.wav out.wav [options]` | the engine alone, end to end (no JUCE); all options at the top of `tools/NazoriCli.cpp` |
 | `NazoriAraHost Nazori.vst3 spec.txt` | a console ARA host: tracks, events, edits, bounces, archives, a window, from a script (format at the top of `tools/NazoriAraHost.cpp`) |
-| `NazoriUiShot out_prefix [part]` | the real window with a fake model: pictures for both themes and every size, layout and interaction checks |
+| `NazoriUiShot out_prefix [part]` | the real window with a fake model: pictures for both themes and every size, checks of the layout, of every control, and of the height and contrast of every text |
 | `NazoriDump`, `NazoriOomTest`, `NazoriOomEngine` | the engine's building blocks for comparison with the Python reference it was ported from; allocation failures |
 
 `.github/workflows/build.yml` builds, tests and packs the Mac version on GitHub; a version tag also builds and tests on Windows and
