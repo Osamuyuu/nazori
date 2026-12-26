@@ -343,17 +343,29 @@ def judge(folder, kind, result, quick=False):
     return wrong + (["error text: " + err.splitlines()[0]] if err else [])
 
 
+def tell(wrong, said):
+    return "; ".join(wrong) + ("  ->  " + plain(last(said)) if wrong else "")
+
+
 @contextlib.contextmanager
 def drive_letter(folder):
-    """The folder as the root of a drive, for a moment (as "subst" does it, without a message to the desktop)."""
+    """The folder as the root of a drive, for a moment (as "subst" does it, without a message to the desktop).
+    One test at a time: two that run side by side can take the same letter."""
     k = ctypes.windll.kernel32
-    used = k.GetLogicalDrives()
-    letter = next(c for c in "BQRSTUVWXYZP" if not used >> (ord(c) - 65) & 1) + ":"
-    assert k.DefineDosDeviceW(0x8, letter, folder), "no drive letter"                 # DDD_NO_BROADCAST_SYSTEM
+    k.CreateMutexW.restype = ctypes.c_void_p
+    turn = ctypes.c_void_p(k.CreateMutexW(None, False, "check_install_bat.py drive letter"))
+    k.WaitForSingleObject(turn, 120000)
     try:
-        yield letter + "\\"
+        used = k.GetLogicalDrives()
+        letter = next(c for c in "BQRSTUVWXYZP" if not used >> (ord(c) - 65) & 1) + ":"
+        assert k.DefineDosDeviceW(0x8, letter, folder), "no drive letter"             # DDD_NO_BROADCAST_SYSTEM
+        try:
+            yield letter + "\\"
+        finally:
+            k.DefineDosDeviceW(0x8 | 0x2 | 0x4, letter, folder)                       # ... REMOVE_DEFINITION, EXACT_MATCH_ON_REMOVE
     finally:
-        k.DefineDosDeviceW(0x8 | 0x2 | 0x4, letter, folder)                            # ... REMOVE_DEFINITION, EXACT_MATCH_ON_REMOVE
+        k.ReleaseMutex(turn)
+        k.CloseHandle(turn)
 
 
 # (the name of the folder, does Windows start a .bat from there as administrator)
@@ -374,7 +386,7 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_", dir=far(tempfile.gettempd
             if simple and result[0] != starts:
                 wrong.append("unexpected: Windows " + ("starts" if result[0] else "does not start") + " it from here")
             check(f"{what} in \"{plain(name)}\": " + ("asks and does its work" if starts else "says that Windows cannot start it there, before it asks"),
-                  not wrong, "; ".join(wrong) + ("  ->  " + plain(last(result[1])) if wrong else ""))
+                  not wrong, tell(wrong, result[1]))
 
     # every other character a name can have, alone and with a blank: the scripts know what Windows does with it
     for kind, what in SCRIPTS:
@@ -395,16 +407,18 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_", dir=far(tempfile.gettempd
 
     for kind, what in SCRIPTS:
         with drive_letter(work) as root:
-            wrong = judge(root, kind, in_folder(root, kind, work))
-        check(f"{what} in the root of a drive: asks and does its work", not wrong, "; ".join(wrong))
+            result = in_folder(root, kind, work)
+            wrong = judge(root, kind, result)
+        check(f"{what} in the root of a drive: asks and does its work", not wrong, tell(wrong, result[1]))
 
     share = "\\\\localhost\\" + work[0] + "$" + work[2:]
     for name in ("net", "net R&D") if os.path.isdir(share) else ():
         for kind, what in SCRIPTS:
             folder = os.path.join(share, name)
-            wrong = [w for w in judge(folder, kind, in_folder(folder, kind, work)) if not w.startswith("error text")]   # (cmd remarks on such a folder)
+            result = in_folder(folder, kind, work)
+            wrong = [w for w in judge(folder, kind, result) if not w.startswith("error text")]   # (cmd remarks on such a folder)
             check(f"{what} in a network folder \"{name}\": " + ("says that Windows cannot start it there" if "&" in name else "asks and does its work"),
-                  not wrong, "; ".join(wrong))
+                  not wrong, tell(wrong, result[1]))
     if not os.path.isdir(share):
         print("[ -- ] network folder: not tried, this machine's own share cannot be opened")
 
