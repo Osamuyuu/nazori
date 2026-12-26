@@ -5794,6 +5794,38 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                  + String (lowest, 2) + " : 1 (\"" + lowestText + "\"), switched off " + String (lowestOff, 2) + " : 1 (\"" + lowestOffText + "\", " + String (off) + " texts)");
         }
 
+    // ---------------------------------------------------------------- the theme changed while the window is open
+    {
+        StringArray wrong;
+        int texts = 0;
+        for (auto from : { ThemeId::Sakura, ThemeId::Dark })
+            for (auto mode : { ViewMode::simple, ViewMode::full })
+                for (const auto& sc : scenes)
+                    for (bool chosen : { true, false })
+                    {
+                        if (! sc.editor && ! chosen)
+                            continue;
+                        theme->setTheme (from);
+                        theme->setView (mode);
+                        set (sc);                                           // (with a chosen note: everything has the first theme's colours)
+                        if (! chosen)
+                            panel.canvas.setSelection ({});
+                        settle();
+                        theme->setTheme (from == ThemeId::Sakura ? ThemeId::Dark : ThemeId::Sakura);
+                        settle();
+                        (void) readTexts (frame, 1.0f);
+                        for (const auto& t : readTexts (frame, 1.0f).texts)
+                        {
+                            ++texts;
+                            const auto* c = view.getComponentAt (t.box.getCentre().roundToInt());
+                            if (t.contrast < (c != nullptr && ! c->isEnabled() ? 3.0f : 4.5f))
+                                wrong.addIfNotAlreadyThere ("\"" + t.text + "\" " + String (t.contrast, 2) + " : 1 after " + String (themeName (from)));
+                        }
+                    }
+        check ("another theme while the window is open: every text takes its colours, with and without a chosen note", wrong.isEmpty() && texts > 1000,
+               String (texts) + " texts" + (wrong.isEmpty() ? String() : ": " + wrong.joinIntoString (", ").substring (0, 700)));
+    }
+
     // ---------------------------------------------------------------- lines, arcs and bars that carry a value
     for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
     {

@@ -4602,6 +4602,17 @@ void NoteInspector::refreshValues()
         }
         return v;
     };
+    // the theme's colours, with and without a chosen note
+    const auto& p = pal();
+    for (auto* l : { &title, &pitchLabel, &centLabel, &timingLabel, &lengthLabel, &driftLabel, &vibratoLabel, &pitchStrengthLabel,
+                     &timingStrengthLabel, &gainLabel, &formantLabel, &transitionLabel, &attackLabel, &detailLabel })
+        l->setColour (juce::Label::textColourId, p.text);
+    for (auto* l : { &originalLabel, &autoLabel, &emptyLabel, &transitionReach, &attackReach })
+        l->setColour (juce::Label::textColourId, p.textDim);
+    gatedNote.setColour (juce::Label::textColourId, p.busy);
+    for (auto* f : { &pitchValue, &centValue, &timingValue, &lengthValue, &driftValue, &vibratoValue, &pitchStrengthValue,
+                     &timingStrengthValue, &gainValue, &formantValue, &transitionValue, &attackValue, &detailValue })
+        f->setColour (juce::Label::textColourId, p.text);
     title.setText (! have ? ko (u8"선택한 음 없음") : sel.size() == 1 ? ko (u8"1음 선택") : juce::String ((int) sel.size()) + ko (u8"음 선택"),
                    juce::dontSendNotification);
     // with nothing selected: how to get values, or why there are none
@@ -4787,16 +4798,6 @@ void NoteInspector::refreshValues()
     muteButton.setEnabled (editable && canvas.hasFeature (feature::gain));
     for (auto* b : { &matchButton, &offButton, &linkButton })
         b->setEnabled (editable);
-    const auto& p = pal();
-    for (auto* l : { &title, &pitchLabel, &centLabel, &timingLabel, &lengthLabel, &driftLabel, &vibratoLabel, &pitchStrengthLabel,
-                     &timingStrengthLabel, &gainLabel, &formantLabel, &transitionLabel, &attackLabel, &detailLabel })
-        l->setColour (juce::Label::textColourId, p.text);
-    for (auto* l : { &originalLabel, &autoLabel, &emptyLabel, &transitionReach, &attackReach })
-        l->setColour (juce::Label::textColourId, p.textDim);
-    gatedNote.setColour (juce::Label::textColourId, p.busy);
-    for (auto* f : { &pitchValue, &centValue, &timingValue, &lengthValue, &driftValue, &vibratoValue, &pitchStrengthValue,
-                     &timingStrengthValue, &gainValue, &formantValue, &transitionValue, &attackValue, &detailValue })
-        f->setColour (juce::Label::textColourId, p.text);
     resized();
     repaint();
 }
