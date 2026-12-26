@@ -19,7 +19,10 @@
 #include "ViewState.h"
 
 #include <map>
+#include <optional>
 #include <set>
+#include <string>
+#include <utility>
 
 namespace nazori
 {
@@ -77,6 +80,7 @@ public:
     std::shared_ptr<RegionShared> shared = std::make_shared<RegionShared>();
     // message thread: where the event was when its work was last decided (song start, duration, source start)
     std::array<double, 3> placed { -1.0, -1.0, -1.0 };
+    uint64_t lastTrack = 0;     // message thread: the track it was on then (NazoriDocumentController::TrackRole::id); 0: new
 };
 
 //==============================================================================
@@ -396,6 +400,7 @@ private:
     void requestRebuild() noexcept { doc->rebuildRequested.store (true); }
     std::shared_ptr<RoleTable> resolveRoles();
     void applyRoleTable (const RoleTable&);
+    void rememberTracks (const RoleTable&);
     void updateSourceWants (std::vector<double>& ratesInUse);
     void ensureReadJob (NazoriAudioSource&);
     void copySourceProperties (NazoriAudioSource&);
@@ -465,6 +470,22 @@ private:
     mutable std::mutex rolesMutex;
     std::shared_ptr<const RoleTable> roles;  // the resolved roles (bounce threads read it under rolesMutex)
     const juce::ARARegionSequence* lastReference = nullptr;   // message thread: breaks ties between claims
+    /** The role chosen for each track while the document is open: a track keeps it when its events go (deleted, replaced, moved
+        away), which is where the song stores it. The id names the track in NazoriPlaybackRegion::lastTrack. Message thread. */
+    struct TrackRole
+    {
+        uint64_t id = 0;
+        Role role = Role::automatic;
+        uint64_t epoch = 0;
+        bool chosen = false;        // false: a target only because another track was chosen as the reference (nothing is stored)
+    };
+    std::map<const juce::ARARegionSequence*, TrackRole> trackRoles;
+    TrackRole& trackRoleOf (const juce::ARARegionSequence*);
+    /** An archive of this song was read into it: the roles its events store decide again, as when it is opened. */
+    void forgetTrackRoles();
+    /** The chosen reference, taken out of the document with its track or without (a host may keep no track without events):
+        a new track of its name takes its role, as long as nothing else was chosen. */
+    std::optional<std::pair<std::string, uint64_t>> goneReference;
     /** Every track's mix while the document is open (ARA keeps nothing per track, and names no track the same after a reload:
         its modifications store it). The id names the track in the edit history. Message thread. */
     struct TrackMixEntry { uint64_t id = 0; TrackMix mix; };

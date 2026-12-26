@@ -685,6 +685,8 @@ struct NazoriDocumentController::RoleTable
         int order = 0;
         Votes ref, tgt;
         uint64_t claimEpoch = 0;
+        bool remembered = false;                // the role is the track's own memory alone: nothing on it now has had or brought it
+        uint64_t overruledEpoch = 0;            // the track's memory decided against the roles stored on its events: their age
         bool sharedEvents = false;              // shares a modification with a track of the other role
         TrackMix mix;                           // the track's own share of the correction (propagateMixes)
     };
@@ -954,6 +956,12 @@ uint64_t NazoriDocumentController::maxRoleEpoch() const
     return e;
 }
 
+/** A track's name as the mix blob holds it. */
+static std::string trackName (const juce::ARARegionSequence& s)
+{
+    return utf8 (s.getName()).toStdString().substr (0, kMaxTrackName);
+}
+
 //==============================================================================
 // editing, sample access, content changes
 
@@ -1123,6 +1131,12 @@ void NazoriDocumentController::willDestroyRegionSequence (juce::ARARegionSequenc
         lastReference = nullptr;
     windowMemory.lastEventOfTrack.erase (seq);
     trackMixes.erase (seq);
+    if (const auto it = trackRoles.find (seq); it != trackRoles.end())
+    {
+        if (it->second.role == Role::reference)
+            goneReference = { trackName (*seq), it->second.epoch };
+        trackRoles.erase (it);
+    }
 }
 
 void NazoriDocumentController::didDeactivateAudioSourceForUndoHistory (juce::ARAAudioSource* source, bool deactivate)
@@ -1154,9 +1168,65 @@ void NazoriDocumentController::didDeactivateAudioModificationForUndoHistory (juc
 // disagree (an event moved or Ctrl-drag-copied onto another track carries its old role along). Within a track the
 // latest choice decides, then the votes of events that are not shared with another track; ties go to "target" (a
 // moved-in event must not steal the reference). Among tracks that claim the reference the latest choice wins, then
-// unshared votes, then the reference of the last resolution, then the number of events, then the top-most track.
+// the reference of the last resolution, then unshared votes, then the number of events, then the top-most track.
 // With no choice anywhere, the top-most track is the reference (DESIGN.md 1). After resolving, the unshared events of
 // a track with a chosen role store that role (a moved event takes its new track's role; a new event inherits it).
+//
+// That is how a song is opened. While it is open the track itself remembers its role (trackRoles), for its events may all be
+// deleted, replaced or moved away: whatever is put on it takes its role. Only when nothing is left of what a track had and
+// events of the reference came instead, they decide: the reference was dragged to another track (and is there, also when
+// something else was put on the track it left). The events decide too when an archive was restored into those that were here.
+// Where the track overrules them, its own events store its role with the age of theirs: the song opens as it was.
+
+NazoriDocumentController::TrackRole& NazoriDocumentController::trackRoleOf (const juce::ARARegionSequence* seq)
+{
+    auto [it, isNew] = trackRoles.try_emplace (seq);
+    auto& known = it->second;
+    if (isNew)
+    {
+        known.id = ++lastTrackId;
+        if (goneReference.has_value() && ! goneReference->first.empty() && goneReference->first == trackName (*seq))
+        {
+            known.role = Role::reference;
+            known.epoch = goneReference->second;
+            known.chosen = true;
+            goneReference.reset();
+        }
+    }
+    return known;
+}
+
+void NazoriDocumentController::forgetTrackRoles()
+{
+    for (auto& [seq, known] : trackRoles)
+        for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*r))
+            {
+                known.role = Role::automatic;
+                known.epoch = 0;
+                known.chosen = false;
+                break;
+            }
+}
+
+void NazoriDocumentController::rememberTracks (const RoleTable& t)
+{
+    for (const auto& s : t.seqs)
+    {
+        auto& known = trackRoleOf (s.seq);
+        if (s.explicitRole != Role::automatic)
+        {
+            known.role = s.resolved;
+            known.epoch = std::max (known.epoch, s.claimEpoch);
+            known.chosen = true;
+        }
+        else
+            known.role = t.anyExplicit ? Role::target : Role::automatic;
+        for (auto* r : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*r))
+                r->lastTrack = known.id;
+    }
+}
 
 std::shared_ptr<NazoriDocumentController::RoleTable> NazoriDocumentController::resolveRoles()
 {
@@ -1202,6 +1272,20 @@ std::shared_ptr<NazoriDocumentController::RoleTable> NazoriDocumentController::r
             s.explicitRole = (s.ref.any() && (! s.tgt.any() || s.ref.beats (s.tgt))) ? Role::reference : Role::target;
             s.claimEpoch = s.explicitRole == Role::reference ? s.ref.maxEpoch : s.tgt.maxEpoch;
         }
+        // the role the track has had, unless none of its events is left and those that came bring the reference
+        const auto& known = trackRoleOf (seq);
+        bool stayed = false;
+        for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            stayed = stayed || (isActive (*r) && r->lastTrack == known.id);
+        if (known.role != Role::automatic && (known.chosen || s.explicitRole != Role::automatic)
+            && (stayed || s.explicitRole != Role::reference))
+        {
+            if (s.explicitRole != Role::automatic && s.explicitRole != known.role)
+                s.overruledEpoch = s.claimEpoch;
+            s.explicitRole = known.role;
+            s.claimEpoch = std::max (known.epoch, s.overruledEpoch);
+            s.remembered = ! stayed;
+        }
         t->anyExplicit = t->anyExplicit || s.explicitRole != Role::automatic;
         t->seqs.push_back (s);
     }
@@ -1217,10 +1301,11 @@ std::shared_ptr<NazoriDocumentController::RoleTable> NazoriDocumentController::r
             best = &s;
             continue;
         }
-        if (s.ref.maxEpoch != best->ref.maxEpoch)       { if (s.ref.maxEpoch > best->ref.maxEpoch) best = &s; continue; }
-        if (s.ref.unshared != best->ref.unshared)       { if (s.ref.unshared > best->ref.unshared) best = &s; continue; }
+        if (s.claimEpoch != best->claimEpoch)           { if (s.claimEpoch > best->claimEpoch) best = &s; continue; }
+        if (s.remembered != best->remembered)           { if (best->remembered) best = &s; continue; }
         const bool sl = s.seq == lastReference, bl = best->seq == lastReference;
         if (sl != bl)                                   { if (sl) best = &s; continue; }
+        if (s.ref.unshared != best->ref.unshared)       { if (s.ref.unshared > best->ref.unshared) best = &s; continue; }
         if (s.ref.count > best->ref.count)              best = &s;      // equal count: the top-most (earlier) stays
     }
     if (best != nullptr)
@@ -1273,7 +1358,8 @@ void NazoriDocumentController::applyRoleTable (const RoleTable& t)
             auto* mod = r->getAudioModification<NazoriAudioModification>();
             // a track whose role was chosen: its own (unshared) events store that role, so a new event inherits it
             // and an event moved in from another track takes the role of the track it is on now
-            if (s.explicitRole != Role::automatic && ! t.isShared (mod) && mod->getRole() != s.resolved)
+            if (s.explicitRole != Role::automatic && ! t.isShared (mod)
+                && (mod->getRole() != s.resolved || mod->roleEpoch.load() < s.overruledEpoch))
             {
                 mod->role.store ((int) s.resolved);
                 mod->roleEpoch.store (std::max (mod->roleEpoch.load(), s.claimEpoch));
@@ -1331,13 +1417,24 @@ void NazoriDocumentController::setTrackRole (juce::ARARegionSequence* seq, Role 
         // every other track becomes a target; an event shared with the chosen track keeps the chosen role
         for (auto* other : seqs)
             if (other != seq)
+            {
                 for (auto* region : other->getPlaybackRegions<NazoriPlaybackRegion>())
                     if (auto* m = region->getAudioModification<NazoriAudioModification>(); onSeq.count (m) == 0)
                         set (m, Role::target);
+                auto& known = trackRoleOf (other);
+                known.role = Role::target;
+                known.epoch = epoch;
+                known.chosen = true;
+            }
         lastReference = seq;
+        goneReference.reset();
     }
     for (auto* m : onSeq)
         set (m, role);                          // written last: the chosen track always ends with the chosen role
+    auto& known = trackRoleOf (seq);
+    known.role = role;
+    known.epoch = epoch;
+    known.chosen = true;
     scheduleWork();
 }
 
@@ -2688,12 +2785,6 @@ uint64_t NazoriDocumentController::maxMixEpoch() const
             for (auto* m : s->getAudioModifications<NazoriAudioModification>())
                 e = std::max (e, m->mix.epoch);
     return e;
-}
-
-/** A track's name as the mix blob holds it. */
-static std::string trackName (const juce::ARARegionSequence& s)
-{
-    return utf8 (s.getName()).toStdString().substr (0, kMaxTrackName);
 }
 
 /** A track's mix from its events when it is new here (or was just restored), then its events' from it: an event that comes from
@@ -5004,6 +5095,7 @@ void NazoriDocumentController::scheduleWorkImpl()
     applyRoleTable (*table);
     propagateScales (*table);           // (P2 F5) a track's key / scale reaches its new events
     propagateMixes (*table);            // ... and so does its mix, which the table then knows
+    rememberTracks (*table);
     {
         const std::lock_guard<std::mutex> l (rolesMutex);
         roles = table;
@@ -6896,7 +6988,7 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
                 break;
             }
     const bool mayAdopt = ! established && ! paramsChosen && ! paramsAdoptedThisCycle;
-    bool adoptedNow = false;
+    bool adoptedNow = false, itsRoles = false;
 
     for (size_t i = 0; i < res.entries.size(); ++i)
     {
@@ -6905,8 +6997,13 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
         if (m == nullptr)
             continue;
         const bool fromHere = e.state.documentId == 0 || e.state.documentId == documentId;
-        m->role.store ((int) e.state.role);       // restored state: no host notification ...
-        m->roleEpoch.store (established && ! fromHere ? 0 : e.state.roleEpoch);
+        const bool guest = established && ! fromHere;      // pasted from another song: it takes the role and the key of its track
+        m->role.store ((int) (guest ? Role::automatic : e.state.role));     // restored state: no host notification ...
+        m->roleEpoch.store (guest ? 0 : e.state.roleEpoch);
+        itsRoles = itsRoles || ! established || (fromHere && m->createdInCycle < editCycle);    // (as mixRestored below)
+        if (guest)
+            for (auto* r : m->getPlaybackRegions<NazoriPlaybackRegion>())
+                r->lastTrack = 0;
         if (m->roleEpoch.load() != e.state.roleEpoch || ! fromHere)
             queueModificationNotify (m);           // ... unless what is kept now differs from what the host has
         const Params ep = e.state.params.clamped();
@@ -6990,6 +7087,10 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
         if (archiving != nullptr)
             archiving->notifyDocumentUnarchivingProgress ((float) (i + 1) / (float) res.entries.size());
     }
+    if (itsRoles)
+        forgetTrackRoles();
+    if (! established)
+        lastReference = nullptr;        // (which track was the top-most one before the song came says nothing)
     if (adoptedNow)
     {
         paramsChosen = true;
