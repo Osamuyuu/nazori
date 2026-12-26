@@ -4135,7 +4135,9 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
         }
         try
         {
-            if (s.target == nullptr)
+            const auto noAudio = [] (const auto& x) { return x.cache == nullptr; };
+            if (s.target == nullptr || std::any_of (s.refs.begin(), s.refs.end(), noAudio)
+                || std::any_of (s.editedRefs.begin(), s.editedRefs.end(), noAudio))
             {
                 t.setOutcome (JobTicket::superseded);   // built without its audio (cannot happen): not an engine error
                 return;
@@ -5301,7 +5303,12 @@ void NazoriDocumentController::scheduleWorkImpl()
                             if (buildCopySpec (*r, cur, R, *cp))
                                 submitCopy (makeCopyTicket (cp));
                         }
-                    if (! cur->consolidated)
+                    if (built != Built::ok)
+                    {
+                        // what plays is right, but some of the audio is being read again (a source that was in the host's undo
+                        // history): what is still to be made from it waits for that, which runs this again
+                    }
+                    else if (! cur->consolidated)
                     {
                         // region patches play: the full correction of the same edits follows kConsolidateMs after the
                         // event's last edit (DESIGN_edit 9.1 step 7; not while a drag runs)
