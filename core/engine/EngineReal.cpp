@@ -702,6 +702,8 @@ namespace
             pl.referenceOffsetCents = d.K;                  // K_cents (of the unfolded tracks)
             for (const auto& o : res.octaveStretches)
                 pl.octaveShifts.push_back ({ (double) o.g0 * res.stepS, (double) o.g1 * res.stepS, o.cents });
+            pl.targetFolds = engine::octaveShiftsOf (res.targetFolds, res.stepS);
+            pl.referenceFolds = engine::octaveShiftsOf (res.referenceFolds, res.stepS);
             if (const double compared = d.octaveBelowS + d.octaveSameS + d.octaveAboveS; compared > 0.0)
             {
                 pl.octaveBelowShare = d.octaveBelowS / compared;
@@ -981,6 +983,15 @@ namespace
         return at (i) * (1.0 - w) + at (i + 1) * w;
     }
 
+    /** What a track's octave folds (Plan::targetFolds, referenceFolds) add at time t. */
+    double foldAt (const std::vector<OctaveShift>& folds, double t) noexcept
+    {
+        for (const auto& f : folds)
+            if (t < f.t1)
+                return t >= f.t0 ? f.cents : 0.0;
+        return 0.0;
+    }
+
     constexpr double kMaxCurvePoints = 2.0e7;
 
     /** Points of a curve grid of 'step' over a take of 'durationS' (floor (d / step) + 1). */
@@ -1024,8 +1035,8 @@ namespace
             {
                 const double t = (double) k * step;
                 const double tau = alignment.tauAt (t);
-                const double tc = centsAt (T->f0, t);
-                const double K = havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents;
+                const double tc = centsAt (T->f0, t) + foldAt (plan.targetFolds, t);
+                const double K = (havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents) + foldAt (plan.referenceFolds, t);
                 const double rc = noRef ? kNaN : centsAt (R->f0, tau) + K + (moves != nullptr ? moves->centsAt (tau) : 0.0);
                 const double shift = havePlan ? gridInterp (plan.shiftCents, plan.step, t) : 0.0;
                 const double applied = havePlan ? gridInterp (plan.outTime, plan.step, t, true) : 0.0;
@@ -1093,6 +1104,23 @@ namespace
         pl.state = TakeState::referenceNotCovering;     // nothing treats it as corrected automatically
         pl.soundSeconds = 0.0;
         pl.edgeFadeSeconds = cfg.edgeFadeS;             // Plan.edge_fade_s (debug['edges'] empty: no gap, nothing lost)
+        if (! tgtOctave.empty())                        // the layers' pitch is the folded track's, as the notes' is
+        {
+            const size_t n = pl.outTime.size();
+            const planner::F0Input f0 = takeInputOf (tgt).f0;
+            std::vector<double> t (n), raw (n);
+            for (size_t k = 0; k < n; ++k)
+            {
+                t[k] = (double) k * pl.step;
+                raw[k] = planner::detail::centsAt (f0, t[k]);
+            }
+            std::vector<double> change = raw;
+            planner::detail::foldOctaveSpans (change, t, engine::plannerSpans (tgtOctave));
+            for (size_t k = 0; k < n; ++k)
+                change[k] = std::isfinite (raw[k]) ? change[k] - raw[k] : 0.0;
+            const std::vector<uint8_t> none (n, 0);
+            pl.targetFolds = engine::octaveShiftsOf (planner::detail::foldStretches (change, none, none), pl.step);
+        }
         pl.layers = std::move (layers);
         out = std::move (pl);
         return Status::ok;

@@ -1811,6 +1811,38 @@ double centsAt (const F0Input& f0, double t) noexcept
     return (1.0 - w) * f0.f0Cents[i0] + w * f0.f0Cents[i1];
 }
 
+std::vector<OctaveStretch> foldStretches (const std::vector<double>& change, const Mask& used, const Mask& compared)
+{
+    std::vector<OctaveStretch> out;
+    const size_t n = change.size();
+    auto octaves = [&] (size_t k) { return std::floor (change[k] / 1200.0 + 0.5); };
+    for (size_t a = 0, b = 0; a < n; a = b)
+    {
+        const double oct = octaves (a);
+        bool on = true, asked = false;
+        for (b = a; b < n && octaves (b) == oct; ++b)
+            if (compared[b] && ! asked)
+            {
+                on = used[b] != 0;
+                asked = true;
+            }
+        if (oct == 0.0)
+            continue;
+        for (size_t k = a; k < b; ++k)
+        {
+            if (compared[k])
+                on = used[k] != 0;
+            if (! on)
+                continue;
+            if (! out.empty() && out.back().g1 == (int64_t) k && out.back().cents == 1200.0 * oct)
+                ++out.back().g1;
+            else
+                out.push_back ({ (int64_t) k, (int64_t) k + 1, 1200.0 * oct });
+        }
+    }
+    return out;
+}
+
 // mirrors plan.fold_octave_spans
 int64_t foldOctaveSpans (std::vector<double>& out, const std::vector<double>& tt, const std::vector<OctaveSpan>& spans)
 {

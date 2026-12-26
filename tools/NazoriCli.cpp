@@ -37,6 +37,9 @@
 //   NazoriCli ceiling                                     the level match on a quiet take against a loud reference, transposed
 //                                                         too: never above -1 dBFS, never below the take without it, the same
 //                                                         in a full render, an edit's patches and those of Job::published
+//   NazoriCli folds                                       takes sung lower than the pitch tracker looks (it finds them an
+//                                                         octave up, the renderer's check puts them right): the curves are
+//                                                         drawn where the plan, the notes and the sound are
 //   NazoriCli numbers                                     doubles from and to text (core/dsp/NumberText), the way of
 //                                                         this system's library against the one without <charconv>
 //   NazoriCli restore ref.wav tgt.wav [--threads N] [--offset S] [options]
@@ -3348,6 +3351,130 @@ namespace
     }
 
     //==============================================================================
+    /** What the editor draws where the pitch tracker is an octave off and the plan knows it (OctaveSpan): a voice below the
+        tracker's range whose odd harmonics are weak. Of the target alone too, and after an edit. */
+    int cmdFolds()
+    {
+        Battery b;
+        const double sr = 44100.0, pi = 3.141592653589793;
+        auto sung = [&] (double detune)
+        {
+            const double cents[] = { 0, 200, 400, 200 };
+            std::vector<float> x ((size_t) (4.0 * sr));
+            double phase = 0.0;
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = (double) i / sr, in = t - std::floor (t);
+                if (in < 0.1 || in > 0.9)
+                    continue;
+                phase = std::fmod (phase + 36.0 * std::pow (2.0, (cents[(size_t) t] + detune) / 1200.0) / sr, 1.0);
+                double v = 0.0;
+                for (int h = 1; h <= 30; ++h)
+                    v += (h % 2 != 0 ? 0.25 : 1.0) / (double) h * std::sin (2.0 * pi * h * phase + 0.3 * h * h);
+                x[i] = (float) (0.15 * v * std::min (1.0, std::min (in - 0.1, 0.9 - in) / 0.03));
+            }
+            return x;
+        };
+        const std::vector<float> one = sung (0.0), two = sung (-40.0);
+        const float* r[1] = { one.data() };
+        const float* t[1] = { two.data() };
+        Job job;
+        job.reference = Take { r, 1, (int64_t) one.size(), sr };
+        job.target = Take { t, 1, (int64_t) two.size(), sr };
+        job.keepLayers = true;
+        for (const bool alone : { false, true })
+        {
+            const std::string at = alone ? "a take without a reference: " : "a pair: ";
+            job.noReference = alone;
+            JobResult res;
+            const Status s = correct (job, res);
+            b.expect ((at + "corrected").c_str(), s, Status::ok);
+            if (s != Status::ok || res.plan.layers == nullptr || res.notes.notes.empty() || res.audio.empty())
+                continue;
+            const auto& track = res.targetAnalysis.data->f0;
+            auto look = [&] (const std::string& what, const Plan& plan, const Curves& c, const std::vector<float>* audio)
+            {
+                const AutomaticLayers& L = *plan.layers;
+                const auto every = (size_t) std::llround (c.step / plan.step);
+                int up = 0, points = 0, target = 0, corrected = 0, reference = 0, seen = 0, offNote = 0;
+                double atPeriod = 0.0, atHalf = 0.0;
+                for (size_t k = 0; k < c.size() && k * every < L.c.size(); ++k)
+                {
+                    const size_t g = k * every, frame = (size_t) std::llround ((double) k * c.step / track.hopS);
+                    if (! std::isfinite (c.target[k]) || frame >= track.size())
+                        continue;
+                    ++points;
+                    up += std::fabs (track.f0Cents[frame] - 1200.0 - L.c[g]) < 1.0 ? 1 : 0;
+                    target += std::fabs (c.target[k] - L.c[g]) < 1.0 ? 1 : 0;
+                    corrected += std::fabs (c.corrected[k] - L.c[g] - plan.shiftCents[g]) < 1.0 ? 1 : 0;
+                    reference += alone ? std::isnan (c.reference[k]) : std::fabs (c.reference[k] - L.r[g]) < 1.0;
+                    for (const Note& n : res.notes.notes)
+                        if ((double) k * c.step > n.t0 && (double) k * c.step < n.t1)
+                            offNote += std::fabs (c.target[k] - n.centre) > 100.0 ? 1 : 0;
+                    // the sound where the corrected pitch is drawn repeats at that pitch, not at the octave above it
+                    const double period = sr / (440.0 * std::pow (2.0, ((double) c.corrected[k] - 6900.0) / 1200.0));
+                    const auto q = (int64_t) std::llround (((double) k * c.step + c.applied[k]) * sr), lag = (int64_t) std::llround (period), n = 2 * lag;
+                    if (audio == nullptr || q < n || q + n + lag >= (int64_t) audio->size())
+                        continue;
+                    auto alike = [&] (int64_t d)
+                    {
+                        double xy = 0.0, xx = 0.0, yy = 0.0;
+                        for (int64_t i = q - n / 2; i < q + n / 2; ++i)
+                        {
+                            const double x = (*audio)[(size_t) i], y = (*audio)[(size_t) (i + d)];
+                            xy += x * y;
+                            xx += x * x;
+                            yy += y * y;
+                        }
+                        return xx > 0.0 && yy > 0.0 ? xy / std::sqrt (xx * yy) : 0.0;
+                    };
+                    const double whole = alike (lag), half = alike (lag / 2);
+                    if (whole != 0.0)
+                    {
+                        atPeriod += whole;
+                        atHalf += half;
+                        ++seen;
+                    }
+                }
+                b.expectTrue ((at + what + "the tracker is an octave up").c_str(), points > 200 && up >= points - 4, std::to_string (up) + " of " + std::to_string (points) + " points");
+                b.expectTrue ((at + what + "the pitch of the take, the corrected one and the reference's are drawn where the plan has them").c_str(),
+                              target >= points - 8 && corrected >= points - 8 && reference >= points - 8,   // (a note's ends are not compared: folded with it)
+                              std::to_string (target) + ", " + std::to_string (corrected) + ", " + std::to_string (reference) + " of " + std::to_string (points) + " points");
+                b.expectTrue ((at + what + "... on the notes").c_str(), offNote == 0, std::to_string (offNote) + " points beside them");
+                if (audio != nullptr)
+                {
+                    char text[120];
+                    std::snprintf (text, sizeof text, "(%.3f at the drawn period, %.3f at half of it)", atPeriod / std::max (1, seen), atHalf / std::max (1, seen));
+                    b.expectTrue ((at + what + "... and where the sound is").c_str(), seen > 150 && atPeriod > 0.97 * seen && atPeriod > atHalf + 0.03 * seen, text);
+                }
+            };
+            look ("", res.plan, res.curves, &res.audio[0]);
+            const Note& note = res.notes.notes[res.notes.notes.size() / 2];
+            RegionJob region;
+            region.target = job.target;
+            region.targetAnalysis = &res.targetAnalysis;
+            region.referenceAnalysis = alone ? nullptr : &res.referenceAnalysis;
+            region.alignment = &res.alignment;
+            region.previous = &res.plan;
+            region.targetOctaveSpans = res.targetOctaveSpans;
+            region.refs = res.refs;
+            NoteEdit e;
+            e.t0 = note.t0;
+            e.t1 = note.t1;
+            e.centreWhenEdited = note.centre;
+            e.set = NoteProp::centre;
+            e.centre = note.centre + 300.0;
+            region.edits.notes.push_back (e);
+            RegionResult moved;
+            b.expect ((at + "a note moved").c_str(), renderRegion (region, moved), Status::ok);
+            if (moved.plan.layers != nullptr)
+                look ("a note moved: ", moved.plan, moved.curves, nullptr);
+        }
+        std::printf ("RESULT status=%s checks=%d failed=%d\n", b.failed == 0 ? "ok" : "failed", b.total, b.failed);
+        return b.failed == 0 ? 0 : 4;
+    }
+
+    //==============================================================================
     /** What reopening a song costs with the analyses stored in the archive (DESIGN.md 8), and what storing the
         alignment (the tau map) as well would save: analyse both takes, serialise, deserialise, analyse with the
         restored analyses (features only), align the restored analyses, compare with the fresh alignment, and the size
@@ -3488,6 +3615,8 @@ int main (int argc, char* argv[])
         return cmdOverlap();
     if (cmd == "ceiling")
         return cmdCeiling();
+    if (cmd == "folds")
+        return cmdFolds();
     if (cmd == "numbers")
         return cmdNumbers();
     const bool sub = cmd == "correct" || cmd == "analyse" || cmd == "align" || cmd == "curves" || cmd == "cache"

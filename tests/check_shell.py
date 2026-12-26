@@ -564,6 +564,7 @@ def check_cli(build: Path, work: Path):
     for command, what in (
             ("overlap", "C two edited events of the reference over each other: the later one alone is followed, its level too"),
             ("ceiling", "C the level match never lifts the rendered sound above -1 dBFS, transposed too, and never lowers it; an edit's patches are the full render"),
+            ("folds", "C where the pitch tracker is an octave off and the plan knows it, the curves lie where the plan, the notes and the sound are"),
     ):
         code, out = run([cli, command])
         r = parse_result(out)

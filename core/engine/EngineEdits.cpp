@@ -140,6 +140,15 @@ std::vector<planner::OctaveSpan> plannerSpans (const std::vector<OctaveSpan>& sp
     return out;
 }
 
+std::vector<OctaveShift> octaveShiftsOf (const std::vector<planner::OctaveStretch>& folds, double stepS)
+{
+    std::vector<OctaveShift> out;
+    out.reserve (folds.size());
+    for (const auto& o : folds)
+        out.push_back ({ ((double) o.g0 - 0.5) * stepS, ((double) o.g1 - 0.5) * stepS, o.cents });
+    return out;
+}
+
 Status segment (const AnalysisData& d, const std::vector<OctaveSpan>& spans, const TakeEdits& edits, NoteList& out,
                 std::string* error)
 {

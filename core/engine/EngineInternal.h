@@ -65,6 +65,10 @@ edit::SegInput segInputOf (const AnalysisData& d) noexcept;
 /** The engine's octave spans as the planner's (the fields plan.fold_octave_spans reads). */
 std::vector<planner::OctaveSpan> plannerSpans (const std::vector<OctaveSpan>& spans);
 
+/** The planner's folds (PlanResult::targetFolds) in seconds, from half a grid step before their first point to half a step
+    before the point after the last. */
+std::vector<OctaveShift> octaveShiftsOf (const std::vector<planner::OctaveStretch>& folds, double stepS);
+
 /** edit::segmentNotes with the edits' boundary edits and the spans of their note edits (edit::keptSpans);
     invalidArgument (reason in *error) for unusable input. */
 Status segment (const AnalysisData& d, const std::vector<OctaveSpan>& spans, const TakeEdits& edits, NoteList& out,

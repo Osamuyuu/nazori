@@ -501,6 +501,10 @@ struct Plan
     std::vector<OctaveShift> octaveShifts;
     /** referenceOffsetCents and the octave of the stretch t lies in. */
     double referenceOffsetAt (double t) const noexcept;
+    /** Where the plan took the pitch track of the target / of the reference (at tau (t)) to be an octave off (OctaveSpan; sorted,
+        disjoint, seconds of the target take; usually none) and what puts it right there: makeCurves draws the tracks with it.
+        Without a reference (Job::noReference): the target's spans as the notes have them. */
+    std::vector<OctaveShift> targetFolds, referenceFolds;
     /** The share (0..1) of the compared voiced sound the target sings an octave or more below / above the reference; NaN =
         not computed. */
     double octaveBelowShare = std::numeric_limits<double>::quiet_NaN();
@@ -569,8 +573,8 @@ struct Curves
 {
     double step = 0.01;
     double start = 0.0;
-    std::vector<float> reference;       // reference pitch (cents) at tau(t), plus Plan::referenceOffsetCents
-    std::vector<float> target;          // target pitch (cents)
+    std::vector<float> reference;       // reference pitch (cents) at tau(t), plus Plan::referenceOffsetCents; both tracks
+    std::vector<float> target;          // target pitch (cents)              with the plan's octave folds in them
     std::vector<float> corrected;       // target pitch + plan shift (cents); drawn at t + applied
     std::vector<float> displacement;    // seconds: the alignment's wanted displacement tau(t) - t - offset
     std::vector<float> confidence;      // 0..1: the alignment's confidence at t

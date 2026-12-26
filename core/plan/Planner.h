@@ -363,6 +363,9 @@ struct PlanResult
     std::vector<double> shiftSlow, shiftFast;
     /** PlanOptions::octavePerStretch: the stretches in another octave than the rest (sorted, disjoint; usually none). */
     std::vector<OctaveStretch> octaveStretches;
+    /** C++ only, for the display: where the plan took the target's / the reference's track to be an octave off (sorted,
+        disjoint; foldStretches, PlannerParts.h), and what puts it right there (-1200 or +1200 c). */
+    std::vector<OctaveStretch> targetFolds, referenceFolds;
     PlanDebug debug;
     /** The automatic layers at unit strength (DESIGN_edit.md 7.2; edit.automatic_layers of this plan): made only with
         PlanOptions::layers, null otherwise. Shared, immutable once returned. */

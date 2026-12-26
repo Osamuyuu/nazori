@@ -263,7 +263,9 @@ The curves travel with the render snapshot (`CorrectedRender::curves`, computed 
 `PluginEditor` shows those of the selected target track:
 
 - the reference (mapped through tau, + K), the original pitch and the corrected pitch; the corrected curve is drawn only
-  where it differs from the original (pitch or position), at `t + applied`;
+  where it differs from the original (pitch or position), at `t + applied`. Where a pitch track is an octave off and the
+  plan took it so (`Plan::targetFolds`, `referenceFolds`, from the octave spans), it is drawn in the octave the plan, the
+  notes and the sound are in; a point the plan did not compare goes with the ones beside it in the same span;
 - the strip shows the alignment's displacement as min / max per pixel column, on a background shaded by the alignment's
   confidence (16 shades), and the plan's applied displacement as a second, thinner line when it is not 0.
 
@@ -331,6 +333,7 @@ NazoriCli invalid                                     invalid arguments and corr
 NazoriCli states [DIR]                                refineTakeState and the state strings (22 checks)
 NazoriCli overlap                                     two edited events of the reference over each other (section 17)
 NazoriCli ceiling                                     the level match on the rendered sound (section 17)
+NazoriCli folds                                       the curves where a pitch track is an octave off (section 5.1)
 NazoriCli edit ref.wav tgt.wav edits.json out.wav     an edit as the plug-in makes it (section 15.7)
 NazoriCli notes ref.wav tgt.wav                       the note editor's questions (sections 15.7, 16.3)
 ```
@@ -417,9 +420,6 @@ of the engine's plan gives the engine's audio.
   (`port_plan.md`): 54 MB for 5 minutes, 1.9 GB for 3 hours. It runs between the octave checks and the render, each of
   which asks.
 - **The octave spans are computed even when the plan will be gated** (as `pipeline.correct` does).
-- **The corrected curve where an octave fold applied**: `makeCurves` draws `target + shift` with the target's track
-  unfolded; where the plan folded a frame by 1200 c, the drawn corrected pitch is 1200 c off the sound there. The sound is
-  right. Drawing needs the folds from the plan.
 - **The level match at a cut beside a peak**: where a take is cut in two, each event finds the limit on the rendered sound
   (section 17) on its own render. A peak right beside the cut holds the gain back on its own side only, so the gain can
   step there by what the peak was over -1 dBFS.
