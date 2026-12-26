@@ -13,6 +13,7 @@ struct Palette
 {
     bool light = true;
     juce::Colour bg, header, panel, panelLine, text, textDim;
+    juce::Colour well;                                         // what a value's arc or bar lies in (at least 3 : 1 to it)
     juce::Colour button, buttonOn, buttonText, buttonTextOn, accent;
     juce::Colour reference, target, corrected, grid;          // the pitch view's curves
     juce::Colour ok, busy, error;
@@ -26,6 +27,14 @@ const char* themeName (ThemeId) noexcept;
 /** The theme in effect for every Nazori editor in this process (message thread). */
 ThemeId currentTheme() noexcept;
 const Palette& pal() noexcept;
+
+/** The contrast of two opaque colours (1 .. 21, as the WCAG counts it). */
+float contrast (juce::Colour, juce::Colour) noexcept;
+/** 'c', made darker or lighter (the same hue) until it has at least this contrast against 'on': for the colours a host gives its
+    tracks. */
+juce::Colour withContrast (juce::Colour c, juce::Colour on, float ratio);
+/** A colour of something that is switched off now: weaker, still readable (at least 3 : 1). */
+juce::Colour faded (juce::Colour) noexcept;
 
 /** The UI scales offered in the settings menu. */
 constexpr float kScales[] = { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };

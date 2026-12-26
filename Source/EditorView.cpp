@@ -509,7 +509,7 @@ void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
     const auto c = r.getCentre();
     const float s = juce::jmin (r.getWidth(), r.getHeight()) * 0.5f;     // half the icon's box
     const float lw = juce::jmax (1.6f, s * 0.15f);
-    g.setColour (p.text.withMultipliedAlpha (on ? 1.0f : 0.35f));
+    g.setColour (on ? p.text : faded (p.text));
     const juce::PathStrokeType stroke (lw, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
     juce::Path path;
     auto arrowHead = [&path] (juce::Point<float> tip, juce::Point<float> dir, float size)
@@ -763,6 +763,8 @@ void ShareBar::paint (juce::Graphics& g)
         g.reduceClipRegion (r.withWidth (w).getSmallestIntegerContainer());
         g.setColour (p.accent.withAlpha (0.24f));
         g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (p.accent);                             // (where the value is: the fill alone is too faint to read it off)
+        g.fillRect (juce::Rectangle<float> (r.getX() + w - 2.5f, r.getY(), 2.5f, r.getHeight()));
     }
     g.setColour (isMouseOverOrDragging() ? p.accent : p.panelLine);
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
@@ -982,7 +984,7 @@ void TrackRow::paint (juce::Graphics& g)
     if (view.role == Role::target && (busy || view.state == TrackState::done))
     {
         const auto bar = juce::Rectangle<float> (14.0f, r.getBottom() - 6.0f, r.getWidth() - 22.0f, 3.0f);
-        g.setColour (p.panelLine);
+        g.setColour (p.well);
         g.fillRect (bar);
         g.setColour (view.state == TrackState::done ? p.ok : p.busy);
         g.fillRect (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, view.state == TrackState::done ? 1.0f : view.progress)));
@@ -1384,22 +1386,22 @@ void CurveView::paint (juce::Graphics& g)
             ++nDiffer;
         }
     }
-    drawCurve (cv.target, false, p.target, 1.4f);
-    drawCurve (cv.reference, false, p.reference, 1.8f);
+    drawCurve (cv.target, false, p.target, 2.0f);
+    drawCurve (cv.reference, false, p.reference, 2.2f);
     lastCorrectedDrawn = false;
     lastCorrectedPoints = 0;
     if (nDiffer > 0)
     {
         const int before = lastPointsDrawn;
-        drawCurve (cv.corrected, true, p.corrected, 2.0f, &differs);
+        drawCurve (cv.corrected, true, p.corrected, 2.4f, &differs);
         lastCorrectedPoints = lastPointsDrawn - before;
         lastCorrectedDrawn = lastCorrectedPoints > 0;
     }
 
     // timing strip: the alignment's displacement (how far the target is from the reference, ms, +-maxShift), on a
     // background shaded by the alignment's confidence per pixel column (the strongest in the column); where the plan
-    // moves the content (applied, 0 while it is the identity) a thinner line in the corrected colour
-    g.setColour (p.grid);
+    // moves the content (applied, 0 while it is the identity) a line in the corrected colour over it
+    g.setColour (p.well);
     g.fillRoundedRectangle (shiftStrip, 3.0f);
     lastShadedColumns = 0;
     if (! cv.confidence.empty())
@@ -1423,7 +1425,7 @@ void CurveView::paint (juce::Graphics& g)
                 ++c1;
             if (q > 0)
             {
-                g.setColour (p.accent.withAlpha (0.06f + 0.30f * (float) q / 16.0f));
+                g.setColour (p.accent.withAlpha (0.03f + 0.17f * (float) q / 16.0f));
                 g.fillRect (juce::Rectangle<float> (plot.getX() + (float) c0, shiftStrip.getY() + 1.0f, (float) (c1 - c0),
                                                     shiftStrip.getHeight() - 2.0f));
                 lastShadedColumns += c1 - c0;
@@ -1483,12 +1485,12 @@ void CurveView::paint (juce::Graphics& g)
             ++lastStripLines;
     };
     if (! cv.displacement.empty())
-        strokeStrip (cv.displacement, p.accent, 1.4f);
+        strokeStrip (cv.displacement, p.textDim, 2.0f);
     bool anyApplied = false;
     for (float a : cv.applied)
         anyApplied = anyApplied || (std::isfinite (a) && a != 0.0f);
     if (anyApplied)
-        strokeStrip (cv.applied, p.corrected, 1.0f);
+        strokeStrip (cv.applied, p.corrected, 2.0f);
 }
 
 //==============================================================================
@@ -2235,7 +2237,7 @@ void MainView::applyTheme()
     legendTarget.setColour (juce::Label::textColourId, p.target);
     legendCorrected.setColour (juce::Label::textColourId, p.corrected);
     hintLabel.setColour (juce::Label::textColourId, p.barText);
-    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.75f));
+    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.85f));
     trackList.setTracks (state.tracks, state.selectedTrack);
     if (notePanel != nullptr && hasState)
         notePanel->setState (state);    // its colours come from the palette
@@ -2371,7 +2373,7 @@ void NoticeView::applyTheme()
     titleLabel.setColour (juce::Label::textColourId, p.text);
     bodyLabel.setColour (juce::Label::textColourId, p.text);
     hintLabel.setColour (juce::Label::textColourId, p.barText);
-    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.75f));
+    versionLabel.setColour (juce::Label::textColourId, p.barText.withAlpha (0.85f));
     repaint();
 }
 

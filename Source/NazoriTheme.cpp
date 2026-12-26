@@ -1,6 +1,7 @@
 #include "NazoriTheme.h"
 
 #include <atomic>
+#include <cmath>
 
 namespace nazori::ui
 {
@@ -39,24 +40,25 @@ namespace
         p.panel = c (0xfffff8fa);
         p.panelLine = c (0xffdcb6c2);
         p.text = c (0xff4f2836);
-        p.textDim = c (0xff7f5767);
+        p.textDim = c (0xff74495a);
+        p.well = c (0xffedd9df);
         p.button = c (0xfffffdfb);
-        p.buttonOn = c (0xffe0789c);
+        p.buttonOn = c (0xffc23f70);
         p.buttonText = c (0xff5a2e3f);
         p.buttonTextOn = c (0xffffffff);
-        p.accent = c (0xffd9608a);
-        p.reference = c (0xff2f7fb8);
-        p.target = c (0xff9a8a90);
-        p.corrected = c (0xffd23f72);
+        p.accent = c (0xffc94a78);
+        p.reference = c (0xff21699d);
+        p.target = c (0xff6f5f67);
+        p.corrected = c (0xffbd2a5f);
         p.grid = c (0xffecd5dc);
-        p.ok = c (0xff3c8a54);
-        p.busy = c (0xffc07a1c);
-        p.error = c (0xffc0302e);
+        p.ok = c (0xff287041);
+        p.busy = c (0xff8b5407);
+        p.error = c (0xffb02826);
         p.bar = c (0xfffbe4ec);
         p.barText = c (0xff5a3947);
         p.popupBg = c (0xfffff7fa);
         p.popupText = c (0xff5a3947);
-        p.popupHeader = c (0xff7f5767);
+        p.popupHeader = c (0xff74495a);
         p.popupHighlight = c (0xfff9d6e2);
         p.popupHighlightText = c (0xff4a2633);
         p.editorBg = c (0xffffffff);
@@ -74,13 +76,14 @@ namespace
         p.panelLine = c (0xff2f3440);
         p.text = c (0xffe6e1d4);
         p.textDim = c (0xffa49f93);
+        p.well = c (0xff2f3440);
         p.button = c (0xff262b35);
         p.buttonOn = c (0xfff2a93b);
         p.buttonText = c (0xffe6e1d4);
         p.buttonTextOn = c (0xff1a1508);
         p.accent = c (0xfff2a93b);
         p.reference = c (0xff6fb3e8);
-        p.target = c (0xff7d8290);
+        p.target = c (0xff8d93a3);
         p.corrected = c (0xfff2a93b);
         p.grid = c (0xff2a2f3a);
         p.ok = c (0xff7cc48c);
@@ -110,6 +113,29 @@ const char* themeName (ThemeId id) noexcept { return id == ThemeId::Dark ? "Dark
 ThemeId currentTheme() noexcept { return gTheme.load() == (int) ThemeId::Dark ? ThemeId::Dark : ThemeId::Sakura; }
 
 const Palette& pal() noexcept { return paletteFor (currentTheme()); }
+
+float contrast (juce::Colour a, juce::Colour b) noexcept
+{
+    auto luminance = [] (juce::Colour x)
+    {
+        auto lin = [] (float v) { return v <= 0.04045f ? v / 12.92f : std::pow ((v + 0.055f) / 1.055f, 2.4f); };
+        return 0.2126f * lin (x.getFloatRed()) + 0.7152f * lin (x.getFloatGreen()) + 0.0722f * lin (x.getFloatBlue());
+    };
+    const float la = luminance (a), lb = luminance (b);
+    return (juce::jmax (la, lb) + 0.05f) / (juce::jmin (la, lb) + 0.05f);
+}
+
+juce::Colour withContrast (juce::Colour col, juce::Colour on, float ratio)
+{
+    const auto end = contrast (juce::Colours::black, on) > contrast (juce::Colours::white, on) ? juce::Colours::black : juce::Colours::white;
+    const auto solid = col.withAlpha (1.0f);
+    for (float t = 0.0f; t < 1.0f; t += 0.04f)
+        if (const auto x = solid.interpolatedWith (end, t); contrast (x, on) >= ratio)
+            return x;
+    return end;
+}
+
+juce::Colour faded (juce::Colour col) noexcept { return col.withMultipliedAlpha (pal().light ? 0.64f : 0.52f); }
 
 //==============================================================================
 juce::File ThemeManager::getSettingsFile()

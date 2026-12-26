@@ -3820,14 +3820,14 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         return columns;
     };
     const double started = juce::Time::getMillisecondCounterHiRes();
-    stats.referenceColumns = draw (cv.reference, p.reference.withAlpha (0.85f), 1.2f);
+    stats.referenceColumns = draw (cv.reference, p.reference, 2.0f);
     if (showOriginal)
-        stats.originalColumns = draw (cv.original, p.target, 1.3f);
-    stats.correctedColumns = draw (cv.corrected, p.corrected, 1.9f);
+        stats.originalColumns = draw (cv.original, p.target, 2.0f);
+    stats.correctedColumns = draw (cv.corrected, p.corrected, 2.4f);
     stats.curvesMs = (float) (juce::Time::getMillisecondCounterHiRes() - started);
 
     // outlines, selection, pinned badges (over the curves)
-    const auto colour = context.noteColour;
+    const auto colour = withContrast (context.noteColour, p.panel, 3.2f);      // (a pale track colour of the host: darker here)
     juce::Path outlines, selectedOutlines;
     const double uLeft = timeForX (paintFrom) - 0.05, uRight = timeForX (paintTo) + 0.05;
     const int first = firstVisibleNote (e, uLeft);
@@ -4002,8 +4002,8 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
             }
         }
     }
-    g.setColour (colour.withAlpha (0.85f));
-    strokePieces (g, outlines, juce::PathStrokeType (1.0f));
+    g.setColour (colour);
+    strokePieces (g, outlines, juce::PathStrokeType (1.2f));
     g.setColour (p.text);
     strokePieces (g, selectedOutlines, juce::PathStrokeType (2.0f));
 }
@@ -4107,7 +4107,7 @@ void NoteEditorView::paintDragOverlay (juce::Graphics& g, juce::Rectangle<float>
 void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip, const EditView& e)
 {
     const auto& p = pal();
-    g.setColour (p.grid);
+    g.setColour (p.well);
     g.fillRoundedRectangle (strip, 3.0f);
     const auto& cv = e.curves;
     const int columns = juce::jmax (1, (int) strip.getWidth());
@@ -4141,7 +4141,7 @@ void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip
                 ++c1;
             if (q > 0)
             {
-                g.setColour (p.accent.withAlpha (0.05f + 0.25f * (float) q / 8.0f));
+                g.setColour (p.accent.withAlpha (0.03f + 0.17f * (float) q / 8.0f));
                 g.fillRect (juce::Rectangle<float> (strip.getX() + (float) c0, strip.getY() + 1.0f, (float) (c1 - c0), strip.getHeight() - 2.0f));
             }
             c0 = c1;
@@ -4171,8 +4171,8 @@ void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip
                 path.lineTo (x, y);
             started = true;
         }
-        g.setColour (p.accent);
-        strokePieces (g, path, juce::PathStrokeType (1.2f));
+        g.setColour (p.corrected);
+        strokePieces (g, path, juce::PathStrokeType (2.0f));
     }
     // protected areas in the strip too
     for (const auto& a : e.protectedAreas)
@@ -4310,7 +4310,8 @@ void ValueField::paint (juce::Graphics& g)
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
     if (! isBeingEdited())
     {
-        g.setColour (findColour (juce::Label::textColourId).withMultipliedAlpha (isEnabled() ? 1.0f : 0.5f));
+        const auto textColour = findColour (juce::Label::textColourId);
+        g.setColour (isEnabled() ? textColour : faded (textColour));
         g.setFont (getFont());
         g.drawText (getText(), getBorderSize().subtractedFrom (getLocalBounds()), getJustificationType(), false);
     }
@@ -5552,7 +5553,7 @@ void PitchBox::refresh()
     cents.setEditable (false, usable, false);
     cents.setWantsKeyboardFocus (false);        // (setEditable asks for it) typing opens an editor that takes it itself
     for (auto id : { juce::Label::textColourId, juce::Label::textWhenEditingColourId })
-        cents.setColour (id, p.text.withMultipliedAlpha (usable ? 1.0f : 0.45f));
+        cents.setColour (id, usable ? p.text : faded (p.text));
 }
 
 int PitchBox::getIdealWidth() const

@@ -57,7 +57,7 @@ void NazoriLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w
 
     juce::Path bgArc;
     bgArc.addCentredArc (centre.x, centre.y, arcR, arcR, 0.0f, startAngle, endAngle, true);
-    g.setColour (p.panelLine);
+    g.setColour (p.well);
     g.strokePath (bgArc, juce::PathStrokeType (track, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
     // bipolar parameters (transpose) are filled from the centre
@@ -78,7 +78,7 @@ void NazoriLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w
     g.drawEllipse (centre.x - knobR, centre.y - knobR, knobR * 2.0f, knobR * 2.0f, 1.0f);
     const juce::Point<float> tip (centre.x + std::sin (angle) * knobR * 0.8f, centre.y - std::cos (angle) * knobR * 0.8f);
     g.setColour (p.text);
-    g.drawLine ({ centre, tip }, 2.2f);
+    g.drawLine ({ centre, tip }, juce::jmax (2.2f, radius * 0.085f));
 }
 
 void NazoriLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& bgColour,
@@ -104,7 +104,7 @@ void NazoriLookAndFeel::drawButtonText (juce::Graphics& g, juce::TextButton& b, 
 {
     g.setFont (getTextButtonFont (b, b.getHeight()));
     const auto colour = b.findColour (b.getToggleState() ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId);
-    g.setColour (colour.withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.45f));
+    g.setColour (b.isEnabled() ? colour : faded (colour));
     g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred, false);
 }
 
