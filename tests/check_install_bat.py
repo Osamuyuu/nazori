@@ -7,8 +7,9 @@ exit code 0 = every check passes
 The copies differ from the real scripts in three lines only: the destination (a temp folder), the
 "am I administrator" test (replaced by a command with a fixed answer; left as it is when this already runs
 as administrator), and the line that restarts the script with administrator rights (replaced by a marker
-file, so the test can see whether that line was reached).
+file, so the test can see whether that line was reached; what the folder checks do with it is told there).
 """
+import contextlib
 import ctypes
 import os
 import re
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import winreg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(HERE, "..", "packaging", "windows")
@@ -28,14 +30,16 @@ def check(what, ok, detail=""):
     print(f"[{'OK  ' if ok else 'FAIL'}] {what}" + (f"  ({detail})" if detail else ""), flush=True)
 
 
-def script(kind):
+def script_name(kind):
     """The installer (kind 0) or uninstaller (kind 1): told apart by content, the file names are not ASCII."""
     for name in sorted(os.listdir(SRC)):
-        if name.lower().endswith(".bat"):
-            text = open(os.path.join(SRC, name), "rb").read().decode("ascii")
-            if ("xcopy" in text) == (kind == 0):
-                return text
+        if name.lower().endswith(".bat") and (b"xcopy" in open(os.path.join(SRC, name), "rb").read()) == (kind == 0):
+            return name
     raise RuntimeError("script not found in " + SRC)
+
+
+def script(kind):
+    return open(os.path.join(SRC, script_name(kind)), "rb").read().decode("ascii")
 
 
 IS_ADMIN = subprocess.run("fltmc", shell=True, capture_output=True).returncode == 0
@@ -132,6 +136,8 @@ def unlock(h):
 NEW, OLD = b"new plug-in " * 1000, b"old plug-in " * 700
 dll = os.path.join("Contents", "x86_64-win", "Nazori.vst3")
 info = os.path.join("Contents", "Resources", "moduleinfo.json")
+new_state, old_state = {dll: NEW, info: b"new version"}, {dll: OLD, info: b"old version"}
+ADVICE = "simple place such as C:\\Nazori and run it again"
 admin = None if IS_ADMIN else True
 print("running as administrator: " + ("yes (the real administrator test is used)" if IS_ADMIN else "no (the test is answered 'yes')"))
 
@@ -150,7 +156,7 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
     unlock(h)
     still_old = open(os.path.join(dst, dll), "rb").read() == OLD
     check("plug-in in use (file locked): the old file is still there ...", still_old)
-    check("... and the installer says so instead of [OK]", "[OK]" not in out and "[FAIL]" in out and "in use" in out,
+    check("... and the installer says so instead of [OK]", "[OK]" not in out and "[FAIL]" in out and "in use" in out and ADVICE not in out,
           " / ".join(l.strip() for l in out.strip().splitlines()[-2:]))
     out = run(bat, "/nopause")
     check("after the host is closed the same installer replaces it", "[OK] Installed" in out and open(os.path.join(dst, dll), "rb").read() == NEW)
@@ -169,6 +175,20 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
     out = run(bat, "/nopause")
     check("installer without rights: asks once, then verifies", os.path.exists(marker) and open(marker).read().count("relaunch") == 1
           and "[OK] Installed" in out)
+    os.remove(marker)
+
+    # the restarted copy did nothing (it does not see the user's network drives, for example): say what to do, not only "in use"
+    open(os.path.join(dst, dll), "wb").write(OLD)
+    out = run(bat, "/nopause")
+    check("installer: the administrator step changed nothing: [FAIL] and what to do about the folder", "[FAIL]" in out and "[OK]" not in out
+          and ADVICE in out, out.strip().splitlines()[-1] if out.strip() else "no output")
+    shutil.rmtree(dst)
+    out = run(bat, "/nopause")
+    check("  ... the same on a first install", "[FAIL] Not found" in out and ADVICE in out)
+    shutil.copytree(os.path.join(work, "Nazori.vst3"), dst)
+    ubat, dst, marker = make(work, script(1), False)
+    out = run(ubat, "/nopause")
+    check("  ... the same for the uninstaller", "[FAIL]" in out and "[OK]" not in out and ADVICE in out and os.path.exists(dst))
     os.remove(marker)
 
     ubat, dst, marker = make(work, script(1), False)
@@ -200,7 +220,6 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
     system = os.path.join(os.environ["SystemRoot"], "System32")
     real_old = open(os.path.join(system, "version.dll"), "rb").read()   # a real DLL, so that a process can load it
     payload(work, NEW)
-    new_state = {dll: NEW, info: b"new version"}
     holds = (("open in another program", None, lambda f: (lambda h: lambda: unlock(h))(lock(f))),
              ("loaded as a module", real_old, lambda f: Loaded(f).release))
     for layout, name in (("folder", "the bundle folder"), ("file", "one file")):
@@ -246,9 +265,152 @@ with tempfile.TemporaryDirectory(prefix="nazori_bat_") as work:
         out = run(bat, "/nopause")
         check(f"uninstaller on {name}: [OK] Removed, nothing left", "[OK] Removed" in out and state(dst) is None, last(out))
 
-# Guards, true of the scripts of 1.0.0 as well: how rights are asked for cannot be tested here (it takes a real
-# Windows prompt), so these lines may only change together with a test by hand.
-RELAUNCH = ("powershell -NoProfile -Command \"try { Start-Process -FilePath '%~f0' -ArgumentList '/elevated' -Verb RunAs -Wait"
+# The folder the scripts lie in. Windows starts a .bat as administrator with a command line from the registry,
+# cmd.exe /C "<path>" /elevated, and cmd takes those quotes off again when the path has no blank in it or has one of cmd's
+# special characters: from some folders the copy with administrator rights never starts (what is left of the path could even
+# be another program). The scripts must know exactly those folders before they ask. Nobody is asked for rights here: the
+# scripts' own PowerShell line runs with a function in place of Start-Process that writes down what it is given, and then
+# the registry's command line runs as it is, without the rights.
+with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"batfile\shell\runas\command") as key:
+    RUNAS = winreg.QueryValueEx(key, "")[0]
+ASK = 'powershell -NoProfile -Command "try {'
+NOTE = ("function Start-Process { param($FilePath, $ArgumentList, $Verb, [switch]$Wait, $ErrorAction)"
+        " [IO.File]::WriteAllText($env:TEST_GIVEN, $FilePath + '|' + $ArgumentList + '|' + $Verb + '|' + $Wait) } ")
+
+
+def far(path):
+    """The spelling with which Python itself can use a path of 260 characters and more."""
+    return path if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def plain(text):
+    """ASCII only, one ? for any other letters: the console's code page need not have them all."""
+    return re.sub(r"\?+", "?", text.encode("ascii", "replace").decode())
+
+
+def call(line, folder, **env):
+    r = subprocess.run(line, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=120, cwd=folder,
+                       env=dict(os.environ, **env), creationflags=subprocess.CREATE_NO_WINDOW)
+    return r.stdout, r.stderr.strip()
+
+
+def in_folder(folder, kind, work, rights=False, quick=False):
+    """Puts a copy of the script and a new plug-in into the folder and starts it there as a double click does ("<path>"),
+    with an older version installed. quick: without the PowerShell. Returns: would Windows start this path as administrator
+    (tried on a stub), what the script said, the error text, what Start-Process was given (None: not reached), what is
+    installed afterwards."""
+    bat, given, mark = os.path.join(folder, script_name(kind)), os.path.join(work, "given.txt"), os.path.join(work, "started.txt")
+    dst = os.path.join(work, "dst", "Nazori.vst3")
+    for f in (given, mark):
+        if os.path.exists(f):
+            os.remove(f)
+    os.makedirs(far(folder), exist_ok=True)
+    payload(far(folder), NEW)
+    installed(dst, "folder")
+    here = work if len(bat) > 200 else folder
+
+    open(far(bat), "wb").write(b'@echo off\r\nif /i "%~1"=="/elevated" >"%TEST_STARTED%" echo yes\r\n')
+    call(RUNAS.replace("%SystemRoot%", os.environ["SystemRoot"]).replace("%1", bat).replace("%*", "/elevated"), here, TEST_STARTED=mark)
+
+    out = []
+    for line in script(kind).splitlines():
+        if line.startswith('set "DST='):
+            line = f'set "DST={dst}"'
+        elif re.match(r"(net session|fltmc)\b", line):
+            line = "ver >nul" if rights else "cmd /c exit 1"
+        elif line.strip().startswith(ASK):
+            out.append('echo asked>"%TEST_GIVEN%" & ver >nul' if quick else line.replace("try {", NOTE + "try {", 1))
+            line = "if not errorlevel 1 (" + RUNAS.replace("%1", "%~f0").replace("%*", "/elevated") + " & ver >nul)"
+        out.append(line)
+    open(far(bat), "wb").write(("\r\n".join(out) + "\r\n").encode("ascii"))
+    said, err = call(f'"{bat}" /nopause', here, TEST_GIVEN=given)
+    return (os.path.exists(mark), said, err, open(given, encoding="utf-8").read() if os.path.exists(given) else None, state(dst))
+
+
+def judge(folder, kind, result, quick=False):
+    """What is wrong with that. Where Windows can start the script as administrator it asks, hands over its own path and the
+    work gets done; where Windows cannot, it says so before it asks, says what to do, and nothing is touched."""
+    starts, said, err, given, after = result
+    bat = os.path.join(folder, script_name(kind))
+    if starts:
+        done = ("[OK] Installed" in said and after == new_state) if kind == 0 else ("[OK] Removed" in said and after is None)
+        right = given is not None if quick else given is not None and os.path.normcase(given) == os.path.normcase(bat + "|/elevated|RunAs|True")
+        wrong = [t for t, bad in (("the work is not done", not done), (f"Start-Process was given: {given}", not right)) if bad]
+    else:
+        told = "[FAIL]" in said and "cannot start this file as administrator" in said and ADVICE in said and f'"{plain(bat)}"' in plain(said)
+        wrong = [t for t, bad in (("asked all the same", given is not None or "Asking" in said), ("the reason and what to do are not said", not told),
+                                  ("the destination was touched", after != old_state)) if bad]
+    return wrong + (["error text: " + err.splitlines()[0]] if err else [])
+
+
+@contextlib.contextmanager
+def drive_letter(folder):
+    """The folder as the root of a drive, for a moment (as "subst" does it, without a message to the desktop)."""
+    k = ctypes.windll.kernel32
+    used = k.GetLogicalDrives()
+    letter = next(c for c in "BQRSTUVWXYZP" if not used >> (ord(c) - 65) & 1) + ":"
+    assert k.DefineDosDeviceW(0x8, letter, folder), "no drive letter"                 # DDD_NO_BROADCAST_SYSTEM
+    try:
+        yield letter + "\\"
+    finally:
+        k.DefineDosDeviceW(0x8 | 0x2 | 0x4, letter, folder)                            # ... REMOVE_DEFINITION, EXACT_MATCH_ON_REMOVE
+
+
+# (the name of the folder, does Windows start a .bat from there as administrator)
+FOLDERS = (("Nazori-windows", True), ("Nazori windows", True), ("Nazori-windows (1)", True), ("Nazori-windows(1)", False), ("Nazori,1.2", False),
+           ("R&D", False), ("mix & master", False), ("a^b", False), ("me @ home", False), ("me@home", True), ("(a) & b, c@d", False),
+           ("it's", True), ("it\u2019s here", True), ("100%", True), ("50%off (1)", True), ("a %b% c", True), ("hey! !a!", True), ("[x] {y}", True),
+           ("$a `b +-~#._", True), ("\ud55c\uae00 \ud3f4\ub354", True), ("\ud55c\uae00(1)", False), ("caf\u00e9", True))
+SCRIPTS = ((0, "installer"), (1, "uninstaller"))
+
+with tempfile.TemporaryDirectory(prefix="nazori_bat_", dir=far(tempfile.gettempdir())) as far_work:
+    work = os.path.realpath(far_work[4:])   # (without the short 8.3 names a temp folder can have)
+    simple = not set(work) & set(" &^(),;=@")
+    for name, starts in FOLDERS:
+        for kind, what in SCRIPTS:
+            folder = os.path.join(work, "names", name)
+            result = in_folder(folder, kind, work)
+            wrong = judge(folder, kind, result)
+            if simple and result[0] != starts:
+                wrong.append("unexpected: Windows " + ("starts" if result[0] else "does not start") + " it from here")
+            check(f"{what} in \"{plain(name)}\": " + ("asks and does its work" if starts else "says that Windows cannot start it there, before it asks"),
+                  not wrong, "; ".join(wrong) + ("  ->  " + plain(last(result[1])) if wrong else ""))
+
+    # every other character a name can have, alone and with a blank: the scripts know what Windows does with it
+    for kind, what in SCRIPTS:
+        wrong = []
+        for c in map(chr, range(33, 127)):
+            if not c.isalnum() and c not in '<>:"/\\|?*':
+                for name in (f"x{c}y", f"x {c}y"):
+                    folder = os.path.join(work, "all", name)
+                    wrong += [name] if judge(folder, kind, in_folder(folder, kind, work, quick=True), True) else []
+        check(f"{what}: right in folders with any ASCII sign in their name, without and with a blank", not wrong, " ".join(f'"{n}"' for n in wrong))
+
+    for kind, what in SCRIPTS:
+        for name in ("R&D", "Nazori-windows(1)"):
+            starts, said, err, given, after = in_folder(os.path.join(work, "names", name), kind, work, rights=True)
+            check(f"{what} in \"{name}\", with administrator rights already: nothing to ask or to say, does its work",
+                  given is None and not err and "[FAIL]" not in said and (("[OK] Installed" in said and after == new_state) if kind == 0
+                  else ("[OK] Removed" in said and after is None)), plain(last(said)))
+
+    for kind, what in SCRIPTS:
+        with drive_letter(work) as root:
+            wrong = judge(root, kind, in_folder(root, kind, work))
+        check(f"{what} in the root of a drive: asks and does its work", not wrong, "; ".join(wrong))
+
+    share = "\\\\localhost\\" + work[0] + "$" + work[2:]
+    for name in ("net", "net R&D") if os.path.isdir(share) else ():
+        for kind, what in SCRIPTS:
+            folder = os.path.join(share, name)
+            wrong = [w for w in judge(folder, kind, in_folder(folder, kind, work)) if not w.startswith("error text")]   # (cmd remarks on such a folder)
+            check(f"{what} in a network folder \"{name}\": " + ("says that Windows cannot start it there" if "&" in name else "asks and does its work"),
+                  not wrong, "; ".join(wrong))
+    if not os.path.isdir(share):
+        print("[ -- ] network folder: not tried, this machine's own share cannot be opened")
+
+# Guards: how rights are asked for cannot be tested here (it takes a real Windows prompt), so these lines may only
+# change together with a test by hand.
+RELAUNCH = ("powershell -NoProfile -Command \"try { Start-Process -FilePath $env:NAZORI_SELF -ArgumentList '/elevated' -Verb RunAs -Wait"
             " -ErrorAction Stop } catch { Write-Host ('  reason: ' + $_.Exception.Message); exit 1 }\"")
 for name in sorted(os.listdir(SRC)):
     if name.lower().endswith(".bat"):
@@ -257,7 +419,7 @@ for name in sorted(os.listdir(SRC)):
         what = "installer" if b"xcopy" in raw else "uninstaller"
         check(f"{what}: plain ASCII, every line ends in CR LF", max(raw) < 128 and raw.count(b"\n") == raw.count(b"\r\n") == raw.count(b"\r"))
         check(f"{what}: the lines that test for and ask for administrator rights are the tried ones",
-              lines.count("fltmc >nul 2>&1") == 1 and lines.count(RELAUNCH) == 1)
+              lines.count("fltmc >nul 2>&1") == 1 and lines.count(RELAUNCH) == 1 and lines.count('set "NAZORI_SELF=%~f0"') == 1)
 
 print("ALL OK" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
