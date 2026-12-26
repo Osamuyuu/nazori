@@ -645,7 +645,8 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
           << " inspector=" << (int) w.inspectorShown << " page=" << w.inspectorPage << " link=" << w.inspectorLink
           << " places=" << (int) w.places.size() << " start=" << num (canvas.viewStart(), 4) << " pps=" << num (canvas.pixelsPerSecond(), 3)
           << " top=" << num (canvas.topCents(), 1) << " lane=" << num (canvas.laneHeight(), 3) << " compare=" << vs.compareMode
-          << " follow=" << (int) theme->getFollowPlayback() << " view=" << (mainView->isSimple() ? "simple" : "full");
+          << " follow=" << (int) theme->getFollowPlayback() << " view=" << (mainView->isSimple() ? "simple" : "full")
+          << " hidden=" << mainView->hiddenSettings().size();
         return s;
     }
     if (k == "knob")                                // knob NAME V1 [V2 ...]: one drag through these values

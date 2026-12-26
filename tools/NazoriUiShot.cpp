@@ -2,13 +2,14 @@
 // PNG, for both themes and every UI scale, and runs layout and interaction checks on it, so the GUI can be checked
 // without a DAW (idea from kanna/plugin/tools/KannaUiShot.cpp).
 //
-// usage: NazoriUiShot out_prefix
+// usage: NazoriUiShot out_prefix [part]
 // exit code 0 = every check passed and every PNG was written (and read back)
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <tuple>
 #include <iostream>
 
@@ -5436,10 +5437,1273 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
     line.update();
 }
 
+//==============================================================================
+// what the window writes and draws, measured in its pictures: the height of every text, its contrast against what is really
+// behind it, texts over each other, under something or cut off, and the lines and bars that carry a value
+
+/** One piece of text as it was drawn: its letters, height and colour, and where its ink is in the picture. */
+struct DrawnText
+{
+    String text;
+    float height = 0.0f;                // as uiFont (height) counts it, at a UI scale of 100 %
+    bool bold = false, squeezed = false;
+    Colour colour;
+    Path ink;
+    Rectangle<float> box;               // of the ink
+    Rectangle<int> clip;                // what the component lets through there
+    float contrast = 21.0f;             // against what is behind it (the worst twentieth of its pixels)
+    float covered = 0.0f;               // the share of its pixels that something drawn later hides
+};
+
+/** Draws into an image as every window without a graphics card does, and writes down each text; 'withText' false leaves the texts
+    out: what is behind them. */
+class TextRecorder : public LowLevelGraphicsSoftwareRenderer
+{
+public:
+    TextRecorder (const Image& im, float uiScale, bool drawTexts)
+        : LowLevelGraphicsSoftwareRenderer (im), scale (uiScale), withText (drawTexts) { states.emplace_back(); }
+
+    void saveState() override       { states.push_back (states.back()); LowLevelGraphicsSoftwareRenderer::saveState(); }
+    void restoreState() override    { if (states.size() > 1) states.pop_back(); LowLevelGraphicsSoftwareRenderer::restoreState(); }
+    void setOrigin (Point<int> o) override
+    {
+        states.back().transform = AffineTransform::translation (o).followedBy (states.back().transform);
+        LowLevelGraphicsSoftwareRenderer::setOrigin (o);
+    }
+    void addTransform (const AffineTransform& t) override
+    {
+        states.back().transform = t.followedBy (states.back().transform);
+        LowLevelGraphicsSoftwareRenderer::addTransform (t);
+    }
+    void setFill (const FillType& f) override   { states.back().colour = f.colour; LowLevelGraphicsSoftwareRenderer::setFill (f); }
+    void setOpacity (float o) override          { states.back().opacity = o; LowLevelGraphicsSoftwareRenderer::setOpacity (o); }
+    void drawGlyphs (Span<const uint16_t> glyphs, Span<const Point<float>> positions, const AffineTransform& t) override
+    {
+        const auto font = getFont();
+        const auto face = font.getTypefacePtr();
+        const auto toPicture = t.followedBy (states.back().transform);
+        const auto local = getClipBounds();
+        const auto clip = local.toFloat().transformedBy (states.back().transform).getSmallestIntegerContainer();
+        const float points = font.getHeightInPoints();
+        DrawnText run;
+        float lineY = 0.0f;
+        auto finish = [&]
+        {
+            if (run.text.trim().isNotEmpty())
+            {
+                run.text = run.text.trim();
+                run.box = run.ink.getBounds();
+                run.height = font.getHeight() * std::sqrt (std::abs (toPicture.getDeterminant())) / scale;
+                run.bold = font.isBold();
+                run.squeezed = font.getHorizontalScale() < 0.999f;
+                run.colour = states.back().colour.withMultipliedAlpha (states.back().opacity);
+                run.clip = clip;
+                texts.push_back (run);
+            }
+            run = {};
+        };
+        for (size_t i = 0; i < glyphs.size(); ++i)
+        {
+            if (i > 0 && std::abs (positions[i].y - lineY) > 1.0f)
+                finish();                                                               // (the next line)
+            lineY = positions[i].y;
+            Path outline;
+            face->getOutlineForGlyph (glyphs[i], outline);
+            run.ink.addPath (outline, AffineTransform::scale (points * font.getHorizontalScale(), points).translated (positions[i]).followedBy (toPicture));
+            run.text += letter (*face, glyphs[i]);
+        }
+        finish();
+        if (withText)
+            LowLevelGraphicsSoftwareRenderer::drawGlyphs (glyphs, positions, t);
+    }
+
+    std::vector<DrawnText> texts;
+
+private:
+    static String letter (const Typeface& face, uint16_t glyph)
+    {
+        static std::map<const Typeface*, std::map<uint32_t, juce_wchar>> known;
+        auto& letters = known[&face];
+        if (letters.empty())
+            for (const auto& [from, to] : { std::pair<int, int> { 0x20, 0x17f }, { 0x2010, 0x2300 }, { 0x25a0, 0x2670 }, { 0xac00, 0xd7a3 } })
+                for (int c = from; c <= to; ++c)
+                    if (const auto g = face.getNominalGlyphForCodepoint ((juce_wchar) c))
+                        letters.emplace (*g, (juce_wchar) c);
+        const auto it = letters.find (glyph);
+        return it == letters.end() ? String ("?") : String::charToString (it->second);
+    }
+
+    struct State { AffineTransform transform; Colour colour { Colours::black }; float opacity = 1.0f; };
+    std::vector<State> states;
+    const float scale;
+    const bool withText;
+};
+
+/** A component's picture, once as it is and once without its texts, and the texts. */
+struct Reading
+{
+    Image picture, behind;
+    std::vector<DrawnText> texts;
+
+    /** The texts whose middle is in 'c' (a part of 'frame'). */
+    std::vector<const DrawnText*> in (const Component& frame, const Component& c) const
+    {
+        const auto area = frame.getLocalArea (&c, c.getLocalBounds()).toFloat();
+        std::vector<const DrawnText*> out;
+        for (const auto& t : texts)
+            if (area.contains (t.box.getCentre()))
+                out.push_back (&t);
+        return out;
+    }
+};
+
+static Reading readTexts (Component& frame, float uiScale)
+{
+    Reading out;
+    auto render = [&] (Image& im, bool withText)
+    {
+        im = Image (Image::ARGB, frame.getWidth(), frame.getHeight(), true, SoftwareImageType());
+        TextRecorder recorder (im, uiScale, withText);
+        {
+            Graphics g (recorder);
+            frame.paintEntireComponent (g, true);
+        }
+        return std::move (recorder.texts);
+    };
+    out.texts = render (out.picture, true);
+    render (out.behind, false);
+    const Image::BitmapData with (out.picture, Image::BitmapData::readOnly), without (out.behind, Image::BitmapData::readOnly);
+    for (auto& t : out.texts)
+    {
+        // the letters' own pixels
+        const auto area = t.box.getSmallestIntegerContainer().getIntersection (out.picture.getBounds()).getIntersection (t.clip);
+        if (area.isEmpty())
+            continue;
+        Image mask (Image::SingleChannel, area.getWidth(), area.getHeight(), true, SoftwareImageType());
+        {
+            Graphics g (mask);
+            g.setColour (Colours::white);
+            g.fillPath (t.ink, AffineTransform::translation (-area.getPosition().toFloat()));
+        }
+        const Image::BitmapData m (mask, Image::BitmapData::readOnly);
+        std::vector<float> ratios;
+        int solid = 0, hidden = 0;
+        for (int y = 0; y < area.getHeight(); ++y)
+            for (int x = 0; x < area.getWidth(); ++x)
+            {
+                const int cover = *m.getPixelPointer (x, y);
+                if (cover < 90)
+                    continue;
+                const auto b = without.getPixelColour (area.getX() + x, area.getY() + y);
+                const auto ideal = b.overlaidWith (t.colour);
+                ratios.push_back (contrast (ideal, b));
+                if (cover > 215)
+                {
+                    // hidden: the letter's colour is nowhere next to where the letter is
+                    bool there = false;
+                    for (int dy = -1; dy <= 1 && ! there; ++dy)
+                        for (int dx = -1; dx <= 1 && ! there; ++dx)
+                            if (const Point<int> q (area.getX() + x + dx, area.getY() + y + dy); out.picture.getBounds().contains (q))
+                            {
+                                const auto real = with.getPixelColour (q.x, q.y);
+                                auto near = [] (uint8 u, uint8 v) { return std::abs ((int) u - (int) v) <= 80; };
+                                there = near (real.getRed(), ideal.getRed()) && near (real.getGreen(), ideal.getGreen()) && near (real.getBlue(), ideal.getBlue());
+                            }
+                    ++solid;
+                    hidden += there ? 0 : 1;
+                }
+            }
+        if (! ratios.empty())
+        {
+            const auto worst = ratios.begin() + (std::ptrdiff_t) (ratios.size() / 20);
+            std::nth_element (ratios.begin(), worst, ratios.end());
+            t.contrast = *worst;
+        }
+        t.covered = solid > 0 ? (float) hidden / (float) solid : 0.0f;
+    }
+    return out;
+}
+
+/** The pixels of 'area' that have this colour (as good as exactly). */
+static int pixelsOf (const Image& im, Rectangle<int> area, Colour c)
+{
+    int n = 0;
+    area = area.getIntersection (im.getBounds());
+    const Image::BitmapData d (im, Image::BitmapData::readOnly);
+    for (int y = area.getY(); y < area.getBottom(); ++y)
+        for (int x = area.getX(); x < area.getRight(); ++x)
+        {
+            const auto p = d.getPixelColour (x, y);
+            n += std::abs ((int) p.getRed() - (int) c.getRed()) <= 3 && std::abs ((int) p.getGreen() - (int) c.getGreen()) <= 3
+                     && std::abs ((int) p.getBlue() - (int) c.getBlue()) <= 3 ? 1 : 0;
+        }
+    return n;
+}
+
+/** The width of a level line of colour 'c' in the picture's column x, between two rows: how much of the way from the background
+    (the first row's colour) to 'c' its pixels are, added up. */
+static float lineWidth (const Image& im, int x, int y0, int y1, Colour c)
+{
+    const auto from = im.getPixelAt (x, y0);
+    auto dist = [] (Colour a, Colour b)
+    {
+        return std::abs (a.getFloatRed() - b.getFloatRed()) + std::abs (a.getFloatGreen() - b.getFloatGreen()) + std::abs (a.getFloatBlue() - b.getFloatBlue());
+    };
+    float w = 0.0f;
+    for (int y = y0; y < y1; ++y)
+        w += jlimit (0.0f, 1.0f, dist (im.getPixelAt (x, y), from) / jmax (0.01f, dist (c, from)));
+    return w;
+}
+
+static void marksTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                        const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle, const CheckFn& checkFn)
+{
+    say ("sizes, contrast and room of everything that is written and drawn");
+    ignoreUnused (prefix);
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto& panel = view.getNotePanel();
+
+    // every scene: the curves or the note editor, something heard that is not the result, and all that only the full view shows
+    // changed (the longest texts of the header)
+    struct Scene { const char* name; bool editor, busy, readOnly; };
+    const Scene scenes[] = { { "curves", false, false, false }, { "notes", true, false, false }, { "curves, original heard", false, true, false },
+                             { "notes, original heard", true, true, false }, { "notes, read only", true, false, true } };
+    auto set = [&] (const Scene& sc)
+    {
+        model.stopEditing();
+        model.state = sampleState();
+        model.state.features = feature::all;
+        if (sc.editor)
+        {
+            auto e = sampleEvent();
+            e.mode = sc.readOnly ? EditMode::readOnly : EditMode::editable;
+            model.startEditing (e);
+        }
+        auto& p = model.state.params;
+        p.timingAmount = 0.8;
+        p.pitchAmount = 0.7;
+        p.levelAmount = 0.5;
+        if (sc.busy)
+        {
+            p.detail = 0.3;
+            p.octave = OctaveMode::keep;
+            p.transpose = -12;
+            p.fineCents = 35.0;
+            p.maxShiftMs = 400.0;
+            p.timingTolMs = 40.0;
+            p.pitchTolCents = 30.0;
+            p.flexibility = Flexibility::wide;
+            p.protect = false;
+            p.matchMode = MatchMode::unisonOnly;
+            model.state.compare = true;
+            model.state.compareMode = 0;
+        }
+        view.setNoteEditorOpen (sc.editor);
+        refresh();
+        if (sc.editor)
+        {
+            panel.canvas.fitEvent();
+            panel.canvas.setSelection ({ 4 });
+            settle();
+        }
+    };
+
+    // ---------------------------------------------------------------- sizes and contrast at 100 %
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+        {
+            theme->setTheme (themeId);
+            theme->setView (mode);
+            const bool simple = mode == ViewMode::simple;
+            const String where = String (themeName (themeId)) + ", " + (simple ? ko (u8"간단히") : ko (u8"전체"));
+            float smallest = 1000.0f, lowest = 100.0f, lowestOff = 100.0f;
+            String smallestText, lowestText, lowestOffText;
+            int texts = 0, off = 0;
+            StringArray wrong;
+            for (const auto& sc : scenes)
+            {
+                applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+                set (sc);
+                (void) readTexts (frame, 1.0f);                             // (a part may take its colours when it is painted first)
+                const auto r = readTexts (frame, 1.0f);
+                for (const auto& t : r.texts)
+                {
+                    ++texts;
+                    if (t.height < smallest) { smallest = t.height; smallestText = t.text; }
+                    const auto* c = view.getComponentAt (t.box.getCentre().roundToInt());
+                    const bool isOff = c != nullptr && ! c->isEnabled();
+                    off += isOff ? 1 : 0;
+                    auto& low = isOff ? lowestOff : lowest;
+                    if (t.contrast < low) { low = t.contrast; (isOff ? lowestOffText : lowestText) = t.text; }
+                    if (t.contrast < (isOff ? 3.0f : 4.5f))
+                        wrong.addIfNotAlreadyThere ("\"" + t.text + "\" " + String (t.contrast, 2) + " : 1");
+                }
+                // which text is what
+                auto atLeast = [&] (Component& c, const String& what, float height, bool bold)
+                {
+                    const auto found = r.in (frame, c);
+                    if (found.empty())
+                        wrong.addIfNotAlreadyThere (what + ": no text");
+                    for (const auto* t : found)
+                        if (t->height < height - 0.01f || (bold && ! t->bold))
+                            wrong.addIfNotAlreadyThere (what + " \"" + t->text + "\" " + String (t->height, 1) + (t->bold ? " bold" : ""));
+                };
+                auto value = [] (Knob& k) -> Component&
+                {
+                    for (auto* c : k.slider.getChildren())
+                        if (dynamic_cast<Label*> (c) != nullptr)
+                            return *c;
+                    return k.slider;
+                };
+                const float name = simple ? 18.0f : 14.0f, number = simple ? 20.0f : 14.0f;
+                for (auto* k : { &view.timingKnob, &view.pitchKnob, &view.levelKnob, &view.detailKnob, &view.transposeKnob, &view.fineKnob,
+                                 &view.maxShiftKnob, &view.timingTolKnob, &view.pitchTolKnob })
+                {
+                    if (! k->isVisible())
+                        continue;
+                    atLeast (k->label, "name", name, simple);
+                    atLeast (value (*k), "value", number, simple);
+                    if (simple)
+                        atLeast (k->caption, "caption", 15.0f, false);
+                }
+                atLeast (view.linkButton, "name", name, simple);
+                atLeast (view.hintLabel, "hint bar", 15.0f, false);
+                atLeast (view.viewSwitch.simpleButton, "switch", name, simple);
+                atLeast (view.viewSwitch.fullButton, "switch", name, simple);
+                if (simple)
+                {
+                    atLeast (view.editButton, "name", name, true);
+                    atLeast (view.linkCaption, "caption", 15.0f, false);
+                    atLeast (view.editCaption, "caption", 15.0f, false);
+                    if (sc.busy)
+                        atLeast (view.listenButton, "what is heard", 14.0f, true);
+                    if (sc.editor)
+                        for (auto* b : { panel.toolButtons[(int) EditTool::select], panel.toolButtons[(int) EditTool::pitch],
+                                         panel.toolButtons[(int) EditTool::time], panel.toolButtons[(int) EditTool::split], &panel.toolMoreButton })
+                            atLeast (*b, "tool", name, true);
+                }
+                if (sc.editor)
+                    atLeast (panel.canvas, "axis", simple ? 14.0f : 13.0f, false);
+            }
+            check (where + ": every text is tall enough (names, values, captions, axis numbers, hint bar) and stands out from what is behind it "
+                           "(4.5 : 1, switched off 3 : 1)",
+                   wrong.isEmpty() && texts > 150 && smallest >= (simple ? 14.0f : 13.0f) && off > 0, wrong.joinIntoString (", ").substring (0, 900));
+            say ("      MEASURED " + where + ": " + String (texts) + " texts, smallest " + String (smallest, 1) + " px (\"" + smallestText + "\"), lowest contrast "
+                 + String (lowest, 2) + " : 1 (\"" + lowestText + "\"), switched off " + String (lowestOff, 2) + " : 1 (\"" + lowestOffText + "\", " + String (off) + " texts)");
+        }
+
+    // ---------------------------------------------------------------- lines, arcs and bars that carry a value
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        const auto& p = pal();
+        StringArray wrong, measured;
+        auto need = [&] (const String& what, Colour c, Colour behind, int pixels, int atLeast)
+        {
+            const float r = contrast (behind.overlaidWith (c), behind);
+            measured.add (what + " " + String (r, 2));
+            if (r < 3.0f || pixels < atLeast)
+                wrong.add (what + " " + String (r, 2) + " : 1, " + String (pixels) + " px");
+        };
+        // three level curves on their own pitches, so that their width can be read off
+        auto level = std::make_shared<Curves>();
+        level->step = 0.01;
+        const size_t n = 400;
+        level->reference.assign (n, 6000.0f);
+        level->target.assign (n, 6200.0f);
+        level->corrected.assign (n, 6400.0f);
+        level->displacement.assign (n, 0.10f);
+        level->applied.assign (n, -0.10f);
+        level->confidence.assign (n, 1.0f);
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+        {
+            theme->setView (mode);
+            const String tag = mode == ViewMode::simple ? "" : " (full)";
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            set (scenes[0]);
+            model.state.curves = level;
+            refresh();
+            (void) snapshot (frame);
+            auto r = readTexts (frame, 1.0f);
+            const auto area = frame.getLocalArea (&view.curveView, view.curveView.getLocalBounds()).reduced (4);
+            const int x = area.getCentreX();
+            struct Line { const char* name; Colour colour; };
+            for (const auto& l : { Line { "reference", p.reference }, Line { "original", p.target }, Line { "corrected", p.corrected } })
+            {
+                // its row: where the column has the colour
+                int at = -1;
+                const auto upper = area.withTrimmedBottom (area.getHeight() / 4);
+                for (int y = upper.getY(); y < upper.getBottom() && at < 0; ++y)
+                    if (pixelsOf (r.picture, { x, y, 1, 1 }, l.colour) == 1)
+                        at = y;
+                const float w = at < 0 ? 0.0f : lineWidth (r.picture, x, at - 5, at + 6, l.colour);
+                measured.add (String (l.name) + " " + String (w, 1) + " px");
+                if (w < 1.95f)
+                    wrong.add (String (l.name) + tag + " is " + String (w, 2) + " px wide");
+                need (String (l.name) + tag, l.colour, at < 0 ? l.colour : r.picture.getPixelAt (x, at - 5), at < 0 ? 0 : pixelsOf (r.picture, area, l.colour), 200);
+            }
+            // the timing strip: its two lines on its darkest shade
+            const auto strip = area.withTop (area.getBottom() - area.getHeight() / 5);
+            for (const auto& l : { Line { "strip, asked", p.textDim }, Line { "strip, moved", p.corrected } })
+            {
+                int at = -1;
+                for (int y = strip.getY(); y < strip.getBottom() && at < 0; ++y)
+                    if (pixelsOf (r.picture, { x, y, 1, 1 }, l.colour) == 1)
+                        at = y;
+                const float w = at < 0 ? 0.0f : lineWidth (r.picture, x, at - 3, at + 5, l.colour);
+                if (w < 1.95f)
+                    wrong.add (String (l.name) + tag + " is " + String (w, 2) + " px wide");
+                need (String (l.name) + tag, l.colour, at < 0 ? l.colour : r.picture.getPixelAt (x, at - 3), at < 0 ? 0 : pixelsOf (r.picture, strip, l.colour), 200);
+            }
+            // a knob: the value's arc in its well, the needle on the knob, and the arc against the panel around it
+            for (auto* k : { &view.timingKnob, &view.levelKnob })
+            {
+                const auto dial = frame.getLocalArea (&k->slider, k->isLarge() ? k->slider.dial : k->slider.getLocalBounds().withTrimmedBottom (20));
+                const auto face = dial.withSizeKeepingCentre (dial.getHeight() / 2, dial.getHeight() / 2);
+                need ("arc in its well" + tag, p.accent, p.well, jmin (pixelsOf (r.picture, dial, p.accent), pixelsOf (r.picture, dial, p.well)), 40);
+                need ("arc on the panel" + tag, p.accent, r.picture.getPixelAt (dial.getX() - 1, dial.getY()), pixelsOf (r.picture, dial, p.accent), 40);
+                need ("needle" + tag, p.text, p.button, pixelsOf (r.picture, face, p.text), 12);
+            }
+            // a track's bars: the line where the value is, against the filled side and the empty one; the progress in its well
+            auto* row = view.trackList.rows[1];
+            model.state.tracks[1].mix.pitch = 0.5;
+            refresh();
+            r = readTexts (frame, 1.0f);
+            const auto bar = frame.getLocalArea (&row->pitchMix, row->pitchMix.getLocalBounds());
+            const int mid = bar.getX() + bar.getWidth() / 2;
+            need ("bar's line, filled side" + tag, p.accent, r.picture.getPixelAt (mid - 8, bar.getY() + 3), pixelsOf (r.picture, bar, p.accent), 20);
+            need ("bar's line, empty side" + tag, p.accent, r.picture.getPixelAt (mid + 8, bar.getY() + 3), pixelsOf (r.picture, bar, p.accent), 20);
+            auto done = frame.getLocalArea (row, row->getLocalBounds());
+            const auto busy = frame.getLocalArea (view.trackList.rows[2], view.trackList.rows[2]->getLocalBounds());
+            need ("progress, done" + tag, p.ok, p.well, pixelsOf (r.picture, done.removeFromBottom (8), p.ok), 100);
+            need ("progress, running" + tag, p.busy, p.well, jmin (pixelsOf (r.picture, busy.withTop (busy.getBottom() - 8), p.busy), pixelsOf (r.picture, busy.withTop (busy.getBottom() - 8), p.well)), 60);
+        }
+        // the note view: the curves and the notes' outlines on both kinds of lane; a host's pale track colour, too
+        for (const auto trackColour : { Colour (0xffe0457b), Colour (0xfff7e27a), Colour (0xff20242c) })
+        {
+            theme->setView (ViewMode::simple);
+            set (scenes[1]);
+            model.state.tracks[1].colour = trackColour;
+            refresh();
+            panel.canvas.setSelection ({});
+            (void) snapshot (frame);
+            const auto r = readTexts (frame, 1.0f);
+            const auto area = frame.getLocalArea (&panel.canvas, panel.canvas.getLocalBounds()).reduced (50, 30);
+            const auto outline = withContrast (trackColour, p.panel, 3.6f);
+            for (const auto lane : { p.panel, p.panel.overlaidWith (p.grid.withAlpha (p.light ? 0.55f : 0.45f)) })
+            {
+                need ("note's outline", outline, lane, pixelsOf (r.picture, area, outline), 100);
+                need ("note view, reference", p.reference, lane, pixelsOf (r.picture, area, p.reference), 100);
+                need ("note view, original", p.target, lane, pixelsOf (r.picture, area, p.target), 100);
+                need ("note view, corrected", p.corrected, lane, pixelsOf (r.picture, area, p.corrected), 100);
+            }
+        }
+        check (String (themeName (themeId)) + ": curves of 2 px and more; curves, arcs, needles and bars at least 3 : 1 to what they lie on",
+               wrong.isEmpty(), wrong.joinIntoString (", ").substring (0, 900));
+        say ("      MEASURED " + String (themeName (themeId)) + ": " + measured.joinIntoString (", "));
+    }
+
+    // ---------------------------------------------------------------- nothing over each other, under something or cut off
+    theme->setTheme (ThemeId::Sakura);
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        theme->setView (mode);
+        StringArray wrong;
+        int texts = 0, pictures = 0;
+        for (const auto& sc : scenes)
+            for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1902, 402 }, { kMinWidth, 620 }, { kDefaultWidth, kDefaultHeight }, { 1600, 1000 } })
+                for (float scale : kScales)
+                {
+                    if (scale != 1.0f && (w == 1600 || w == 1902))
+                        continue;
+                    applySize (w, h, scale);
+                    set (sc);
+                    const auto r = readTexts (frame, scale);
+                    ++pictures;
+                    const auto at = " (" + String (sc.name) + ", " + String (w) + "x" + String (h) + " at " + String (roundToInt (scale * 100.0f)) + " %)";
+                    std::vector<const DrawnText*> looked;
+                    const auto list = frame.getLocalArea (&view.trackList, view.trackList.getLocalBounds()).toFloat();
+                    for (const auto& t : r.texts)
+                    {
+                        // (a row that is half scrolled out of the list ends there; a name the user gave may end in "...")
+                        auto* c = view.getComponentAt ((t.box.getCentre() / scale).roundToInt());
+                        const TrackRow* row = nullptr;
+                        bool scrolled = false;
+                        for (const auto* k : view.trackList.rows)
+                            if (const auto area = frame.getLocalArea (k, k->getLocalBounds()).toFloat(); area.expanded (1.0f).contains (t.box.getCentre()))
+                            {
+                                if (! t.clip.toFloat().intersects (area))
+                                    continue;                                           // (another part, where the list goes on below)
+                                row = k;
+                                scrolled = ! list.expanded (1.0f).contains (area);
+                            }
+                        if (scrolled)
+                            continue;
+                        ++texts;
+                        looked.push_back (&t);
+                        if (! t.clip.toFloat().expanded (0.75f).contains (t.box))
+                            wrong.addIfNotAlreadyThere ("\"" + t.text + "\" cut off" + at);
+                        if (t.squeezed)
+                            wrong.addIfNotAlreadyThere ("\"" + t.text + "\" squeezed" + at);
+                        if (t.covered > 0.1f && (scale == 1.0f || scale == 2.0f))      // (between the pixels thin letters do not have their full colour)
+                            wrong.addIfNotAlreadyThere ("\"" + t.text + "\" under something" + at);
+                        if ((t.text.endsWith ("...") || t.text.endsWith (ko (u8"…"))) && ! (c != nullptr && (bool) c->getProperties().getWithDefault ("userText", false)) && row == nullptr)
+                            wrong.addIfNotAlreadyThere ("\"" + t.text + "\" shortened" + at);
+                    }
+                    for (size_t i = 0; i < looked.size(); ++i)
+                        for (size_t j = i + 1; j < looked.size(); ++j)
+                            if (const auto x = looked[i]->box.getIntersection (looked[j]->box); x.getWidth() > 0.75f && x.getHeight() > 0.75f)
+                                wrong.addIfNotAlreadyThere ("\"" + looked[i]->text + "\" over \"" + looked[j]->text + "\"" + at);
+                }
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": no text over another, under something, cut off, squeezed or shortened, at every UI scale and window size",
+               wrong.isEmpty() && texts > 1500, String (texts) + " texts in " + String (pictures) + " pictures" + (wrong.isEmpty() ? String() : ": " + wrong.joinIntoString (", ").substring (0, 900)));
+    }
+    model.stopEditing();
+    model.state = sampleState();
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+}
+
+//==============================================================================
+// the Simple view (간단히) and the switch in the header
+
+static void simpleTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                         const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle, const CheckFn& checkFn)
+{
+    say ("the Simple view and the switch");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto png = [&] (const String& name)
+    {
+        String err;
+        (void) snapshot (frame);
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    auto fresh = [&] (bool editor)
+    {
+        model.stopEditing();
+        model.state = sampleState();
+        model.changes.clear();
+        model.mixes.clear();
+        model.state.features = feature::all;
+        if (editor)
+            model.startEditing (sampleEvent());
+        view.setNoteEditorOpen (editor);
+        refresh();
+        if (editor)
+            canvas.fitEvent();
+    };
+    auto problemsNow = [&]
+    {
+        int texts = 0;
+        auto problems = layoutProblems (view, view.layoutParts(), texts);
+        if (view.isNoteEditorOpen() && model.state.edit != nullptr)
+        {
+            (void) snapshot (frame);
+            problems.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+            problems.addArray (canvasTextProblems (canvas));
+        }
+        return problems;
+    };
+    auto valueLabel = [] (Knob& k) -> Label&
+    {
+        for (auto* c : k.slider.getChildren())
+            if (auto* l = dynamic_cast<Label*> (c))
+                return *l;
+        jassertfalse;
+        return k.label;
+    };
+    const File dir = File (prefix).getParentDirectory();
+    const File shared = ThemeManager::getSettingsFile();
+
+    // ---------------------------------------------------------------- what is saved, and what is not
+    {
+        const auto file = shared.getSiblingFile ("view.settings");
+        file.deleteFile();
+        ThemeManager::setSettingsFileForTesting (file);
+        const auto first = std::make_unique<ThemeManager>()->getView();
+        {
+            ThemeManager t;
+            t.setTheme (ThemeId::Dark);
+            t.setScale (1.5f);
+            t.setView (ViewMode::full);
+        }
+        const auto second = std::make_unique<ThemeManager>();
+        const bool kept = second->getView() == ViewMode::full && ThemeManager::loadSaved() == ThemeId::Dark && std::abs (second->getScale() - 1.5f) < 0.01f;
+        second->setView (ViewMode::simple);
+        const auto third = std::make_unique<ThemeManager>();
+        check ("nothing saved: Simple; the view is saved next to the theme and the scale and read again (전체, then 간단히)",
+               first == ViewMode::simple && kept && third->getView() == ViewMode::simple && ThemeManager::loadSaved() == ThemeId::Dark);
+
+        StringArray broken;
+        for (const char* text : { "", "no settings at all", "<PROPERTIES><VALUE name=\"view\" val=\"fu", "<PROPERTIES><VALUE name=\"view\" val=\"both\"/></PROPERTIES>" })
+        {
+            file.replaceWithText (text);
+            ThemeManager t;
+            const bool opened = t.getView() == ViewMode::simple;
+            t.setView (ViewMode::full);
+            if (! opened || std::make_unique<ThemeManager>()->getView() != ViewMode::full)
+                broken.add (String (text));
+        }
+        check ("a damaged settings file, or a word that is no view: Simple, and the next choice is saved again", broken.isEmpty(), broken.joinIntoString (" | "));
+
+        file.replaceWithText ("<PROPERTIES><VALUE name=\"theme\" val=\"Dark\"/></PROPERTIES>");
+        file.setReadOnly (true);
+        {
+            ThemeManager t;
+            t.setView (ViewMode::full);
+            check ("a settings file that cannot be written: the view changes all the same (it is not remembered)", t.getView() == ViewMode::full);
+        }
+        file.setReadOnly (false);
+        ThemeManager::setSettingsFileForTesting (shared);
+    }
+
+    // ---------------------------------------------------------------- the switch
+    theme->setTheme (ThemeId::Sakura);          // (the managers above read theirs)
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    fresh (true);
+    {
+        FakeModel other;
+        other.state = sampleState();
+        MainView second (other);
+        second.setState (other.state);
+        const auto place = view.viewSwitch.getBounds(), size = view.getBounds();
+        const int params = model.paramCalls, compares = model.compareCalls, roles = model.roleCalls;
+        const bool before = ! view.isSimple() && ! second.isSimple() && view.viewSwitch.fullButton.getToggleState();
+        click (view.viewSwitch.simpleButton);
+        const bool simple = view.isSimple() && second.isSimple() && view.viewSwitch.simpleButton.getToggleState() && ! view.viewSwitch.fullButton.getToggleState();
+        const auto placeInSimple = view.viewSwitch.getBounds();
+        const bool openStays = view.isNoteEditorOpen();
+        click (second.viewSwitch.fullButton);
+        check ("one click changes the view, in every open window at once; the switch stays where it is, left of the gear, and so does the window's size",
+               before && simple && ! view.isSimple() && ! second.isSimple() && place == placeInSimple && place == view.viewSwitch.getBounds()
+               && view.gearButton.getX() - place.getRight() >= 6 && view.gearButton.getX() - place.getRight() <= 14 && size == view.getBounds(), place.toString());
+        check ("switching is no change of the session: no parameter, no role, no compare, no edit, nothing to undo; the note editor stays open",
+               model.paramCalls == params && model.compareCalls == compares && model.roleCalls == roles && model.changes.empty() && model.mixes.empty()
+               && ! model.state.canUndo && openStays && view.isNoteEditorOpen());
+
+        // the full view is the same as before the round trip, part by part, at several sizes
+        StringArray moved;
+        auto places = [&]
+        {
+            Array<Component*> all;
+            collect (view, all);
+            std::map<Component*, std::pair<Rectangle<int>, bool>> out;
+            for (auto* c : all)
+            {
+                if (dynamic_cast<Label*> (c) != nullptr && dynamic_cast<Slider*> (c->getParentComponent()) != nullptr)
+                    continue;                                                                           // (a value's box is made again)
+                bool shown = true;
+                for (auto* p = c; p != &view; p = p->getParentComponent())
+                    shown = shown && p->isVisible();
+                out[c] = { shown ? c->getBounds() : Rectangle<int>(), shown };
+            }
+            return out;
+        };
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kDefaultWidth, kDefaultHeight }, { 1902, 402 }, { 1200, 820 } })
+            for (const bool editor : { true, false })
+            {
+                applySize (w, h, 1.0f);
+                view.setNoteEditorOpen (editor);
+                settle();
+                const auto was = places();
+                theme->setView (ViewMode::simple);
+                theme->setView (ViewMode::full);
+                for (const auto& [c, b] : places())
+                    if (const auto it = was.find (c); it != was.end() && it->second.second && it->second != b)
+                        moved.add (String (typeid (*c).name()) + " " + it->second.first.toString() + " -> " + b.first.toString() + " at " + String (w) + "x" + String (h));
+            }
+        check ("the full view after Simple is the full view of before: every part in its place", moved.isEmpty(), moved.joinIntoString (", ").substring (0, 500));
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    }
+
+    // ---------------------------------------------------------------- switching while the hands are busy
+    auto src = Desktop::getInstance().getMainMouseSource();
+    int64 clock = Time::currentTimeMillis();
+    auto mk = [&] (Component& c, Point<float> pos, Point<float> down, int clicks, bool dragged)
+    {
+        const Time t (clock += 40);
+        return MouseEvent (src, pos, ModifierKeys (ModifierKeys::leftButtonModifier), MouseInputSource::defaultPressure,
+                           MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX,
+                           MouseInputSource::defaultTiltY, &c, &c, t, down, t, clicks, dragged);
+    };
+    {
+        fresh (false);
+        theme->setView (ViewMode::simple);
+        model.state.params.link = false;
+        refresh();
+        auto& s = view.timingKnob.slider;
+        const auto from = s.dial.getCentre().toFloat();
+        s.mouseDown (mk (s, from, from, 1, false));
+        s.mouseDrag (mk (s, from.translated (0.0f, 30.0f), from, 1, true));
+        const double half = model.state.params.timingAmount;
+        theme->setView (ViewMode::full);
+        view.setState (model.state);
+        s.mouseDrag (mk (s, from.translated (0.0f, 60.0f), from, 1, true));
+        const double more = model.state.params.timingAmount;
+        s.mouseUp (mk (s, from.translated (0.0f, 60.0f), from, 1, true));
+        int gestures = 0, last = -1;
+        for (const auto& c : model.changes)
+            if (c.second != last) { ++gestures; last = c.second; }
+        check ("switched in the middle of a drag: the drag goes on, one step of the history", half < 1.0 && more < half && gestures == 1,
+               String (half, 2) + " -> " + String (more, 2) + ", " + String (gestures) + " steps");
+
+        // a value being typed goes in
+        theme->setView (ViewMode::simple);
+        settle();
+        view.timingKnob.slider.showTextBox();
+        auto* typing = valueLabel (view.timingKnob).getCurrentTextEditor();
+        if (typing != nullptr)
+            typing->setText ("35", true);
+        theme->setView (ViewMode::full);
+        settle();
+        refresh();
+        check ("switched while a value is typed: the typed value counts", typing != nullptr && std::abs (model.state.params.timingAmount - 0.35) < 1.0e-6
+               && std::abs (view.timingKnob.slider.getValue() - 0.35) < 1.0e-6, String (model.state.params.timingAmount, 3));
+
+        // the 더 보기 menu of one view, chosen from in the other
+        fresh (true);
+        theme->setView (ViewMode::simple);
+        const auto menu = panel.createToolMenu();
+        theme->setView (ViewMode::full);
+        panel.toolMenuChosen (NoteEditorPanel::kMenuToolBase + (int) EditTool::vibrato);
+        const bool chosen = canvas.getTool() == EditTool::vibrato && panel.toolButtons[(int) EditTool::vibrato]->getToggleState();
+        view.settingsMenuChosen (0);
+        panel.toolMenuChosen (0);
+        check ("a menu that was open while the view changed still does what was chosen in it", chosen && menu.getNumItems() > 0);
+        canvas.setTool (EditTool::select);
+
+        for (int i = 0; i < 40; ++i)
+            theme->setView (i % 2 == 0 ? ViewMode::simple : ViewMode::full);
+        settle();
+        const auto problems = problemsNow();
+        check ("switched forty times in a row: everything in its place", ! view.isSimple() && problems.isEmpty(), problems.joinIntoString (", ").substring (0, 400));
+
+        // a window that closes with the click still on its way
+        for (int i = 0; i < 4; ++i)
+        {
+            FakeModel own;
+            own.state = sampleState();
+            auto closing = std::make_unique<MainView> (own);
+            closing->setState (own.state);
+            closing->timingKnob.slider.showTextBox();
+            (i % 2 == 0 ? closing->viewSwitch.simpleButton : closing->viewSwitch.fullButton).triggerClick();
+            if (i >= 2)
+                theme->setView (i % 2 == 0 ? ViewMode::simple : ViewMode::full);
+            closing.reset();
+            settle();
+        }
+        check ("a window that closes right after the click on the switch", true);
+    }
+
+    // ---------------------------------------------------------------- every control of the Simple view
+    theme->setView (ViewMode::simple);
+    fresh (true);
+    view.setNoteEditorOpen (false);
+    model.state.params.link = false;
+    refresh();
+    {
+        struct K { Knob* knob; double Params::* value; const char* name; };
+        for (const auto& k : { K { &view.timingKnob, &Params::timingAmount, "timing" }, K { &view.pitchKnob, &Params::pitchAmount, "pitch" },
+                               K { &view.levelKnob, &Params::levelAmount, "level" } })
+        {
+            auto& s = k.knob->slider;
+            auto now = [&] { return model.state.params.*(k.value); };
+            auto others = [&] (const Params& was)
+            {
+                auto p = model.state.params;
+                p.*(k.value) = was.*(k.value);
+                return p == was;
+            };
+            const auto was = model.state.params;
+            const auto at = s.dial.getCentre().toFloat();
+            StringArray wrong;
+            s.mouseDown (mk (s, at, at, 1, false));
+            s.mouseDrag (mk (s, at.translated (0.0f, 50.0f), at, 1, true));
+            s.mouseUp (mk (s, at.translated (0.0f, 50.0f), at, 1, true));
+            refresh();
+            const double dragged = now();
+            if (! (dragged < 0.95 && dragged > 0.05)) wrong.add ("drag " + String (dragged, 3));
+            MouseWheelDetails w;
+            w.deltaX = 0.0f;
+            w.deltaY = 0.2f;
+            w.isReversed = w.isSmooth = w.isInertial = false;
+            s.mouseWheelMove (MouseEvent (src, at, {}, MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation,
+                                          MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &s, &s, Time (clock += 40), at, Time (clock), 0, false), w);
+            refresh();
+            const double wheeled = now();
+            if (! (wheeled > dragged)) wrong.add ("wheel " + String (wheeled, 3));
+            s.mouseDoubleClick (mk (s, at, at, 2, false));
+            refresh();
+            if (now() != 1.0) wrong.add ("double click " + String (now(), 3));
+            for (const auto& [typed, value] : { std::pair<const char*, double> { "37", 0.37 }, { "62 %", 0.62 }, { " 8,0 ", 0.08 }, { "abc", 0.08 }, { "", 0.08 }, { "250", 1.0 }, { "-3", 0.0 }, { "45", 0.45 } })
+            {
+                s.showTextBox();
+                if (auto* ed = valueLabel (*k.knob).getCurrentTextEditor())
+                    ed->setText (typed, true);
+                else
+                    wrong.add ("no box to type in");
+                s.hideTextBox (false);
+                refresh();
+                if (std::abs (now() - value) > 1.0e-6) wrong.add ("typed \"" + String (typed) + "\" " + String (now(), 3));
+            }
+            if (! others (was)) wrong.add ("another setting moved");
+            // the display follows what the session, the history or an automatic change says
+            model.state.params.*(k.value) = 0.29;
+            refresh();
+            if (valueLabel (*k.knob).getText() != "29 %" || std::abs (s.getValue() - 0.29) > 1.0e-6) wrong.add ("shows " + valueLabel (*k.knob).getText());
+            check (String (k.name) + ": the knob of the Simple view turns by drag and by wheel, double click = default, the value can be typed (nonsense changes "
+                       "nothing, too much is the end), and it shows what the session says", wrong.isEmpty(), wrong.joinIntoString (", "));
+            model.state.params = was;
+            refresh();
+        }
+
+        // 연동, 원본 듣기, 음 편집, the tracks
+        click (view.linkButton);
+        const bool on = model.state.params.link;
+        refresh();
+        view.timingKnob.slider.setValue (0.5, sendNotificationSync);
+        refresh();
+        check (ko (u8"연동 ties the two knobs together"), on && model.state.params.timingAmount == 0.5 && model.state.params.pitchAmount == 0.5 && model.state.params.levelAmount == 1.0);
+        click (view.editButton);
+        const bool opened = view.isNoteEditorOpen() && panel.isVisible() && view.editButton.getToggleState();
+        click (view.editButton);
+        const bool closed = ! view.isNoteEditorOpen() && ! panel.isVisible() && ! view.editButton.getToggleState() && view.curveView.isVisible();
+        const auto edit = model.state.edit;
+        model.state.edit = nullptr;
+        refresh();
+        const bool nothing = ! view.editButton.isEnabled() && view.hintFor (&view.editButton).contains (ko (u8"이벤트가 없습니다"));
+        model.state.edit = edit;
+        refresh();
+        check (ko (u8"[음 편집] opens the note editor and closes it, is lit while it is open, and says why when there is nothing to edit"), opened && closed && nothing && view.editButton.isEnabled());
+        const int roles = model.roleCalls;
+        click (view.trackList.rows[2]->refButton);
+        refresh();
+        check ("the tracks' own buttons work as in the full view", model.roleCalls == roles + 1 && model.state.tracks[2].role == Role::reference);
+    }
+
+    // ---------------------------------------------------------------- what is only in the full view
+    {
+        fresh (false);
+        StringArray shown;
+        auto look = [&] (Component& c, const String& name) { if (c.isShowing() || c.isVisible()) shown.add (name); };
+        for (auto* k : { &view.detailKnob, &view.transposeKnob, &view.fineKnob, &view.maxShiftKnob, &view.timingTolKnob, &view.pitchTolKnob })
+            look (*k, k->label.getText());
+        look (view.octaveChoice, "octave");
+        look (view.flexChoice, "flexibility");
+        look (view.protectButton, "protection");
+        look (view.matchChoice, "matching");
+        look (view.rowToggle, "row toggle");
+        check ("Simple shows none of the settings that are only in the full view", shown.isEmpty(), shown.joinIntoString (", "));
+
+        struct H { const char* name; std::function<void (Params&)> change; String text; };
+        const std::vector<H> hidden = {
+            { "detail", [] (Params& p) { p.detail = 0.3; }, ko (u8"디테일 30 %") },
+            { "octave", [] (Params& p) { p.octave = OctaveMode::keep; }, ko (u8"옥타브 그대로") },
+            { "transpose", [] (Params& p) { p.transpose = 3; }, ko (u8"조옮김 +3 st") },
+            { "fine", [] (Params& p) { p.fineCents = -12.0; }, ko (u8"미세 조율 -12 cent") },
+            { "max shift", [] (Params& p) { p.maxShiftMs = 400.0; }, ko (u8"최대 이동 400 ms") },
+            { "timing tolerance", [] (Params& p) { p.timingTolMs = 25.0; }, ko (u8"박자 허용 오차 25 ms") },
+            { "pitch tolerance", [] (Params& p) { p.pitchTolCents = 20.0; }, ko (u8"음정 허용 오차 20 cent") },
+            { "flexibility", [] (Params& p) { p.flexibility = Flexibility::wide; }, ko (u8"늘이기 범위 넓게") },
+            { "protection", [] (Params& p) { p.protect = false; }, ko (u8"자음·숨 보호 끔") },
+            { "matching", [] (Params& p) { p.matchMode = MatchMode::unisonOnly; }, ko (u8"매칭 유니즌만") } };
+        auto label = [&] { return view.viewSwitch.fullButton.getButtonText(); };
+        auto hint = [&] { return view.hintFor (&view.viewSwitch.fullButton); };
+        const Params usual = model.state.params;
+        const bool none = label() == ko (u8"전체") && hint().startsWith (ko (u8"전체 — "));
+        StringArray wrong;
+        for (const auto& h : hidden)
+        {
+            model.state.params = usual;
+            h.change (model.state.params);
+            refresh();
+            if (label() != ko (u8"전체 (1)") || hint() != ko (u8"전체에서 바꾼 설정 1개: ") + h.text)
+                wrong.add (String (h.name) + ": " + label() + " / " + hint());
+        }
+        model.state.params = usual;
+        refresh();
+        check ("each setting that only the full view shows is counted on the switch when it is not at its default, and named with its value in the hint; "
+               "at the defaults the count is gone",
+               none && wrong.isEmpty() && label() == ko (u8"전체"), wrong.joinIntoString (" | "));
+
+        // several, all, and the room in the hint bar
+        hidden[0].change (model.state.params);
+        hidden[2].change (model.state.params);
+        hidden[8].change (model.state.params);
+        refresh();
+        const bool three = label() == ko (u8"전체 (3)") && hint() == ko (u8"전체에서 바꾼 설정 3개: 디테일 30 %, 조옮김 +3 st, 자음·숨 보호 끔");
+        const auto placeBefore = view.viewSwitch.getBounds();
+        for (const auto& h : hidden)
+            h.change (model.state.params);
+        applySize (1902, 402, 1.0f);
+        refresh();
+        const auto wide = hint();
+        bool all = label() == ko (u8"전체 (10)") && fitsHintBar (wide);
+        for (const auto& h : hidden)
+            all = all && wide.contains (h.text);
+        applySize (kMinWidth, kMinHeight, 1.0f);
+        refresh();
+        const auto narrow = hint();
+        check ("three of them, all ten of them; in a narrow window the list ends with how many more there are",
+               three && all && fitsHintBar (narrow) && narrow.startsWith (ko (u8"전체에서 바꾼 설정 10개: ")) && narrow.contains (ko (u8" 외 ")), narrow);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        const bool still = view.viewSwitch.getBounds() == placeBefore;
+        click (view.viewSwitch.fullButton);
+        const bool alsoFull = label() == ko (u8"전체 (10)") && view.viewSwitch.getBounds() == placeBefore;
+        click (view.viewSwitch.simpleButton);
+        check ("the count moves nothing in the header", still && alsoFull);
+
+        // a setting that does nothing now is not counted
+        auto count = [&] { refresh(); return view.hiddenSettings().size(); };
+        model.state.params.pitchAmount = 0.0;
+        const int withoutPitch = count();                       // max shift, timing tolerance, flexibility, protection
+        model.state.params.timingAmount = 0.0;
+        const int withoutBoth = count();
+        model.state.tracks[1].editedNotes = 2;                  // (a note edited by hand can have a strength of its own)
+        const int withEdits = count();
+        model.state.tracks[1].editedNotes = 0;
+        model.state.params.timingAmount = model.state.params.pitchAmount = 1.0;
+        for (auto& t : model.state.tracks)
+            t.mix.timing = 0.0;
+        const int tracksWithoutTiming = count();                // detail, octave, transpose, fine, pitch tolerance, protection, matching
+        check ("a setting that has no effect now (음정 강도 at 0 %, 박자 강도 at 0 %, every track's share at 0 %) is not counted",
+               withoutPitch == 4 && withoutBoth == 0 && withEdits == 10 && tracksWithoutTiming == 7,
+               String (withoutPitch) + ", " + String (withoutBoth) + ", " + String (withEdits) + ", " + String (tracksWithoutTiming));
+    }
+
+    // ---------------------------------------------------------------- hearing something else than the result
+    {
+        fresh (false);
+        const bool quiet = ! view.listenButton.isVisible() && view.subtitleLabel.isVisible();
+        click (view.compareButton);
+        refresh();
+        const bool lit = view.listenButton.isVisible() && view.listenButton.getToggleState() && ! view.subtitleLabel.isVisible()
+                         && view.listenButton.getButtonText() == ko (u8"원본 듣는 중 — 누르면 끕니다") && view.compareButton.getToggleState();
+        click (view.listenButton);
+        refresh();
+        const bool ended = ! model.state.compare && ! view.listenButton.isVisible();
+        fresh (true);
+        model.state.compareMode = 1;
+        refresh();
+        const bool automatic = view.listenButton.isVisible() && view.listenButton.getButtonText().startsWith (ko (u8"자동 보정만 듣는 중"));
+        click (view.listenButton);
+        refresh();
+        const bool back = model.state.compareMode == 2 && ! view.listenButton.isVisible();
+        model.state.compareMode = 0;
+        refresh();
+        theme->setView (ViewMode::full);
+        const bool onlySimple = ! view.listenButton.isVisible() && view.statusLabel.getText().isNotEmpty();
+        theme->setView (ViewMode::simple);
+        check ("while something else than the result is heard, a lit mark in the header says so, and a click on it ends it (원본; 자동 in the note editor)",
+               quiet && lit && ended && automatic && back && onlySimple && view.listenButton.isVisible());
+        model.state.compareMode = 2;
+        refresh();
+    }
+
+    // ---------------------------------------------------------------- the note editor in the Simple view
+    {
+        fresh (true);
+        StringArray tools;
+        for (auto* b : panel.toolButtons)
+            if (b->isVisible())
+                tools.add (b->getButtonText());
+        const bool row = tools.joinIntoString (",") == ko (u8"선택,음높이,박자,나누기") && panel.toolMoreButton.isVisible() && panel.closeButton.isVisible()
+                         && ! panel.inspectorView.isVisible() && ! panel.inspectorFold.isVisible() && ! panel.snapChoice.isVisible();
+        auto texts = [] (const PopupMenu& m)
+        {
+            StringArray out;
+            for (PopupMenu::MenuItemIterator it (m, true); it.next();)
+                out.add (it.getItem().text + (it.getItem().isTicked ? "*" : ""));
+            return out.joinIntoString ("|");
+        };
+        const auto menu = texts (panel.createToolMenu());
+        StringArray missing;
+        for (const char* s : { u8"흔들림", u8"비브라토", u8"보호", u8"볼륨", u8"포먼트", u8"맞춤: ", u8"반음", u8"센트", u8"원래 곡선", u8"전체 보기", u8"스케일", u8"음정 맞춤", u8"트랙 보기" })
+            if (! menu.contains (ko (s)))
+                missing.add (ko (s));
+        check (ko (u8"the note editor in Simple: 선택, 음높이, 박자, 나누기 and [더 보기] with all the rest; the properties folded away"), row && missing.isEmpty(),
+               tools.joinIntoString (",") + "; missing " + missing.joinIntoString (",") + "; " + menu);
+
+        bool works = true;
+        String why;
+        for (auto t : { EditTool::drift, EditTool::vibrato, EditTool::protect, EditTool::gain, EditTool::formant })
+        {
+            panel.toolMenuChosen (NoteEditorPanel::kMenuToolBase + (int) t);
+            refresh();
+            if (canvas.getTool() != t || panel.toolMoreButton.getButtonText() != toolName (t) || ! panel.toolMoreButton.getToggleState())
+            {
+                works = false;
+                why << toolName (t) << " -> " << panel.toolMoreButton.getButtonText() << "; ";
+            }
+        }
+        click (*panel.toolButtons[(int) EditTool::pitch]);
+        const bool pitchTool = canvas.getTool() == EditTool::pitch && panel.toolMoreButton.getButtonText() == ko (u8"더 보기") && ! panel.toolMoreButton.getToggleState();
+        for (int i = 0; i < kNumSnapModes - 1; ++i)
+        {
+            panel.toolMenuChosen (NoteEditorPanel::kMenuSnapBase + i);
+            works = works && (int) canvas.getSnap() == i;
+        }
+        panel.toolMenuChosen (NoteEditorPanel::kMenuSnapBase + (int) SnapMode::semitone);
+        const bool original = canvas.isShowingOriginal();
+        panel.toolMenuChosen (NoteEditorPanel::kMenuOriginal);
+        const bool other = canvas.isShowingOriginal() != original;
+        panel.toolMenuChosen (NoteEditorPanel::kMenuOriginal);
+        canvas.zoomTime (3.0, canvas.getLocalBounds().toFloat().getCentreX());
+        const double zoomed = canvas.pixelsPerSecond();
+        panel.toolMenuChosen (NoteEditorPanel::kMenuFit);
+        check (ko (u8"every item of [더 보기] does what it says; the button names the tool that was chosen in it"), works && pitchTool && other && canvas.pixelsPerSecond() < zoomed, why);
+
+        // the chosen note's name and cents, typed on the row (there is no inspector)
+        click (*panel.toolButtons[(int) EditTool::select]);
+        canvas.setSelection ({ 2 });
+        applySize (1200, kDefaultHeight, 1.0f);
+        refresh();
+        canvas.setSelection ({});
+        refresh();
+        const bool none = ! panel.pitchBox.isVisible();
+        canvas.setSelection ({ 2 });
+        refresh();
+        const bool box = none && panel.pitchBox.isVisible() && panel.pitchBox.cents.isEnabled();
+        panel.pitchBox.cents.onTyped ("0");
+        refresh();
+        const double typed = model.state.edit->notes[2].centre;
+        click (view.undoButton);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        check ("where the row has room, the chosen note's cents can be typed on it (nothing there without a chosen note)", box && std::abs (typed / 100.0 - std::round (typed / 100.0)) < 1.0e-6, String (typed, 2));
+
+        // a note moved with the mouse, taken back and brought again
+        const auto at = canvas.noteBox (5).getCentre();
+        canvas.beginGesture (at, {});
+        canvas.dragGesture (at.translated (0.0f, -40.0f), {});
+        canvas.endGesture (at.translated (0.0f, -40.0f), {});
+        refresh();
+        const bool undoable = model.state.canUndo && view.undoButton.isEnabled() && view.undoButton.isVisible();
+        click (view.undoButton);
+        refresh();
+        const bool redoable = model.state.canRedo && view.redoButton.isEnabled();
+        click (view.redoButton);
+        refresh();
+        check ("a note moved by hand, Undo and Redo", undoable && redoable && model.state.canUndo);
+        theme->setView (ViewMode::full);
+        StringArray gone;
+        for (auto* c : std::initializer_list<Component*> { panel.toolButtons[(int) EditTool::vibrato], &panel.snapChoice, &panel.inspectorFold, &panel.inspectorView, &panel.originalButton })
+            if (! c->isVisible())
+                gone.add (String (typeid (*c).name()));
+        theme->setView (ViewMode::simple);
+        check ("the full view has all the tools and the properties again", gone.isEmpty() && ! panel.inspectorView.isVisible(), gone.joinIntoString (", "));
+    }
+
+    // ---------------------------------------------------------------- every size
+    for (const bool editor : { false, true })
+    {
+        StringArray wrong;
+        int looked = 0;
+        for (const bool busy : { false, true })
+        {
+            fresh (editor);
+            if (busy)
+            {
+                auto& p = model.state.params;
+                p.detail = 0.3; p.octave = OctaveMode::keep; p.transpose = -12; p.fineCents = 35.0; p.maxShiftMs = 400.0; p.timingTolMs = 40.0;
+                p.pitchTolCents = 30.0; p.flexibility = Flexibility::wide; p.protect = false; p.matchMode = MatchMode::unisonOnly;
+                model.state.compare = true;
+                model.state.compareMode = 0;
+            }
+            for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1000, 380 }, { 1902, 402 }, { 1200, 439 }, { 1200, 440 }, { kMinWidth, 560 }, { kMinWidth, 620 },
+                                 { 999, 640 }, { 1000, 640 }, { kDefaultWidth, kDefaultHeight }, { 1111, 777 }, { 1600, 1000 }, { 2400, 1300 }, { kMinWidth, 1300 } })
+            {
+                applySize (w, h, 1.0f);
+                refresh();
+                ++looked;
+                for (const auto& p : problemsNow())
+                    wrong.addIfNotAlreadyThere (p + " at " + String (w) + "x" + String (h) + (busy ? " (busy)" : ""));
+                // the row of controls: inside its area, evenly, the notes or the curves with the most room
+                const auto& main = editor ? static_cast<Component&> (panel) : static_cast<Component&> (view.curveView);
+                if (main.getHeight() < (editor ? 125 : 100))
+                    wrong.add ("only " + String (main.getHeight()) + " px for the view at " + String (w) + "x" + String (h));
+                if (! view.statusLabel.isVisible() || view.statusLabel.getText().isEmpty())
+                    wrong.add ("no status at " + String (w) + "x" + String (h));
+            }
+        }
+        check (String (editor ? "with the note editor" : "with the curves") + ": nothing outside, overlapping or cut off, at " + String (looked) + " sizes",
+               wrong.isEmpty(), wrong.joinIntoString (", ").substring (0, 700));
+    }
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    // ---------------------------------------------------------------- the hint bar
+    {
+        fresh (true);
+        applySize (kMinWidth, 620, 1.0f);
+        refresh();
+        StringArray tooLong, none;
+        for (auto* c : std::initializer_list<Component*> { &view.timingKnob, &view.pitchKnob, &view.levelKnob, &view.linkButton, &view.editButton, &view.viewSwitch.simpleButton,
+                                                           &view.viewSwitch.fullButton, &view.gearButton, &panel.toolMoreButton, &panel.closeButton })
+        {
+            const auto h = view.hintFor (c);
+            if (h == MainView::simpleHint() || h.isEmpty())
+                none.add (String (typeid (*c).name()));
+            if (! fitsHintBar (h))
+                tooLong.add (h);
+        }
+        check ("mouse over nothing: one sentence on what the plug-in does; every control has a hint, and each fits the bar of the narrowest window",
+               view.hintFor (nullptr) == MainView::simpleHint() && fitsHintBar (MainView::simpleHint()) && none.isEmpty() && tooLong.isEmpty(),
+               none.joinIntoString (", ") + tooLong.joinIntoString (" | "));
+        theme->setView (ViewMode::full);
+        const bool full = view.hintFor (nullptr) == MainView::defaultHint();
+        theme->setView (ViewMode::simple);
+        check ("the full view keeps its own text there", full && MainView::defaultHint() != MainView::simpleHint());
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    }
+
+    // ---------------------------------------------------------------- at rest nothing is drawn again that was not before
+    {
+        struct Counter : CachedComponentImage
+        {
+            explicit Counter (Component& c) : owner (c) {}
+            void paint (Graphics& g) override { owner.paintEntireComponent (g, false); }
+            bool invalidateAll() override { area.add (owner.getLocalBounds()); return true; }
+            bool invalidate (const Rectangle<int>& r) override { area.add (r); return true; }
+            void releaseResources() override {}
+            Component& owner;
+            RectangleList<int> area;
+        };
+        StringArray wrong;
+        for (const bool editor : { false, true })
+        {
+            RectangleList<int> drawn[2];
+            for (auto mode : { ViewMode::full, ViewMode::simple })
+            {
+                theme->setView (mode);
+                fresh (editor);
+                view.setState (model.state);
+                settle();
+                auto* counter = new Counter (frame);
+                frame.setCachedComponentImage (counter);
+                for (int i = 0; i < 20; ++i)
+                {
+                    view.setState (model.state);
+                    view.runTimerNow();
+                }
+                drawn[(int) mode] = counter->area;
+                frame.setCachedComponentImage (nullptr);
+            }
+            // (the rows of the track list, as in the full view and as ever)
+            for (const auto& r : drawn[(int) ViewMode::simple])
+                if (! view.trackList.getBounds().contains (r))
+                    wrong.add (String (editor ? "notes " : "curves ") + r.toString());
+            for (const auto& r : drawn[(int) ViewMode::full])
+                if (! view.trackList.getBounds().getUnion (frame.getLocalArea (view.trackList.getParentComponent(), view.trackList.getBounds())).contains (r))
+                    wrong.add (String (editor ? "full, notes " : "full, curves ") + r.toString());
+        }
+        check ("twenty polls without a change draw nothing again but the rows of the track list, in both views", wrong.isEmpty(), wrong.joinIntoString (", ").substring (0, 400));
+        theme->setView (ViewMode::simple);
+    }
+
+    // ---------------------------------------------------------------- pictures
+    struct Shot { const char* name; int w, h; float scale; };
+    const Shot shots[] = { { "100", kDefaultWidth, kDefaultHeight, 1.0f }, { "200", kDefaultWidth, kDefaultHeight, 2.0f }, { "min", kMinWidth, kMinHeight, 1.0f },
+                           { "panel", 1902, 402, 1.0f }, { "large", 1600, 1000, 1.0f } };
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (const bool editor : { false, true })
+            {
+                theme->setTheme (themeId);
+                theme->setView (mode);
+                fresh (true);
+                model.state.params.pitchAmount = 0.7;
+                model.state.params.timingAmount = 0.8;
+                view.setNoteEditorOpen (editor);
+                for (const auto& s : shots)
+                {
+                    applySize (s.w, s.h, s.scale);
+                    refresh();
+                    if (editor)
+                        canvas.fitEvent();
+                    png (String (mode == ViewMode::simple ? "simple" : "full") + (editor ? "_notes_" : "_") + String (themeName (themeId)).toLowerCase() + "_" + s.name);
+                }
+            }
+    // the pictures of the README (docs/screenshot*.png)
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+        {
+            theme->setTheme (themeId);
+            theme->setView (mode);
+            fresh (false);
+            auto e = sampleEvent();
+            for (auto& p : e.pins)
+                p = {};
+            model.startEditing (e);
+            auto& right = model.state.tracks[2];
+            right.name = "Double R";
+            right.colour = Colour (0xff4f9d69);
+            right.hasColour = true;
+            right.state = TrackState::done;
+            right.progress = 1.0f;
+            right.doneRegions = right.numRegions;
+            right.matchedShare = 0.91f;
+            right.mix.timing = 0.7;
+            model.state.params.timingAmount = model.state.params.pitchAmount = 0.8;
+            applySize (kDefaultWidth, kDefaultHeight, 2.0f);
+            refresh();
+            png (String ("readme_") + (mode == ViewMode::simple ? "simple_" : "full_") + String (themeName (themeId)).toLowerCase());
+        }
+    // Simple with settings changed in the full view, their list in the hint bar, and the original heard
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        theme->setView (ViewMode::simple);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        fresh (true);
+        view.setNoteEditorOpen (false);
+        model.state.params.detail = 0.3;
+        model.state.params.transpose = 2;
+        model.state.params.protect = false;
+        model.state.compare = true;
+        model.state.compareMode = 0;
+        refresh();
+        view.hintLabel.setText (view.hintFor (&view.viewSwitch.fullButton), dontSendNotification);
+        png ("simple_changed_" + String (themeName (themeId)).toLowerCase());
+        view.hintLabel.setText (view.hintFor (nullptr), dontSendNotification);
+        // a value being typed
+        model.state.compare = false;
+        model.state.compareMode = 2;
+        refresh();
+        view.pitchKnob.slider.showTextBox();
+        png ("simple_typing_" + String (themeName (themeId)).toLowerCase());
+        view.pitchKnob.slider.hideTextBox (true);
+        theme->setView (ViewMode::full);
+        settle();
+        view.transposeKnob.slider.showTextBox();
+        png ("full_typing_" + String (themeName (themeId)).toLowerCase());
+        view.transposeKnob.slider.hideTextBox (true);
+    }
+    model.stopEditing();
+    theme->setTheme (ThemeId::Sakura);
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    view.setNoteEditorOpen (true);
+    model.state = sampleState();
+    refresh();
+    ignoreUnused (dir);
+}
+
 int main (int argc, char* argv[])
 {
     ScopedJuceInitialiser_GUI init;
-    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|play]"); return 1; }
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|play|simple|marks]"); return 1; }
     const String prefix (argv[1]);
     const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
     auto runs = [&part] (const char* name) { return part == "all" || part == name; };
@@ -5463,6 +6727,9 @@ int main (int argc, char* argv[])
     };
 
     SharedResourcePointer<ThemeManager> theme;
+    if (runs ("main"))
+        check ("first open, nothing saved: the Simple view", theme->getView() == ViewMode::simple);
+    theme->setView (ViewMode::full);            // (the parts below are about the full view; the part "simple" looks at the other one)
     NazoriLookAndFeel lnf;
     FakeModel model;
     model.state = sampleState();
@@ -6468,6 +7735,11 @@ int main (int argc, char* argv[])
         noteEditorUseTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("play"))
         playAndCentTests (prefix, frame, view, model, applySize, settle, check);
+
+    if (runs ("simple"))
+        simpleTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("marks"))
+        marksTests (prefix, frame, view, model, applySize, settle, check);
 
     check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "play" ? 100 : 1000),
            String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));

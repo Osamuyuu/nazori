@@ -158,7 +158,10 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H72 a phrase the reference hardly sings under stays as sung, and says so
         H73 음정 맞춤 on the whole reference track: the target follows
         H74 a hum inside the consonants is not drawn as a pitch
-  U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the note editor in use, the corrected
+      1.2.0:
+        H75 the Simple view: what is saved, what is counted, and nothing of the session changes
+  U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the Simple view and the switch, the height and the contrast of
+      every text measured in the pictures, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
   R   no VC++ runtime DLL imported (static runtime)
   S   a release build (-DNAZORI_TEST_HOOKS=OFF) plays and stores what the tested build of the same source does: run
@@ -176,6 +179,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -214,8 +218,17 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return bool(ok)
 
 
+# The plug-in's window reads its settings (theme, scale, view) from this file in a test build, never from the ones of this computer: the
+# full view, which the checks are written for, and nothing else set. A check of the settings names a file of its own.
+FULL_VIEW = '<?xml version="1.0" encoding="UTF-8"?>\n\n<PROPERTIES>\n  <VALUE name="view" val="full"/>\n</PROPERTIES>\n'
+SETTINGS = Path(tempfile.gettempdir()) / f"nazori_check_{os.getpid()}.settings"
+
+
 def run(cmd, timeout=600, env=None):
     e = dict(os.environ)
+    if not SETTINGS.exists() or SETTINGS.read_text(encoding="utf-8") != FULL_VIEW:
+        SETTINGS.write_text(FULL_VIEW, encoding="utf-8")
+    e["NAZORI_TEST_SETTINGS"] = str(SETTINGS)
     if env:
         e.update(env)
     if MAC and os.environ.get("NAZORI_ARCH"):       # the other half of the universal build, e.g. x86_64 through Rosetta
@@ -2436,7 +2449,7 @@ def check_uishot(build: Path, work: Path):
     shots.mkdir(exist_ok=True)
     # its parts are independent of each other (each has a window of its own): side by side
     with ThreadPoolExecutor(6) as pool:
-        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "play")}
+        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "play", "simple", "marks")}
     for p, job in parts.items():
         code, text = job.result()
         (work / f"uishot_{p}.log").write_text(text, encoding="utf-8")
@@ -4293,6 +4306,44 @@ def check_host_window_follows(build: Path, work: Path):
           and n[0]["pinned"] != 0 and n[1]["pinned"] == 0, f"{n[0]['centre']} -> {n[1]['centre']}")
 
 
+def check_host_simple_view(build: Path, work: Path):
+    print("H75 NazoriAraHost: the Simple view in the plug-in's own window: a computer that saved nothing opens in it; the switch in the header changes every open "
+          "window, is remembered, and is no change of the session", flush=True)
+    d = work / "h75"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    rd2 = Region("D2", d / "D1.wav", 8.0)
+    saved = fresh(d / "settings") / "Nazori.settings"
+    out = fresh(d / "out")
+    W, W1 = "command ui window", "command ui1 window"
+    actions = ["open-editor E D1", "open-editor F D2", "settle", "pump 300", W, W1, "command history", "render r0 rt", "notified n0"] \
+        + ["command ui press edit", "pump 100", W, "command ui press full", "pump 100", W, W1, "command ui1 press simple", "pump 100", W, W1, "command ui press full",
+           "command ui press closeeditor", "pump 100", W, "command history", "notified n1", "render r1 rt"] \
+        + ["command ui knob detail 0.2 0.4", "command ui knob transpose 2", "pump 100", "command ui press simple", "pump 100", W, "command ui knob pitch 0.5 0", "pump 100", W,
+           "command undo", "pump 100", W, "command history", "close-editor E", "close-editor F", "pump 100", "open-editor G D1", "pump 300", W, "close-editor G"]
+    script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_SETTINGS=str(saved)))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    kv = lambda reply: dict(p.split("=", 1) for p in reply.split() if "=" in p)
+    w, w1 = [kv(x) for x in ui_replies(text, "window")], [kv(x) for x in ui_replies(text, "window", "ui1")]
+    undo = [int(x["undo"]) for x in cmd_replies(text, "history")]
+    if not check("H75 host ran the script", code == 0 and r.get("ok") == "1" and len(w) == 9 and len(w1) == 3 and len(undo) == 3, f"exit {code}: {len(w)} {len(w1)} {undo}; {text[-300:] if code else ''}"):
+        return
+    seen = lambda x: (x.get("view"), x.get("open"))
+    check("H75 the first window of a computer: Simple, on the curves; [음 편집] opens the note editor, and it stays open in the full view",
+          [seen(x) for x in w[:3]] == [("simple", "0"), ("simple", "1"), ("full", "1")] and seen(w1[0]) == ("simple", "0"), f"{[seen(x) for x in w[:3]]} {seen(w1[0])}")
+    check("H75 the switch of one window changes the other one too, both ways", w1[1].get("view") == "full" and w[3].get("view") == "simple" and w1[2].get("view") == "simple",
+          f"{[x.get('view') for x in w1]}, {w[3].get('view')}")
+    nots = {k: v for k, v in parse_lines(text, "NOTIFIED").items()}
+    get = lambda name: read_out(out, "D1", name)
+    check("H75 switching is no step of the history, tells the host of no change, and what plays is the same, bit for bit",
+          undo[:2] == [0, 0] and nots.get("n0") == nots.get("n1") and nots.get("n0") and differing(get("r1"), get("r0")) == "identical", f"{undo}, {nots}")
+    check("H75 two settings of the full view changed: Simple counts them; with 음정 강도 at 0 % they do nothing and are not counted; after the undo again",
+          [x.get("hidden") for x in w[5:8]] == ["2", "0", "2"] and w[0].get("hidden") == "0", f"{[x.get('hidden') for x in w]}")
+    text_saved = saved.read_text(encoding="utf-8") if saved.exists() else ""
+    check("H75 remembered in the settings file: the next window opens as the switch was left", 'name="view" val="simple"' in text_saved and w[8].get("view") == "simple", text_saved.replace("\n", " ")[:200])
+
+
 def check_window(build: Path, work: Path):
     print("H65 the window in a VST3 host's panel (tests/check_window.py): it has the size the host told, before or after the view was attached", flush=True)
     code, text = run([sys.executable, Path(__file__).with_name("check_window.py"), build / "Nazori_artefacts/Release/VST3/Nazori.vst3"], timeout=120)
@@ -4879,6 +4930,7 @@ def main():
         ("check_host_unfollowed", lambda: check_host_unfollowed(build, work)),
         ("check_host_macro_follow", lambda: check_host_macro_follow(build, work)),
         ("check_host_strays", lambda: check_host_strays(build, work)),
+        ("check_host_simple_view", lambda: check_host_simple_view(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),
