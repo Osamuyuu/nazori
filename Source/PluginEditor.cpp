@@ -538,6 +538,7 @@ void NazoriAudioProcessorEditor::onNewSelection (const juce::ARAViewSelection& s
 //   hostselect TRACK N                     the host selects the track's N-th event
 //   size W H | scale S | shot FILE [SCALE]
 //   window                                 which event the window shows and how it is set up (ui::WindowState, the view)
+//   view simple|full                       as the switch in the header does
 //   playhead                               the play position's line: where, playing, painted strips, the last one's ms
 //   zoom FACTOR | scroll SECONDS           as the zoom buttons / the wheel do
 //   knob NAME V1 [V2 ...] | pitchbox       a knob dragged through these values; the toolbar's cents (compact layout)
@@ -644,7 +645,7 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
           << " inspector=" << (int) w.inspectorShown << " page=" << w.inspectorPage << " link=" << w.inspectorLink
           << " places=" << (int) w.places.size() << " start=" << num (canvas.viewStart(), 4) << " pps=" << num (canvas.pixelsPerSecond(), 3)
           << " top=" << num (canvas.topCents(), 1) << " lane=" << num (canvas.laneHeight(), 3) << " compare=" << vs.compareMode
-          << " follow=" << (int) theme->getFollowPlayback();
+          << " follow=" << (int) theme->getFollowPlayback() << " view=" << (mainView->isSimple() ? "simple" : "full");
         return s;
     }
     if (k == "knob")                                // knob NAME V1 [V2 ...]: one drag through these values
@@ -741,6 +742,8 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
         insp.setPage (t[2].getIntValue());
     else if (k == "trackview")
         panel.setTrackView (t[2].getIntValue() != 0);
+    else if (k == "view")
+        theme->setView (t[2] == "simple" ? ViewMode::simple : ViewMode::full);
     else if (k == "open")
         mainView->setNoteEditorOpen (t[2].getIntValue() != 0);
     else if (k == "resetmenu")
@@ -800,7 +803,9 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
             { "scale", &panel.scaleButton }, { "suggest", &panel.scaleChooser.suggestButton },
             { "scaleapply", &panel.scaleChooser.applyButton }, { "scalecancel", &panel.scaleChooser.cancelButton },
             { "advanced", &mainView->rowToggle }, { "fold", &mainView->trackList.foldButton }, { "original", &panel.originalButton },
-            { "inspector", &panel.inspectorFold }, { "closeeditor", &panel.closeButton }, { "openeditor", &mainView->openEditorButton } };
+            { "inspector", &panel.inspectorFold }, { "closeeditor", &panel.closeButton }, { "openeditor", &mainView->openEditorButton },
+            { "simple", &mainView->viewSwitch.simpleButton }, { "full", &mainView->viewSwitch.fullButton },
+            { "edit", &mainView->editButton }, { "listen", &mainView->listenButton } };
         for (const auto& n : named)
             if (t[2] == n.name)
             {

@@ -56,6 +56,8 @@ public:
     void setSelected (int index);
     int getSelected() const noexcept { return selected; }
     int getIdealWidth() const;
+    /** The height of the choices' text (15 unless set). */
+    void setChoiceHeight (float);
     void resized() override;
 
     std::function<void (int)> onChange;
@@ -65,17 +67,58 @@ private:
     int selected = 0;
 };
 
-/** A labelled rotary knob with its value underneath. */
+/** 간단히 | 전체: a two-part button, the chosen half in the on colour. The right half also says how many of the settings that only
+    the full view shows are away from their defaults and act now ("전체 (3)"). */
+class ViewSwitch : public juce::Component
+{
+public:
+    ViewSwitch();
+    void show (ViewMode, int numHidden);
+    /** Wide enough for every count: nothing moves when it changes. */
+    int getIdealWidth() const;
+    void resized() override;
+
+    static constexpr int kMostHidden = 10;
+    juce::TextButton simpleButton, fullButton;
+    std::function<void (ViewMode)> onChange;
+
+private:
+    int widthOf (const juce::String&) const;
+};
+
+/** A labelled rotary knob with its value underneath. In the Simple view it is larger: its name and its value (in a box) beside
+    it, and under them a few words on what it does. A click on the value types one. */
 class Knob : public juce::Component
 {
 public:
+    /** 'typedUnit': what a typed number is divided by (100 for a share in %). */
     Knob (const juce::String& title, double min, double max, double step, double defaultValue,
-          std::function<juce::String (double)> format);
+          std::function<juce::String (double)> format, double typedUnit = 1.0, const juce::String& captionText = {});
     void resized() override;
     bool isBeingDragged() const;
 
-    juce::Label label;
-    juce::Slider slider;
+    /** The large form's sizes. */
+    struct Large
+    {
+        int dial, boxW, boxH;
+        float name, value, caption;         // text heights
+        int height() const noexcept { return dial + 4 + captionRow(); }
+        int captionRow() const noexcept { return juce::roundToInt (caption) + 6; }
+        bool operator== (const Large& o) const noexcept
+        {
+            return dial == o.dial && boxW == o.boxW && boxH == o.boxH && name == o.name && value == o.value && caption == o.caption;
+        }
+    };
+    /** The large form, or the small one (nullptr). */
+    void setLarge (const Large*);
+    bool isLarge() const noexcept { return slider.large; }
+    int largeWidth (const Large&) const;
+
+    juce::Label label, caption;
+    KnobSlider slider;
+
+private:
+    Large form {};
 };
 
 /** A share (0 .. 100 %) as a bar, filled as far as its value, with its name and the value on it. A drag moves it (1 % a
@@ -289,7 +332,9 @@ public:
     juce::PopupMenu createSettingsMenu() const;
     void settingsMenuChosen (int);
     juce::String hintFor (juce::Component*) const;
+    /** The hint bar's text with the mouse over nothing: in the full view, and in the Simple one (what the plug-in does). */
     static juce::String defaultHint();
+    static juce::String simpleHint();
     void runTimerNow() { timerCallback(); }
     /** Every control and text with a name, for the layout tests. */
     std::vector<std::pair<juce::String, juce::Component*>> layoutParts();
@@ -307,6 +352,16 @@ public:
     ChoiceButtons octaveChoice, matchChoice, flexChoice;
     juce::Label hintLabel, versionLabel;
     juce::TextButton rowToggle;         // compact layout: switches between the main and the advanced row
+
+    // the Simple view (ThemeManager::getView): one row with 박자 강도, 연동, 음정 강도, 레벨 맞춤, large and each with a few words
+    // on what it does, and 음 편집; the tracks, the curves and the note editor as in the full view
+    ViewSwitch viewSwitch;
+    juce::TextButton editButton;        // 음 편집: opens the note editor and closes it (lit while it is open)
+    juce::TextButton listenButton;      // "원본 듣는 중 — 누르면 끕니다": while something else than the result is heard
+    juce::Label linkCaption, editCaption;
+    bool isSimple() const noexcept { return simple; }
+    /** Every setting that only the full view shows, is away from its default and acts now: "조옮김 +2 st" ... */
+    juce::StringArray hiddenSettings() const;
     std::function<void (float)> onScaleChanged;
 
     // the note editor (DESIGN_edit 8.1): shown in the curve view's place while the model has an event for it
@@ -342,6 +397,14 @@ private:
     void parentHierarchyChanged() override { applyTheme(); }
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void applyTheme();
+    /** The view that is saved, shown: what is being typed goes in first. */
+    void showView();
+    void layoutFullControls (int width);
+    void layoutSimpleControls (int width);
+    void refreshSwitch();
+    void refreshEditButton();
+    /** What is heard is not the result (원본, or 자동 보정 alone in the note editor). */
+    bool listensToOther() const noexcept;
     /** gesture: values with the same one are one step of the history (0: a step of its own). */
     void sendParams (const Params&, const juce::String& what, int gesture = 0);
     void refreshControls();
@@ -351,7 +414,8 @@ private:
     /** Something was changed here: the keyboard comes to the window if it is elsewhere (HistoryKeys). */
     void takeKeys();
     /** level 0: everything; 1: the gated state in its short form; 2: also the reference's name shortened; 3: also
-        without the selected track's edit count (its row shows it). */
+        without the selected track's edit count (its row shows it); 4: without the reference (the list shows it); 5: also
+        without the number of targets, if there is anything else to say. */
     juce::String statusText (int level = 0) const;
 
     EditorActions& actions;
@@ -361,6 +425,8 @@ private:
     float lastScale = 0.0f;
     juce::Rectangle<int> headerArea, controlsArea, barArea;
     bool compact = false, showAdvanced = false, oneRow = false;
+    bool simple = false, simpleTall = false;
+    juce::Rectangle<int> linkLines[2];  // from 연동 to the two knobs it ties together
     std::unique_ptr<NoteEditorPanel> notePanel;
     bool editorOpen = true, listExpanded = false;
     bool hasState = false;              // the model's first state came

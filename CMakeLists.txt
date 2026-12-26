@@ -113,9 +113,9 @@ target_compile_options(Nazori PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 # the exported NazoriTest_Command and the injected allocation failure that tests/check_shell.py drives (both inactive
 # unless the environment variable NAZORI_TEST_HOOKS is set); turn off for a release build
 option(NAZORI_TEST_HOOKS "Compile the test entry point NazoriTest_Command into the plug-in" ON)
-# (only for the two files that have test code: turning it off compiles those again, not the whole plug-in)
+# (only for the files that have test code: turning it off compiles those again, not the whole plug-in)
 if(NAZORI_TEST_HOOKS)
-    set_property(SOURCE Source/SharedState.cpp Source/DocumentController.cpp APPEND PROPERTY COMPILE_DEFINITIONS NAZORI_TEST_HOOKS=1)
+    set_property(SOURCE Source/SharedState.cpp Source/DocumentController.cpp Source/NazoriTheme.cpp APPEND PROPERTY COMPILE_DEFINITIONS NAZORI_TEST_HOOKS=1)
 endif()
 
 target_link_libraries(Nazori

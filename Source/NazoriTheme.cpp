@@ -16,6 +16,8 @@ namespace
         return f;
     }
 
+    const char* viewName (ViewMode v) noexcept { return v == ViewMode::full ? "full" : "simple"; }
+
     juce::PropertiesFile::Options settingsOptions()
     {
         juce::PropertiesFile::Options o;
@@ -142,6 +144,11 @@ juce::File ThemeManager::getSettingsFile()
 {
     if (settingsFileOverride() != juce::File())
         return settingsFileOverride();
+   #if NAZORI_TEST_HOOKS
+    // (tests/check_shell.py: the window a scripted host opens neither reads nor writes what is saved on this computer)
+    if (const auto f = juce::SystemStats::getEnvironmentVariable ("NAZORI_TEST_SETTINGS", {}); juce::File::isAbsolutePath (f))
+        return juce::File (f);
+   #endif
     return settingsOptions().getDefaultFile();
 }
 
@@ -165,6 +172,7 @@ ThemeManager::ThemeManager()
         juce::PropertiesFile props (file, settingsOptions());
         scale = juce::jlimit (0.75f, 2.0f, (float) props.getDoubleValue ("scale", 1.0));
         followPlayback = props.getBoolValue ("followPlayback", true);
+        view = props.getValue ("view") == viewName (ViewMode::full) ? ViewMode::full : ViewMode::simple;
     }
 }
 
@@ -185,6 +193,17 @@ void ThemeManager::setFollowPlayback (bool b)
     juce::PropertiesFile props (getSettingsFile(), settingsOptions());
     props.setValue ("followPlayback", b);
     props.saveIfNeeded();
+}
+
+void ThemeManager::setView (ViewMode v)
+{
+    view = v;
+    {
+        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
+        props.setValue ("view", viewName (v));
+        props.saveIfNeeded();
+    }
+    sendSynchronousChangeMessage();
 }
 
 void ThemeManager::setTheme (ThemeId id)

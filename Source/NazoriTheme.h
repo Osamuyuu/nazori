@@ -8,6 +8,10 @@ namespace nazori::ui
 
 enum class ThemeId { Sakura = 0, Dark = 1 };
 
+/** How much the window shows: 간단히 (Simple), the few controls that are needed, large, each with a few words on what it does;
+    전체 (Full), every control. */
+enum class ViewMode { simple = 0, full = 1 };
+
 /** Every colour the editor draws with; one instance per theme. */
 struct Palette
 {
@@ -39,8 +43,8 @@ juce::Colour faded (juce::Colour) noexcept;
 /** The UI scales offered in the settings menu. */
 constexpr float kScales[] = { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
 
-/** The saved theme, UI scale and view setting, shared by all open editors through juce::SharedResourcePointer.
-    Sakura at 100 %, following the playback, unless something else was picked. Saved in %APPDATA%\Nazori\Nazori.settings
+/** The saved theme, UI scale and view settings, shared by all open editors through juce::SharedResourcePointer.
+    Sakura at 100 %, the Simple view, following the playback, unless something else was picked. Saved in %APPDATA%\Nazori\Nazori.settings
     (macOS: ~/Library/Application Support/Nazori/Nazori.settings). */
 class ThemeManager : public juce::ChangeBroadcaster
 {
@@ -53,6 +57,9 @@ public:
     /** The note view goes along with the host's play position when that runs out of it (재생 위치 따라가기). */
     void setFollowPlayback (bool);
     bool getFollowPlayback() const noexcept { return followPlayback; }
+    /** 간단히 or 전체, for every open window at once. */
+    void setView (ViewMode);
+    ViewMode getView() const noexcept { return view; }
 
     static ThemeId loadSaved();
     static juce::File getSettingsFile();
@@ -61,6 +68,7 @@ public:
 private:
     float scale = 1.0f;
     bool followPlayback = true;
+    ViewMode view = ViewMode::simple;
     JUCE_DECLARE_NON_COPYABLE (ThemeManager)
 };
 

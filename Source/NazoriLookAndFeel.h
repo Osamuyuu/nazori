@@ -46,6 +46,20 @@ inline juce::String keyNames (const juce::String& text)
    #endif
 }
 
+/** A button's or a choice's text height other than 15 (the Simple view's are larger). */
+inline void setTextHeight (juce::Component& c, float height) { c.getProperties().set ("textHeight", height); }
+inline float textHeight (const juce::Component& c) { return (float) c.getProperties().getWithDefault ("textHeight", 15.0f); }
+
+/** The slider of a knob. Small: the knob with its value under it. Large (the Simple view): the knob at 'dial', the value in a
+    box of its own at 'box'; the look and feel lays it out and makes the box. */
+class KnobSlider : public juce::Slider
+{
+public:
+    bool large = false;
+    juce::Rectangle<int> dial, box;
+    float valueHeight = 15.0f;
+};
+
 class NazoriLookAndFeel : public juce::LookAndFeel_V4
 {
 public:

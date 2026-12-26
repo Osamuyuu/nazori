@@ -93,22 +93,26 @@ void NazoriLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b
         else if (over)  c = c.interpolatedWith (p.accent, 0.15f);
     }
     const float corner = 5.0f;
-    g.setColour (c.withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.55f));
-    g.fillRoundedRectangle (r, corner);
+    juce::Path shape;                   // (the halves of a two-part button are round at its ends only)
+    const bool left = ! b.isConnectedOnLeft(), right = ! b.isConnectedOnRight();
+    shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), corner, corner, left, right, left, right);
+    g.setColour (c.withMultipliedAlpha (b.isEnabled() ? 1.0f : b.getToggleState() ? 0.3f : 0.55f));
+    g.fillPath (shape);
     g.setColour (b.getToggleState() ? p.accent : p.panelLine);
-    g.drawRoundedRectangle (r, corner, 1.0f);
+    g.strokePath (shape, juce::PathStrokeType (1.0f));
 }
 
 // JUCE squeezes button text sideways when it thinks it might not fit; draw it at its true width
 void NazoriLookAndFeel::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool)
 {
     g.setFont (getTextButtonFont (b, b.getHeight()));
-    const auto colour = b.findColour (b.getToggleState() ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId);
-    g.setColour (b.isEnabled() ? colour : faded (colour));
+    // (a lit button that is switched off is pale: the text on it is not the lit one's)
+    const auto colour = b.findColour (b.getToggleState() && b.isEnabled() ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId);
+    g.setColour (b.isEnabled() ? colour : b.getToggleState() ? colour.withMultipliedAlpha (0.7f) : faded (colour));
     g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred, false);
 }
 
-juce::Font NazoriLookAndFeel::getTextButtonFont (juce::TextButton&, int) { return uiFont (15.0f, true); }
+juce::Font NazoriLookAndFeel::getTextButtonFont (juce::TextButton& b, int) { return uiFont (textHeight (b), true); }
 juce::Font NazoriLookAndFeel::getLabelFont (juce::Label& l) { return uiFont (l.getFont().getHeight(), l.getFont().isBold()); }
 juce::Font NazoriLookAndFeel::getPopupMenuFont() { return uiFont (16.0f); }
 
@@ -120,6 +124,26 @@ juce::Label* NazoriLookAndFeel::createSliderTextBox (juce::Slider& s)
     l->setColour (juce::Label::textColourId, pal().text);
     l->setColour (juce::Label::backgroundColourId, juce::Colours::transparentBlack);
     l->setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
+    // a click on the value types one: in the theme's colours, in the middle as the value itself
+    const auto& p = pal();
+    l->setColour (juce::TextEditor::backgroundColourId, p.editorBg);
+    l->setColour (juce::TextEditor::textColourId, p.popupText);
+    l->setColour (juce::TextEditor::highlightColourId, p.accent.withAlpha (0.3f));
+    l->setColour (juce::TextEditor::highlightedTextColourId, p.popupText);
+    l->setColour (juce::TextEditor::outlineColourId, p.accent);
+    l->setColour (juce::TextEditor::focusedOutlineColourId, p.accent);
+    l->onEditorShow = [l]
+    {
+        if (auto* ed = l->getCurrentTextEditor())
+            ed->setJustification (juce::Justification::centred);
+    };
+    if (const auto* k = dynamic_cast<const KnobSlider*> (&s); k != nullptr && k->large)
+    {
+        l->setFont (uiFont (k->valueHeight, true));
+        l->setBorderSize ({ 0, 2, 0, 2 });
+        l->setColour (juce::Label::backgroundColourId, p.button);
+        l->setColour (juce::Label::outlineColourId, p.panelLine);
+    }
     return l;
 }
 
@@ -127,6 +151,12 @@ juce::Slider::SliderLayout NazoriLookAndFeel::getSliderLayout (juce::Slider& s)
 {
     // rotary knob on top, its value underneath, both inside the slider's bounds
     juce::Slider::SliderLayout layout;
+    if (const auto* k = dynamic_cast<const KnobSlider*> (&s); k != nullptr && k->large)
+    {
+        layout.sliderBounds = k->dial;
+        layout.textBoxBounds = k->box;
+        return layout;
+    }
     auto r = s.getLocalBounds();
     const int textH = s.getTextBoxPosition() == juce::Slider::NoTextBox ? 0 : 20;
     layout.textBoxBounds = r.removeFromBottom (textH);

@@ -40,7 +40,7 @@ namespace
 
     float textWidth (const juce::String& s, const juce::Font& f) { return juce::GlyphArrangement::getStringWidth (f, s); }
 
-    int buttonWidth (const juce::String& text) { return (int) std::ceil (textWidth (text, uiFont (15.0f, true))) + 18; }
+    int buttonWidth (const juce::String& text, float height = 15.0f) { return (int) std::ceil (textWidth (text, uiFont (height, true))) + 18; }
 
     bool isBlackKey (int midi)
     {
@@ -3827,7 +3827,7 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
     stats.curvesMs = (float) (juce::Time::getMillisecondCounterHiRes() - started);
 
     // outlines, selection, pinned badges (over the curves)
-    const auto colour = withContrast (context.noteColour, p.panel, 3.2f);      // (a pale track colour of the host: darker here)
+    const auto colour = withContrast (context.noteColour, p.panel, 3.6f);      // (a pale track colour of the host: darker here)
     juce::Path outlines, selectedOutlines;
     const double uLeft = timeForX (paintFrom) - 0.05, uRight = timeForX (paintTo) + 0.05;
     const int first = firstVisibleNote (e, uLeft);
@@ -6546,7 +6546,25 @@ namespace
             w = juce::jmax (w, buttonWidth (toolName ((EditTool) i)));
         return w;
     }
+
+    // the Simple view: the tools on the row, their text's height and the row's
+    constexpr float kSimpleToolText = 18.0f;
+    constexpr int kSimpleRowH = 34;
+    bool isSimpleTool (int i) noexcept
+    {
+        return i == (int) EditTool::select || i == (int) EditTool::pitch || i == (int) EditTool::time || i == (int) EditTool::split;
+    }
+    int simpleMoreWidth()
+    {
+        int w = buttonWidth (ko (u8"더 보기"), kSimpleToolText);
+        for (int i = 0; i < kNumEditTools; ++i)
+            if (! isSimpleTool (i))
+                w = juce::jmax (w, buttonWidth (toolName ((EditTool) i), kSimpleToolText));
+        return w + 6;
+    }
 }
+
+bool NoteEditorPanel::isInMenu (int tool) const noexcept { return simple ? ! isSimpleTool (tool) : isP2Tool (tool) && menuTools; }
 
 NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     : trackAdapter (a),
@@ -6812,6 +6830,20 @@ void NoteEditorPanel::setCompact (bool c)
     resized();
 }
 
+void NoteEditorPanel::setSimple (bool b)
+{
+    if (b == simple)
+        return;
+    simple = b;
+    for (auto* t : toolButtons)
+        setTextHeight (*t, simple ? kSimpleToolText : 15.0f);
+    for (auto* t : { &toolMoreButton, &fitButton })
+        setTextHeight (*t, simple ? kSimpleToolText : 15.0f);
+    setHint (toolMoreButton, simple ? ko (u8"더 보기 — 다른 도구(흔들림, 비브라토, 보호, 볼륨, 포먼트)와 맞춤, 스케일, 음정 맞춤, 트랙 보기, 원래 곡선")
+                                    : ko (u8"더 보기 — 자리가 모자라 줄에 넣지 못한 도구와 기능 (볼륨·포먼트 도구, 스케일, 음정 맞춤, 트랙 보기)"));
+    resized();
+}
+
 void NoteEditorPanel::setInspectorShown (bool b)
 {
     inspectorShown = b;
@@ -6935,7 +6967,21 @@ juce::PopupMenu NoteEditorPanel::createToolMenu() const
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     const bool editable = canvas.canEdit();
-    if (menuTools)
+    if (simple)
+    {
+        for (int i = 0; i < kNumEditTools; ++i)
+            if (! isSimpleTool (i) && (! isP2Tool (i) || canvas.hasFeature (toolFeature (i))))
+                m.addItem (kMenuToolBase + i, toolName ((EditTool) i), editable, (int) canvas.getTool() == i);
+        m.addSeparator();
+        juce::PopupMenu snaps;
+        snaps.setLookAndFeel (&getLookAndFeel());
+        for (int i = 0; i < (canvas.hasFeature (feature::scale) ? kNumSnapModes : kNumSnapModes - 1); ++i)
+            snaps.addItem (kMenuSnapBase + i, ko (kSnapNames[i]), true, (int) canvas.getSnap() == i);
+        m.addSubMenu (ko (u8"맞춤: ") + ko (kSnapNames[(int) canvas.getSnap()]), snaps);
+        m.addItem (kMenuOriginal, ko (u8"원래 곡선"), true, canvas.isShowingOriginal());
+        m.addItem (kMenuFit, ko (u8"이벤트 전체 보기"));
+    }
+    else if (menuTools)
         for (int i : kP2Tools)
             if (canvas.hasFeature (toolFeature (i)))
                 m.addItem (kMenuToolBase + i, toolName ((EditTool) i) + (i == (int) EditTool::gain ? " (G)" : " (F)"), editable,
@@ -6957,8 +7003,14 @@ juce::PopupMenu NoteEditorPanel::createToolMenu() const
 
 void NoteEditorPanel::toolMenuChosen (int r)
 {
-    if (r >= kMenuToolBase && r < kMenuToolBase + kNumEditTools && isP2Tool (r - kMenuToolBase))
+    if (r >= kMenuToolBase && r < kMenuToolBase + kNumEditTools)
         canvas.setTool ((EditTool) (r - kMenuToolBase));
+    else if (r >= kMenuSnapBase && r < kMenuSnapBase + kNumSnapModes)
+        canvas.setSnap ((SnapMode) (r - kMenuSnapBase));
+    else if (r == kMenuOriginal)
+        canvas.setShowOriginal (! canvas.isShowingOriginal());
+    else if (r == kMenuFit)
+        canvas.fitEvent();
     else if (r == kMenuScale)
         openScaleChooser();
     else if (r == kMenuMacro)
@@ -6991,8 +7043,8 @@ void NoteEditorPanel::refreshToolbar()
         // without an editable event only selecting makes sense
         toolButtons[i]->setEnabled (editable || i == (int) EditTool::select);
     }
-    // a P2 tool that lives in the 더 보기 menu: the button names it while it is the tool
-    const bool menuTool = isP2Tool (tool) && menuTools;
+    // a tool that lives in the 더 보기 menu: the button names it while it is the tool
+    const bool menuTool = isInMenu (tool);
     toolMoreButton.setButtonText (menuTool ? toolName ((EditTool) tool) : ko (u8"더 보기"));
     toolMoreButton.setToggleState (menuTool, juce::dontSendNotification);
     snapChoice.setSelected ((int) canvas.getSnap());
@@ -7055,6 +7107,13 @@ std::vector<std::pair<juce::String, juce::Component*>> NoteEditorPanel::layoutPa
 int NoteEditorPanel::toolbarMinWidth() const
 {
     int tools = 0, shown = 0;
+    if (simple)
+    {
+        for (int i = 0; i < toolButtons.size(); ++i)
+            if (isSimpleTool (i))
+                tools += buttonWidth (toolButtons[i]->getButtonText(), kSimpleToolText) + (shown++ == 0 ? 0 : 4);
+        return tools + 8 + simpleMoreWidth() + 8 + kSimpleRowH;
+    }
     for (int i = 0; i < toolButtons.size(); ++i)
         if (! isP2Tool (i))
             tools += buttonWidth (toolButtons[i]->getButtonText()) + (shown++ == 0 ? 0 : 3);
@@ -7075,10 +7134,10 @@ void NoteEditorPanel::resized()
     auto r = getLocalBounds();
     // the inspector column: hidden in the compact layout, and while the toolbar would not fit next to it
     const bool room = r.getWidth() - kInspectorW - 8 >= toolbarMinWidth();
-    inspectorNow = inspectorShown && ! compact && room;
+    inspectorNow = inspectorShown && ! compact && ! simple && room;
     const bool showInspector = inspectorNow;
     const bool pages = showInspector && hasInspectorPages();
-    inspectorFold.setVisible (! compact && room);
+    inspectorFold.setVisible (! compact && ! simple && room);
     inspectorTitle.setVisible (showInspector);
     inspectorView.setVisible (showInspector);
     inspectorPage.setVisible (pages);
@@ -7107,7 +7166,7 @@ void NoteEditorPanel::resized()
         inspectorView.setBounds (col);
         fitInspector();
     }
-    else if (! compact && room)
+    else if (! compact && ! simple && room)
     {
         auto strip = r.removeFromRight (26);
         r.removeFromRight (6);
@@ -7116,7 +7175,7 @@ void NoteEditorPanel::resized()
 
     // toolbar: tools; snap; event; zoom; the original curve; close (optional parts dropped where there is no room)
     struct Item { juce::Component* c; int w; int gap; bool optional; };
-    const int rowH = 28;
+    const int rowH = simple ? kSimpleRowH : 28;
     auto total = [] (const std::vector<Item>& v, bool requiredOnly)
     {
         int t = 0;
@@ -7188,7 +7247,36 @@ void NoteEditorPanel::resized()
         c->setVisible (false);
     // (a hidden choice keeps its own width: its buttons always fit their text)
     snapChoice.setSize (snapChoice.getIdealWidth(), rowH);
-    if (compact)
+    if (simple)
+    {
+        std::vector<Item> left;
+        for (int i = 0; i < toolButtons.size(); ++i)
+        {
+            toolButtons[i]->setVisible (isSimpleTool (i));
+            if (isSimpleTool (i))
+                left.push_back ({ toolButtons[i], buttonWidth (toolButtons[i]->getButtonText(), kSimpleToolText), left.empty() ? 0 : 4, false });
+        }
+        menuTools = ! p2tools.empty();
+        menuScale = fScale;
+        menuMacro = fMacro;
+        menuTrack = fTrack;
+        left.push_back ({ &toolMoreButton, simpleMoreWidth(), 8, false });
+        // (which event of the track, and the zoom: where the row has room for them)
+        const auto* e = state.edit.get();
+        const bool several = e != nullptr && e->eventCount > 1;
+        for (auto* c : std::initializer_list<juce::Component*> { &prevButton, &eventLabel, &nextButton })
+            c->setVisible (false);
+        std::vector<Item> right { { &closeButton, rowH, 8, false }, { &fitButton, buttonWidth (fitButton.getButtonText(), kSimpleToolText), 14, true },
+                                  { &zoomInButton, rowH, 4, true }, { &zoomOutButton, rowH, 4, true } };
+        if (several && total (left, false) + total (right, false) + 2 * rowH + eventW + 40 <= r.getWidth())
+        {
+            left.push_back ({ &prevButton, rowH, 20, false });
+            left.push_back ({ &eventLabel, eventW, 2, false });
+            left.push_back ({ &nextButton, rowH, 2, false });
+        }
+        placeRow (r.removeFromTop (rowH), left, right);
+    }
+    else if (compact)
     {
         // one row: every P2 part in the 더 보기 menu
         menuTools = ! p2tools.empty();

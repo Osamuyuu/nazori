@@ -776,6 +776,10 @@ public:
     /** Compact: toolbar in one row, inspector hidden (its values in the hint bar). */
     void setCompact (bool);
     bool isCompact() const noexcept { return compact; }
+    /** The Simple view's form: one row with the four tools that are needed (선택, 음높이, 박자, 나누기), larger, and everything else in
+        the 더 보기 menu; the inspector folded away (its values in the hint bar). */
+    void setSimple (bool);
+    bool isSimple() const noexcept { return simple; }
     void setInspectorShown (bool);
     /** The panel's part of a window's state (WindowState). 'restore' before the first setState; it tells the model nothing
         (the plug-in's window does). */
@@ -800,11 +804,13 @@ public:
     /** The 음정 맞춤 panel / the scale chooser over the note view. */
     void openPitchMacro();
     void openScaleChooser();
-    /** The 더 보기 menu: what the toolbar has no room for (the P2 tools, 스케일, 음정 맞춤, 트랙 보기). Its item ids:
-        kMenuToolBase + the tool, kMenuScale, kMenuMacro, kMenuTrackView. */
+    /** The 더 보기 menu: what the toolbar has no room for (the P2 tools, 스케일, 음정 맞춤, 트랙 보기); in the Simple view also the
+        other tools, 맞춤 (kMenuSnapBase + the mode), 원래 곡선 and 전체. Its item ids: kMenuToolBase + the tool, kMenuScale,
+        kMenuMacro, kMenuTrackView, kMenuOriginal, kMenuFit. */
     juce::PopupMenu createToolMenu() const;
     void toolMenuChosen (int);
-    static constexpr int kMenuToolBase = 100, kMenuScale = 200, kMenuMacro = 201, kMenuTrackView = 202;
+    static constexpr int kMenuToolBase = 100, kMenuScale = 200, kMenuMacro = 201, kMenuTrackView = 202, kMenuOriginal = 203,
+                         kMenuFit = 204, kMenuSnapBase = 300;
 
     TrackViewAdapter trackAdapter;      // (before the canvas: its actions)
     juce::OwnedArray<juce::TextButton> toolButtons;
@@ -849,7 +855,9 @@ private:
 
     EditorActions& actions;
     ViewState state;
-    bool compact = false, inspectorShown = true, inspectorNow = true;
+    /** This tool is in the 더 보기 menu now, not on the row. */
+    bool isInMenu (int tool) const noexcept;
+    bool compact = false, simple = false, inspectorShown = true, inspectorNow = true;
     bool hasState = false;              // the model's state came (its features are known)
     // what the toolbar had no room for: in the 더 보기 menu (the P2 tools, the scale, 음정 맞춤, the view switch)
     bool menuTools = false, menuScale = false, menuMacro = false, menuTrack = false;
