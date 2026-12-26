@@ -1112,6 +1112,7 @@ void NazoriDocumentController::willDestroyAudioSource (juce::ARAAudioSource* sou
 void NazoriDocumentController::willDestroyPlaybackRegion (juce::ARAPlaybackRegion* region)
 {
     auto& r = *static_cast<NazoriPlaybackRegion*> (region)->shared;
+    viewCaches.erase (static_cast<NazoriPlaybackRegion*> (region));
     windowMemory.state.places.erase (eventIdOf (region));
     for (auto it = windowMemory.lastEventOfTrack.begin(); it != windowMemory.lastEventOfTrack.end();)
         it = it->second == region ? windowMemory.lastEventOfTrack.erase (it) : std::next (it);
@@ -2544,7 +2545,22 @@ void NazoriDocumentController::fillNoteLevels (const CorrectedRender& c, const N
         db = loudest > -200.0 ? std::max (-100.0, db - loudest) : 0.0;
 }
 
-std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (NazoriPlaybackRegion& r)
+std::vector<NazoriPlaybackRegion*> NazoriDocumentController::eventsInOrder (const juce::ARARegionSequence* seq)
+{
+    std::vector<NazoriPlaybackRegion*> events;
+    if (seq != nullptr)
+        for (auto* x : seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*x))
+                events.push_back (x);
+    std::stable_sort (events.begin(), events.end(), [] (const NazoriPlaybackRegion* a, const NazoriPlaybackRegion* b)
+    {
+        return a->getStartInPlaybackTime() < b->getStartInPlaybackTime();
+    });
+    return events;
+}
+
+std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (NazoriPlaybackRegion& r,
+                                                                             std::optional<std::pair<int, int>> place)
 {
     auto table = currentRoles();
     if (table == nullptr)
@@ -2557,16 +2573,12 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
     const auto state = (JobState) sh.state.load();
     const int mode = getCompareMode();
     // its place among the track's events (이전 / 다음)
-    std::vector<NazoriPlaybackRegion*> events;
-    if (seq != nullptr)
-        for (auto* x : seq->getPlaybackRegions<NazoriPlaybackRegion>())
-            if (isActive (*x))
-                events.push_back (x);
-    std::stable_sort (events.begin(), events.end(), [] (const NazoriPlaybackRegion* a, const NazoriPlaybackRegion* b)
+    if (! place.has_value())
     {
-        return a->getStartInPlaybackTime() < b->getStartInPlaybackTime();
-    });
-    const auto index = (int) (std::find (events.begin(), events.end(), &r) - events.begin());
+        const auto events = eventsInOrder (seq);
+        place = { (int) (std::find (events.begin(), events.end(), &r) - events.begin()), (int) events.size() };
+    }
+    const int index = place->first, count = place->second;
     const auto autoRender = sh.automatic.get();
     const bool automaticPending = mode == 1 && sh.wantedAutomatic.load() != 0
                                   && (autoRender == nullptr || autoRender->hash != sh.wantedAutomatic.load());
@@ -2576,18 +2588,17 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
        .add ((uint64_t) (uintptr_t) mod->preview.get()).add ((int64_t) mod->previewSerial).add ((int64_t) state)
        .add ((int64_t) std::lround (sh.progress.load() * 100.0f)).add ((int64_t) (automaticPending ? 1 : 0))
        .add ((int64_t) (sh.applyFailedHash.load() == wanted ? 1 : 0)).add ((uint64_t) (uintptr_t) table.get())
-       .add ((int64_t) index).add ((int64_t) events.size()).add (r.getStartInPlaybackTime()).add (r.getDurationInPlaybackTime())
+       .add ((int64_t) index).add ((int64_t) count).add (r.getStartInPlaybackTime()).add (r.getDurationInPlaybackTime())
        .add (r.getStartInAudioModificationTime()).add (mod->getAudioSource<NazoriAudioSource>()->shared->contentId())
        .add (wanted).add (suggestionsVersion);
     if (const auto it = viewCaches.find (&r); it != viewCaches.end() && it->second.key == key.get() && it->second.view != nullptr)
         return it->second.view;
-    if (viewCaches.size() > 256)
-        viewCaches.clear();                     // (events that are gone)
 
+    ++viewsBuilt;
     auto v = std::make_shared<ui::EditView>();
     v->eventId = eventIdOf (&r);
     v->eventIndex = index;
-    v->eventCount = (int) events.size();
+    v->eventCount = count;
     v->length = r.getDurationInPlaybackTime();
     v->songStart = r.getStartInPlaybackTime();
     v->editsUnreadable = mod->edits->unreadable;
@@ -3164,16 +3175,9 @@ std::vector<std::shared_ptr<const ui::EditView>> NazoriDocumentController::getTr
         auto* seq = r != nullptr ? r->getRegionSequence() : nullptr;
         if (seq == nullptr)
             return out;
-        std::vector<NazoriPlaybackRegion*> events;
-        for (auto* x : seq->getPlaybackRegions<NazoriPlaybackRegion>())
-            if (isActive (*x))
-                events.push_back (x);
-        std::stable_sort (events.begin(), events.end(), [] (const NazoriPlaybackRegion* a, const NazoriPlaybackRegion* b)
-        {
-            return a->getStartInPlaybackTime() < b->getStartInPlaybackTime();
-        });
-        for (auto* x : events)
-            if (auto v = buildEditView (*x))
+        const auto events = eventsInOrder (seq);
+        for (size_t i = 0; i < events.size(); ++i)
+            if (auto v = buildEditView (*events[i], std::make_pair ((int) i, (int) events.size())))
                 out.push_back (std::move (v));
     }
     catch (...)
@@ -6796,10 +6800,12 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
             return s.trimCharactersAtEnd (",");
         }
         // trackview-data TRACK N: the track view's events (getTrackEditViews of event N) in song order, as
-        // list=index|id|songStart|length|mode|noReference|notes|pinned|gainSum|revision|scaleType|scaleKey;...
+        // built=how many of them were made for this call list=index|id|songStart|length|mode|noReference|notes|pinned|gainSum|
+        // revision|scaleType|scaleKey;...
+        const auto before = viewsBuilt;
         const auto views = getTrackEditViews (region);
         juce::String s ("events=" + juce::String ((int) views.size()) + " trackview=" + juce::String (isTrackViewOn() ? 1 : 0)
-                        + " list=");
+                        + " built=" + juce::String (viewsBuilt - before) + " list=");
         for (size_t j = 0; j < views.size(); ++j)
         {
             const auto& v = views[j];

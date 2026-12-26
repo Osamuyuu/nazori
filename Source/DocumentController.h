@@ -536,7 +536,8 @@ private:
         uint64_t key = 0;
         std::shared_ptr<const ui::EditView> view;
     };
-    std::map<const void*, ViewCache> viewCaches;          // per event (the track view shows several at once)
+    std::map<const void*, ViewCache> viewCaches;          // per event (the track view shows all of a track's at once)
+    int64_t viewsBuilt = 0;                               // (diagnostics: the test command trackview-data)
 
     double editChangeMs = 0.0;              // an edit changed the edits now: scheduleWork stamps the regions it re-renders
     std::atomic<bool> trackViewOn { false };    // (F8) the editor shows the track view (bounce threads read it)
@@ -577,7 +578,10 @@ private:
     void editsChanged (NazoriAudioModification&, bool committed);
     void pushHistory (EditStep&&);
     bool stepHistory (bool undoing);
-    std::shared_ptr<const ui::EditView> buildEditView (NazoriPlaybackRegion&);
+    /** A track's active events in song order. */
+    static std::vector<NazoriPlaybackRegion*> eventsInOrder (const juce::ARARegionSequence*);
+    /** 'place': the event's index in that list and the number of them (listed for it when not given). */
+    std::shared_ptr<const ui::EditView> buildEditView (NazoriPlaybackRegion&, std::optional<std::pair<int, int>> place = {});
     /** testCommand's note-editor commands (empty when 't' is none of them). */
     juce::String testEditCommand (const juce::StringArray& t, const juce::String& command);
 
