@@ -201,6 +201,7 @@ namespace
     /** The automatic level match under the notes' own gains (plan.gainLin: theirs alone, empty = none). */
     void multiplyLevel (Plan& plan, const AutomaticLayers& L)
     {
+        plan.levelLimits.clear();                        // found on the render of this plan
         if (L.level.size() != plan.outTime.size() || L.level.empty())
             return;
         if (plan.gainLin.empty())

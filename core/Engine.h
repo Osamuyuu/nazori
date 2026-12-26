@@ -474,6 +474,14 @@ struct OctaveShift
     double t0 = 0.0, t1 = 0.0, cents = 0.0;
 };
 
+/** A 10 ms frame of a take's output (centred at frame * 10 ms) where the automatic level match alone would lift the rendered
+    sound above -1 dBFS, and the gain (below 1) that keeps it there (docs/engine.md 17). */
+struct LevelLimit
+{
+    int64_t frame = 0;
+    double gain = 1.0;
+};
+
 /** What render() does to the target, on a step-second grid of target input time (common.Plan, made by
     plan.build_plan). outTime[k]: where the target content at input time k*step is placed in the output (strictly
     increasing). shiftCents[k]: pitch shift applied there (0 = none; float64, as the planner computes it and the
@@ -536,8 +544,12 @@ struct Plan
     std::shared_ptr<const AutomaticLayers> layers;
     /** The gain per grid point, linear (1 = unchanged, 0 = muted; empty = none): the automatic level match
         (AutomaticLayers::level, Params::levelAmount) times the notes' gain and mute edits, edit::EditResult::gainLin. render () multiplies output sample q with it at the content's input time
-        u^-1 (q / sr) (edit::applyGain, DESIGN_edit.md 7.7: no render change). Linear, not dB (a muted note is -inf dB). */
+        u^-1 (q / sr) (edit::applyGain, DESIGN_edit.md 7.7: no render change). Linear, not dB (a muted note is -inf dB).
+        Once correct () or renderRegion has rendered the plan, the level match in it is held back by levelLimits. */
     std::vector<double> gainLin;
+    /** Where the level match is held back so that it never lifts the rendered sound above -1 dBFS (in order; usually empty).
+        Found on the render, so empty in a plan that was not rendered (plan (), applyEdits, Job::planOnly). */
+    std::vector<LevelLimit> levelLimits;
     /** (P2 F2) The notes' formant shift per grid point, cents (0 = none; EMPTY = no formant edit, the default):
         edit::EditResult::formantCents (edit.formant_curve: the pin clipped to +-700 c over the note's voiced span, 20 ms
         ramps). render () resamples each PSOLA grain by it (core/render PlanView::formantCents, docs/port_render.md 12);

@@ -34,6 +34,9 @@
 //                                                         silent') on synthetic takes; exit 0 when every case is right
 //   NazoriCli overlap                                     two edited events of the reference over each other
 //                                                         (makeReferenceMoves): the later one alone is followed
+//   NazoriCli ceiling                                     the level match on a quiet take against a loud reference, transposed
+//                                                         too: never above -1 dBFS, never below the take without it, the same
+//                                                         in a full render, an edit's patches and those of Job::published
 //   NazoriCli numbers                                     doubles from and to text (core/dsp/NumberText), the way of
 //                                                         this system's library against the one without <charconv>
 //   NazoriCli restore ref.wav tgt.wav [--threads N] [--offset S] [options]
@@ -3153,6 +3156,198 @@ namespace
     }
 
     //==============================================================================
+    /** A sung line: notes (cents over f0, seconds) of 24 harmonics with two formants and vibrato, each with a pause of 60 ms after
+        it; 'detune' cents beside them, 'late' seconds; the highest peak at 'peak'. */
+    std::vector<float> sungLine (double sr, const std::vector<std::pair<double, double>>& notes, double f0, double detune, double late,
+                                 double peak)
+    {
+        const double pi = 3.141592653589793;
+        double seconds = 0.4;
+        for (const auto& note : notes)
+            seconds += note.second + 0.06;
+        std::vector<double> y ((size_t) std::llround (sr * seconds), 0.0);
+        double at = 0.2 + late, phase = 0.0, most = 1e-9;
+        for (const auto& note : notes)
+        {
+            for (auto i = (size_t) std::max (0.0, at * sr); i < y.size() && (double) i < (at + note.second) * sr; ++i)
+            {
+                const double t = (double) i / sr - at, left = note.second - t;
+                const double f = f0 * std::pow (2.0, (note.first + detune + 25.0 * std::sin (2.0 * pi * 5.5 * t) * std::min (1.0, t / 0.2)) / 1200.0);
+                phase = std::fmod (phase + f / sr, 1.0);
+                double v = 0.0;
+                for (int h = 1; h <= 24 && h * f < 0.45 * sr; ++h)
+                {
+                    const double a = (h * f - 700.0) / 200.0, c = (h * f - 1200.0) / 250.0;
+                    v += (1.0 + 2.5 * std::exp (-a * a) + 1.5 * std::exp (-c * c)) / (double) h * std::sin (2.0 * pi * h * phase);
+                }
+                y[i] = v * std::min (1.0, t / 0.02) * std::min (1.0, left / 0.03);
+                most = std::max (most, std::fabs (y[i]));
+            }
+            at += note.second + 0.06;
+        }
+        std::mt19937 rng (3);
+        std::vector<float> out (y.size());
+        for (size_t i = 0; i < y.size(); ++i)
+            out[i] = (float) (y[i] * peak / most + 2e-4 * ((double) (rng() % 2001) / 1000.0 - 1.0));
+        return out;
+    }
+
+    /** The level match and the rendered sound: a quiet take against a loud reference, whose peaks the renderer moves and changes
+        (most with a transposition down). */
+    int cmdCeiling()
+    {
+        Battery b;
+        constexpr double kCeiling = 0.891250938;                    // -1 dBFS
+        const double sr = 44100.0;
+        const std::vector<std::pair<double, double>> verse { { 0, 0.5 }, { 200, 0.35 }, { 400, 0.45 }, { 500, 0.3 }, { 700, 0.6 }, { 400, 0.35 }, { 200, 0.3 }, { 0, 0.7 } };
+        std::vector<std::pair<double, double>> line;
+        for (int k = 0; k < 3; ++k)
+            line.insert (line.end(), verse.begin(), verse.end());
+        const std::vector<float> loud = sungLine (sr, line, 220.0, 0.0, 0.0, 0.98), quiet = sungLine (sr, line, 220.0, -45.0, 0.05, 0.30);
+        const float* r[1] = { loud.data() };
+        const float* t[1] = { quiet.data() };
+        const Take reference { r, 1, (int64_t) loud.size(), sr }, target { t, 1, (int64_t) quiet.size(), sr };
+        auto text = [] (const char* format, double x, double y)
+        {
+            char s[160];
+            std::snprintf (s, sizeof s, format, x, y);
+            return std::string (s);
+        };
+        auto furthest = [] (const std::vector<std::vector<float>>& x, const std::vector<std::vector<float>>& y)
+        {
+            double d = x.size() == y.size() ? 0.0 : 9.0;
+            for (size_t c = 0; c < x.size() && c < y.size(); ++c)
+                for (size_t i = 0; i < x[c].size(); ++i)
+                    d = std::max (d, std::fabs ((double) x[c][i] - y[c][i]));
+            return d;
+        };
+        auto gainsApart = [] (const Plan& x, const Plan& y)
+        {
+            double d = x.gainLin.size() == y.gainLin.size() ? 0.0 : 9.0;
+            for (size_t k = 0; k < x.gainLin.size() && k < y.gainLin.size(); ++k)
+                d = std::max (d, std::fabs (x.gainLin[k] - y.gainLin[k]));
+            return d;
+        };
+        auto spliced = [] (std::vector<std::vector<float>> audio, const std::vector<RegionPatch>& patches)
+        {
+            for (const auto& p : patches)
+                for (size_t c = 0; c < audio.size(); ++c)
+                    splicePatch (audio[c].data(), 0, (int64_t) audio[c].size(), p, (int) c);
+            return audio;
+        };
+        for (const int transpose : { 0, -2, -5, 5 })
+        {
+            const std::string at = "transposed by " + std::to_string (transpose) + ": ";
+            Job job;
+            job.reference = reference;
+            job.target = target;
+            job.params.transpose = transpose;
+            job.keepLayers = true;
+            JobResult with, without;
+            Status s = correct (job, with);
+            const Analysis ra = with.referenceAnalysis, ta = with.targetAnalysis;
+            job.referenceAnalysis = &ra;
+            job.targetAnalysis = &ta;
+            Job off = job;
+            off.params.levelAmount = 0.0;
+            if (s == Status::ok)
+                s = correct (off, without);
+            b.expect ((at + "the renders").c_str(), s, Status::ok);
+            if (s != Status::ok || with.audio.empty() || without.audio.empty() || with.plan.layers == nullptr || with.plan.layers->level.empty())
+                continue;
+            const auto& level = with.plan.layers->level;
+            double over = 0.0, below = 0.0, peak = 0.0, plain = 0.0;
+            for (size_t i = 0; i < with.audio[0].size(); ++i)
+            {
+                const double x = std::fabs (with.audio[0][i]), y = std::fabs (without.audio[0][i]);
+                over = std::max (over, x - std::max (kCeiling * 1.0003, y + 1e-6));
+                below = std::max (below, y - x);
+                peak = std::max (peak, x);
+                plain = std::max (plain, y);
+            }
+            b.expectTrue ((at + "the take is raised by 6 dB or more").c_str(), *std::max_element (level.begin(), level.end()) > 2.0
+                          && *std::min_element (level.begin(), level.end()) >= 1.0, text ("(%.2f .. %.2f)", *std::min_element (level.begin(), level.end()), *std::max_element (level.begin(), level.end())));
+            b.expectTrue ((at + "no sample is lifted above -1 dBFS").c_str(), ! (over > 0.0), text ("(peak %+.2f dBFS, without the level match %+.2f)", 20.0 * std::log10 (peak), 20.0 * std::log10 (plain)));
+            b.expectTrue ((at + "none is below what it is without the level match").c_str(), ! (below > 1e-6), text ("(%.2g of %.2f)", below, plain));
+
+            // an edit's patches against the full render with the edit, there and back
+            TakeEdits edits;
+            for (const size_t i : { (size_t) 1, (size_t) 4 })
+                if (i < with.notes.notes.size())
+                {
+                    const Note& note = with.notes.notes[i];
+                    NoteEdit e;
+                    e.t0 = note.t0;
+                    e.t1 = note.t1;
+                    e.centreWhenEdited = note.centre;
+                    e.set = i == 1 ? NoteProp::centre : NoteProp::gain;
+                    e.centre = note.centre - 250.0;
+                    e.gainDb = 2.0;
+                    edits.notes.push_back (e);
+                }
+            Job edited = job;
+            edited.edits = edits;
+            edited.refs = with.refs;
+            JobResult full;
+            b.expect ((at + "the take with two edits").c_str(), correct (edited, full), Status::ok);
+            RegionJob region;
+            region.target = target;
+            region.targetAnalysis = &ta;
+            region.referenceAnalysis = &ra;
+            region.alignment = &with.alignment;
+            region.previous = &with.plan;
+            region.targetOctaveSpans = with.targetOctaveSpans;
+            region.edits = edits;
+            region.refs = with.refs;
+            RegionResult there, back;
+            b.expect ((at + "the edit as patches").c_str(), renderRegion (region, there), Status::ok);
+            const auto patched = spliced (with.audio, there.patches);
+            b.expectTrue ((at + "the patches are the full render").c_str(), ! there.fullRenderNeeded && ! there.patches.empty() && furthest (patched, full.audio) < 2e-5
+                          && gainsApart (there.plan, full.plan) < 1e-5, text ("(%.2g, gains %.2g)", furthest (patched, full.audio), gainsApart (there.plan, full.plan)));
+            region.previous = &there.plan;
+            region.edits = TakeEdits();
+            b.expect ((at + "the edit undone as patches").c_str(), renderRegion (region, back), Status::ok);
+            const auto undone = spliced (patched, back.patches);
+            b.expectTrue ((at + "... is the first render again").c_str(), ! back.fullRenderNeeded && furthest (undone, with.audio) < 2e-5 && gainsApart (back.plan, with.plan) < 1e-5,
+                          text ("(%.2g, gains %.2g)", furthest (undone, with.audio), gainsApart (back.plan, with.plan)));
+
+            // a note of the reference edited by hand: the target follows, as patches of its published render and in full
+            Job alone;
+            alone.target = reference;
+            alone.targetAnalysis = &ra;
+            alone.noReference = true;
+            alone.keepLayers = true;
+            alone.planOnly = true;
+            JobResult own;
+            b.expect ((at + "the reference's notes").c_str(), correct (alone, own), Status::ok);
+            if (own.notes.notes.size() < 5)
+                continue;
+            const Note& note = own.notes.notes[4];
+            NoteEdit e;
+            e.t0 = note.t0;
+            e.t1 = note.t1;
+            e.centreWhenEdited = note.centre;
+            e.set = NoteProp::centre | NoteProp::gain;
+            e.centre = note.centre - 200.0;
+            e.gainDb = 3.0;
+            alone.edits.notes.push_back (e);
+            b.expect ((at + "the reference edited").c_str(), correct (alone, own), Status::ok);
+            Job follows = job;
+            follows.referenceMoves = makeReferenceMoves ({ { &own.plan, 0.0, true } }, reference.duration());
+            follows.refs = with.refs;
+            JobResult whole, part;
+            b.expect ((at + "the target follows").c_str(), correct (follows, whole), Status::ok);
+            follows.published = &with.plan;
+            b.expect ((at + "... as patches").c_str(), correct (follows, part), Status::ok);
+            const auto followed = spliced (with.audio, part.patches);
+            b.expectTrue ((at + "... which are the full render").c_str(), part.patched && furthest (followed, whole.audio) < 2e-5 && gainsApart (part.plan, whole.plan) < 1e-5,
+                          text ("(%.2g, gains %.2g)", part.patched ? furthest (followed, whole.audio) : 9.0, gainsApart (part.plan, whole.plan)));
+        }
+        std::printf ("RESULT status=%s checks=%d failed=%d\n", b.failed == 0 ? "ok" : "failed", b.total, b.failed);
+        return b.failed == 0 ? 0 : 4;
+    }
+
+    //==============================================================================
     /** What reopening a song costs with the analyses stored in the archive (DESIGN.md 8), and what storing the
         alignment (the tau map) as well would save: analyse both takes, serialise, deserialise, analyse with the
         restored analyses (features only), align the restored analyses, compare with the fresh alignment, and the size
@@ -3291,6 +3486,8 @@ int main (int argc, char* argv[])
         return cmdStates();
     if (cmd == "overlap")
         return cmdOverlap();
+    if (cmd == "ceiling")
+        return cmdCeiling();
     if (cmd == "numbers")
         return cmdNumbers();
     const bool sub = cmd == "correct" || cmd == "analyse" || cmd == "align" || cmd == "curves" || cmd == "cache"

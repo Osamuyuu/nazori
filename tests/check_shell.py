@@ -563,6 +563,7 @@ def check_cli(build: Path, work: Path):
           code == 0 and r.get("failed") == "0", f"{r.get('checks')} cases" + ("; " + "; ".join(fails[:2]) if fails else ""))
     for command, what in (
             ("overlap", "C two edited events of the reference over each other: the later one alone is followed, its level too"),
+            ("ceiling", "C the level match never lifts the rendered sound above -1 dBFS, transposed too, and never lowers it; an edit's patches are the full render"),
     ):
         code, out = run([cli, command])
         r = parse_result(out)

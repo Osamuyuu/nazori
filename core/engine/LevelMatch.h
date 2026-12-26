@@ -4,6 +4,7 @@
 //   soundLevel   how loud a take is where it sounds; heardWeight: what is so far below that that it is no singing of its own
 //                but another voice or the backing in the headphones, or the room
 //   levelMatch   the gain that brings the target's loudness to the reference's, over the plan's grid of target input time
+//   findLevelLimits, limitLevel, limitStretch   that gain held back where it would lift the rendered sound above -1 dBFS
 //
 // The gain is measured only where both takes sound (voiced frames and consonants; breaths follow the phrase beside them) and
 // the target follows the reference, in a Hann window of 0.8 s, and moves on in a straight line (in dB) across the pauses. Where
@@ -68,7 +69,29 @@ struct LevelMatchInput
     most 24 dB either way, at most about 12 dB away from the take's median (a passage that would need 20 more has other sound in
     it than the reference: it goes with those beside it); none where the whole take would need more than 33 dB: that is no
     recording of the same kind. What the reference's own edits did to its level (moves) comes on top, as it is. A gain above 1
-    never lifts a sample peak of the recording above -1 dBFS. medianDb: the take's median gain times amount (0 when empty). */
+    never lifts a sample peak of the recording above -1 dBFS (the renderer's can be higher: findLevelLimits). medianDb: the
+    take's median gain times amount (0 when empty). */
 std::vector<double> levelMatch (const LevelMatchInput& in, double* medianDb = nullptr);
+
+/** The level match's own gain in a plan: its layers' (gainLin has the notes' gains on top), or gainLin where the plan has no
+    layers and so no edits. Null: none. */
+const std::vector<double>* levelOf (const Plan& plan) noexcept;
+
+/** The 10 ms frames of the output (centred at k * 10 ms of the take, the first and the last one to its ends) that lie whole in the
+    samples [outStart, outStart + n) and where 'level' (levelOf) would lift y, the rendered sound of these n samples before any
+    gain, above -1 dBFS: appended to out in order. False when cancelled. */
+bool findLevelLimits (const std::vector<std::vector<double>>& y, int64_t outStart, int64_t takeSamples, double sr, const Plan& plan,
+                      const std::vector<double>& level, std::vector<LevelLimit>& out, Progress* progress);
+
+/** 'gain' (a gain curve with 'level' in it) held back by the limits at the plan's grid points whose output time lies in [from, to]:
+    eased in from 110 ms before a limited frame, out until 110 ms after it, and never below what it is without the level match. */
+void limitLevel (const std::vector<LevelLimit>& limits, const Plan& plan, const std::vector<double>& level,
+                 std::vector<double>& gain, double from, double to);
+
+/** A stretch of the take rendered again (y, outStart as above): levelLimits and gainLin of the plan there are made from it. 'plain':
+    the plan's gain curve without the limits. 'beside' = true and nothing changed: the gain of the audio beside the stretch, which
+    stays, would have to change too. */
+Status limitStretch (const std::vector<std::vector<double>>& y, int64_t outStart, int64_t takeSamples, double sr, Plan& plan,
+                     const std::vector<double>& level, const std::vector<double>& plain, bool& beside, Progress* progress);
 
 } // namespace nazori::engine
