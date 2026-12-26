@@ -8,7 +8,7 @@ edits (`core/edit`), and `renderRegion` renders only the part of a take that an 
 **Version** (2026-12-24, first 12 digits of the SHA-1): pipeline.py `a3e368913743`, analysis.py `f8f9aea15f9e`. The
 other modules' versions are in `port_align.md` (common, features, align, timemap), `port_f0.md` (f0, marks),
 `port_plan.md`, `port_render.md` and `edit.md`. The version before: pipeline.py `208ab4432882`, analysis.py
-`390066f47122`. `engineVersion ()` is "real-0.8".
+`390066f47122`. `engineVersion ()` is "real-0.9".
 
 **Result** (`check_engine.py`, section 8): no failed row in any part, the merged engine against this version
 (2026-12-24). On the engine's analyses of 32 takes and 23 events every decision of the alignment is the Python's. 96
@@ -329,6 +329,7 @@ NazoriCli cancel ref.wav [tgt.wav] --at-ms T1,T2,... [--stage analyse|align|corr
 NazoriCli gaps ref.wav tgt.wav                        the largest gaps between Progress polls in correct ()
 NazoriCli invalid                                     invalid arguments and corrupt archives (216 checks)
 NazoriCli states [DIR]                                refineTakeState and the state strings (22 checks)
+NazoriCli overlap                                     two edited events of the reference over each other (section 17)
 NazoriCli edit ref.wav tgt.wav edits.json out.wav     an edit as the plug-in makes it (section 15.7)
 NazoriCli notes ref.wav tgt.wav                       the note editor's questions (sections 15.7, 16.3)
 ```
@@ -730,7 +731,8 @@ alignment is not sure of, which both have.
 - **The reference's own edits** (`ReferenceMoves`, `makeReferenceMoves`, `Job::referenceMoves`). The reference's recording is
   analysed and aligned as it is; what its edits did (displacement, cents, gain per grid point of the reference) is read at
   each place of the target through the alignment and added to the target's correction: the places move by as much, the
-  pitch the target is compared with moves too, and so does the level. The analyses and the alignment are not made again. A
+  pitch the target is compared with moves too, and so does the level. Where two events of the reference overlap, the later one
+  alone counts, its level too (1 where it has no gain of its own). The analyses and the alignment are not made again. A
   reference note that is muted is not followed: the level beside it goes on. The sound is made by patches (15.5); each
   target's job, 0.1 to 0.3 s in a song of one to three minutes, is nearly all its plan. A target that shares its
   modification, and so its edits, with the reference's event does not follow the gains (`EditedReference::gain`): it plays the

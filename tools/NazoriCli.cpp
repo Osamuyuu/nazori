@@ -32,6 +32,8 @@
 //                                                         archives; prints a table, exit 0 when every one is refused
 //   NazoriCli states                                      refineTakeState (pipeline.correct's 'too short' / 'mid mix
 //                                                         silent') on synthetic takes; exit 0 when every case is right
+//   NazoriCli overlap                                     two edited events of the reference over each other
+//                                                         (makeReferenceMoves): the later one alone is followed
 //   NazoriCli numbers                                     doubles from and to text (core/dsp/NumberText), the way of
 //                                                         this system's library against the one without <charconv>
 //   NazoriCli restore ref.wav tgt.wav [--threads N] [--offset S] [options]
@@ -3115,6 +3117,42 @@ namespace
     }
 
     //==============================================================================
+    /** Two events of the reference that overlap, both edited (makeReferenceMoves): from the later one's start on the target
+        follows that one alone, its level included. */
+    int cmdOverlap()
+    {
+        Battery b;
+        auto planOf = [] (double seconds, double cents, double gain)
+        {
+            Plan p;
+            const auto n = (size_t) (seconds / p.step) + 1;
+            p.outTime.resize (n);
+            for (size_t k = 0; k < n; ++k)
+                p.outTime[k] = (double) k * p.step;
+            p.shiftCents.assign (n, cents);
+            if (gain != 1.0)
+                p.gainLin.assign (n, gain);
+            return p;
+        };
+        const Plan quiet = planOf (2.0, 100.0, 0.25), plain = planOf (2.0, 50.0, 1.0), half = planOf (2.0, 50.0, 0.5);
+        auto look = [&] (const char* what, const EditedReference& later, double gain)
+        {
+            const auto m = makeReferenceMoves ({ { &quiet, 0.0, true }, later }, 4.0);
+            const bool made = m != nullptr && m->gain.size() == m->cents.size() && m->cents.size() > 3500;
+            const double g0 = made ? m->gain[500] : 0.0, g1 = made ? m->gain[1500] : 0.0, g2 = made ? m->gain[2500] : 0.0,
+                         g3 = made ? m->gain[3500] : 0.0;
+            b.expectTrue (what, made && g0 == 0.25 && m->cents[500] == 100.0 && g1 == gain && m->cents[1500] == 50.0 && g2 == gain && g3 == 1.0,
+                          "gain " + std::to_string (g0) + " before, " + std::to_string (g1) + " where both are, " + std::to_string (g2)
+                              + " after, " + std::to_string (g3) + " beyond (wanted 0.25, " + std::to_string (gain) + ", " + std::to_string (gain) + ", 1)");
+        };
+        look ("a quieter event under a later one without a gain of its own", { &plain, 1.0, true }, 1.0);
+        look ("... under one with its own gain", { &half, 1.0, true }, 0.5);
+        look ("... under one whose gain is not followed", { &half, 1.0, false }, 1.0);
+        std::printf ("RESULT status=%s checks=%d failed=%d\n", b.failed == 0 ? "ok" : "failed", b.total, b.failed);
+        return b.failed == 0 ? 0 : 4;
+    }
+
+    //==============================================================================
     /** What reopening a song costs with the analyses stored in the archive (DESIGN.md 8), and what storing the
         alignment (the tau map) as well would save: analyse both takes, serialise, deserialise, analyse with the
         restored analyses (features only), align the restored analyses, compare with the fresh alignment, and the size
@@ -3251,6 +3289,8 @@ int main (int argc, char* argv[])
         return cmdInvalid();
     if (cmd == "states")
         return cmdStates();
+    if (cmd == "overlap")
+        return cmdOverlap();
     if (cmd == "numbers")
         return cmdNumbers();
     const bool sub = cmd == "correct" || cmd == "analyse" || cmd == "align" || cmd == "curves" || cmd == "cache"

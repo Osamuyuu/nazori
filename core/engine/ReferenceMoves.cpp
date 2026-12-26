@@ -53,8 +53,8 @@ std::shared_ptr<const ReferenceMoves> makeReferenceMoves (const std::vector<Edit
             const double a = p.outTime[k] - (double) k * p.step, b = p.outTime[k1] - (double) k1 * p.step;
             out->move[j] = a == b ? a : a * (1.0 - w) + b * w;
             out->cents[j] = lerp (p.shiftCents);
-            if (g)
-                out->gain[j] = lerp (p.gainLin);
+            if (gains)
+                out->gain[j] = g ? lerp (p.gainLin) : 1.0;
         }
     }
     // where one event ends later than it did and the next has not moved, the map would run backwards: the next one's start
