@@ -6575,6 +6575,30 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
     }
     applySize (kDefaultWidth, kDefaultHeight, 1.0f);
 
+    // ---------------------------------------------------------------- the marks of an edited note in the smallest window
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        theme->setView (mode);
+        fresh (true);
+        applySize (kMinWidth, kMinHeight, 1.0f);
+        refresh();
+        canvas.fitEvent();
+        settle();
+        int marked = 0;
+        String cut;
+        for (int i = 0; i < (int) model.state.edit->notes.size(); ++i)
+            if (model.state.edit->notes[(size_t) i].pinned != 0)
+            {
+                ++marked;
+                if (const float top = canvas.noteBox (i).getY() - 12.0f; top < canvas.plotArea().getY())
+                    cut << " note " << i << ": " << String (canvas.plotArea().getY() - top, 1) << " px";
+            }
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": the marks above the edited notes are whole in the smallest window",
+               marked >= 4 && cut.isEmpty(), String (marked) + " marked notes" + cut);
+    }
+    theme->setView (ViewMode::simple);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
     // ---------------------------------------------------------------- a short event in a wide window
     {
         fresh (false);

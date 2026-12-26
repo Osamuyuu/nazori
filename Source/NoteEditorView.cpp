@@ -850,6 +850,7 @@ void NoteEditorView::fitEvent()
         lo = 6000.0;
         hi = 7200.0;
     }
+    const double highest = hi;
     lo -= 250.0;
     hi += 250.0;
     if (hi - lo < 1200.0)
@@ -860,6 +861,8 @@ void NoteEditorView::fitEvent()
     }
     laneH = juce::jlimit (kMinLaneH, kMaxLaneH, plot.getHeight() / (float) ((hi - lo) / 100.0));
     topC = 0.5 * (lo + hi) + (double) (plot.getHeight() * 0.5f / laneH) * 100.0;
+    // (in a low window the margin of 2.5 semitones is less than the marks above the highest note need)
+    topC = juce::jmax (topC, highest + (double) ((juce::jmax (6.0f, laneH * 0.86f) * 0.5f + 13.0f) / laneH) * 100.0);
     fitted = true;
     autoFit = true;
     opened.reset();
