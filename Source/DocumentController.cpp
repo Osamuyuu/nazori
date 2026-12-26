@@ -1962,11 +1962,17 @@ void NazoriDocumentController::editsChanged (NazoriAudioModification& m, bool co
     viewCaches.clear();
 }
 
+size_t NazoriDocumentController::bytesOf (const EditStep& s) noexcept
+{
+    size_t n = sizeof (EditStep) + (s.params != nullptr ? 2 * sizeof (Params) : 0);
+    for (const auto& c : s.changes)
+        n += approxBytes (c.before) + approxBytes (c.after);
+    return n;
+}
+
 void NazoriDocumentController::pushHistory (EditStep&& s)
 {
-    s.bytes = sizeof (EditStep) + (s.params != nullptr ? 2 * sizeof (Params) : 0);
-    for (const auto& c : s.changes)
-        s.bytes += approxBytes (c.before) + approxBytes (c.after);
+    s.bytes = bytesOf (s);
     for (const auto& r : redoSteps)
         historyBytes -= std::min (historyBytes, r.bytes);
     redoSteps.clear();                          // a new edit clears redo (5.5)
@@ -2230,36 +2236,88 @@ void NazoriDocumentController::previewEdit (const juce::ARAPlaybackRegion* which
     catch (...) {}
 }
 
-bool NazoriDocumentController::canUndo() const noexcept { return ! undoSteps.empty(); }
-bool NazoriDocumentController::canRedo() const noexcept { return ! redoSteps.empty(); }
-juce::String NazoriDocumentController::getUndoLabel() const { return undoSteps.empty() ? juce::String() : undoSteps.back().label; }
-juce::String NazoriDocumentController::getRedoLabel() const { return redoSteps.empty() ? juce::String() : redoSteps.back().label; }
+bool NazoriDocumentController::isInSong (uint64_t modification) const noexcept
+{
+    if (auto* m = findModification (modification))
+        for (auto* r : m->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*r))
+                return true;
+    return false;
+}
+
+const NazoriDocumentController::EditStep* NazoriDocumentController::nextStep (const std::vector<EditStep>& steps) const noexcept
+{
+    for (auto s = steps.rbegin(); s != steps.rend(); ++s)
+    {
+        if (s->params != nullptr)
+            return &*s;
+        if (s->mixTrack != 0)
+            for (const auto& [seq, known] : trackMixes)
+                if (known.id == s->mixTrack)
+                    for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
+                        if (isActive (*r))
+                            return &*s;
+        for (const auto& ch : s->changes)
+            if (isInSong (ch.modification))
+                return &*s;
+    }
+    return nullptr;
+}
+
+bool NazoriDocumentController::canUndo() const noexcept { return nextStep (undoSteps) != nullptr; }
+bool NazoriDocumentController::canRedo() const noexcept { return nextStep (redoSteps) != nullptr; }
+juce::String NazoriDocumentController::getUndoLabel() const { const auto* s = nextStep (undoSteps); return s != nullptr ? s->label : juce::String(); }
+juce::String NazoriDocumentController::getRedoLabel() const { const auto* s = nextStep (redoSteps); return s != nullptr ? s->label : juce::String(); }
 
 bool NazoriDocumentController::stepHistory (bool undoing)
 {
     auto& from = undoing ? undoSteps : redoSteps;
     auto& to = undoing ? redoSteps : undoSteps;
-    if (from.empty())
+    const auto* next = nextStep (from);
+    if (next == nullptr)
         return false;
-    EditStep step = std::move (from.back());
-    from.pop_back();
+    const auto at = from.begin() + (next - from.data());
+    EditStep step = std::move (*at);
+    // (5.5) a change of an event that was deleted, or is in the host's undo history, stays in the list: a step of its own that
+    // can be taken once the event is back. (Not a key alone: that is its track's, whose other events are here)
+    EditStep left;
+    for (const auto& ch : step.changes)
+        if (! isInSong (ch.modification))
+        {
+            ++skippedUndoChanges;
+            if (! (ch.before->stored.edits == ch.after->stored.edits))
+                left.changes.push_back (ch);
+        }
+    step.changes.erase (std::remove_if (step.changes.begin(), step.changes.end(), [this] (const auto& ch) { return ! isInSong (ch.modification); }),
+                        step.changes.end());
+    historyBytes -= std::min (historyBytes, step.bytes);
+    if (left.changes.empty())
+        from.erase (at);
+    else
+    {
+        left.label = step.label;
+        left.bytes = bytesOf (left);
+        historyBytes += left.bytes;
+        *at = std::move (left);
+    }
+    step.bytes = bytesOf (step);
+    historyBytes += step.bytes;
     bool any = false;
-    // the edits as they were before (undo) / after (redo) the step, each with a new revision; a modification that is
-    // gone or in the host's undo history is skipped (5.5)
+    // the edits as they were before (undo) / after (redo) the step, each with a new revision
     for (size_t k = 0; k < step.changes.size(); ++k)
     {
         const auto& ch = step.changes[undoing ? step.changes.size() - 1 - k : k];
         auto* m = findModification (ch.modification);
-        if (m == nullptr || m->isDeactivatedForUndoHistory())
-        {
-            ++skippedUndoChanges;
+        if (m == nullptr)
             continue;
-        }
         auto e = std::make_shared<ModificationEdits> (undoing ? *ch.before : *ch.after);
         e->stored.revision = ++m->revisionCounter;
         // (P2 F5) a restored key / scale is the track's latest choice: it wins over the copies the track's other
-        // events took meanwhile (scheduleWork spreads it)
-        if (! e->scale.sameScale (m->edits->scale))
+        // events took meanwhile (scheduleWork spreads it). A step that did not set the key leaves it as it is, and so does one
+        // whose key is not there any more: the event is on another track now, or took another key since
+        if (! (undoing ? ch.after : ch.before)->scale.sameScale (m->edits->scale) || ch.before->scale.sameScale (ch.after->scale))
+            e->scale = m->edits->scale;
+        else
             e->scale.epoch = maxScaleEpoch() + 1;
         m->edits = e;
         m->preview = nullptr;
@@ -2296,8 +2354,6 @@ bool NazoriDocumentController::stepHistory (bool undoing)
                 }
             any = true;
         }
-        else
-            ++skippedUndoChanges;               // the track is gone
         step.gesture = 0;
     }
     to.push_back (std::move (step));
@@ -2917,23 +2973,30 @@ void NazoriDocumentController::propagateScales (const RoleTable& t)
     for (const auto& s : t.seqs)
     {
         // the scale set last on any of the track's events (modifications shared with another track neither decide nor
-        // take it: as roles, a copy on another track does not drag this track's state along)
-        std::vector<NazoriAudioModification*> mods;
-        NazoriAudioModification* best = nullptr;
+        // take it: as roles, a copy on another track does not drag this track's state along). An event that has just come
+        // (moved or pasted here) decides only where none of the others has a scale
+        const uint64_t id = trackRoleOf (s.seq).id;
+        std::vector<std::pair<NazoriAudioModification*, bool>> mods;        // and whether it was here before
         for (auto* r : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
         {
             auto* m = r->getAudioModification<NazoriAudioModification>();
-            if (! isActive (*r) || t.isShared (m) || std::find (mods.begin(), mods.end(), m) != mods.end())
+            if (! isActive (*r) || t.isShared (m))
                 continue;
-            mods.push_back (m);
-            if (best == nullptr || m->edits->scale.epoch > best->edits->scale.epoch)
-                best = m;
+            auto it = std::find_if (mods.begin(), mods.end(), [m] (const auto& x) { return x.first == m; });
+            if (it == mods.end())
+                it = mods.insert (mods.end(), { m, false });
+            it->second = it->second || r->lastTrack == id;
         }
-        if (best == nullptr || best->edits->scale.epoch == 0)
+        NoteGridScale winner;
+        for (const bool before : { true, false })
+            if (winner.epoch == 0)
+                for (const auto& x : mods)
+                    if (x.second == before && x.first->edits->scale.epoch > winner.epoch)
+                        winner = x.first->edits->scale;
+        if (winner.epoch == 0)
             continue;
-        const NoteGridScale winner = best->edits->scale;
-        for (auto* m : mods)
-            if (m->edits->scale != winner)
+        for (const auto& x : mods)
+            if (auto* m = x.first; m->edits->scale != winner)
             {
                 auto e = std::make_shared<ModificationEdits> (*m->edits);
                 e->scale = winner;

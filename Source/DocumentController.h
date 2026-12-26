@@ -522,7 +522,13 @@ private:
     std::vector<EditStep> undoSteps, redoSteps;
     size_t historyBytes = 0;
     static constexpr size_t kMaxHistorySteps = 500, kMaxHistoryBytes = size_t (64) << 20;
-    int skippedUndoChanges = 0;                           // changes of steps whose modification was gone (diagnostics)
+    int skippedUndoChanges = 0;                           // changes left behind by their step, their event being away (diagnostics)
+    static size_t bytesOf (const EditStep&) noexcept;
+    /** An event with this modification is in the song now (not deleted, not in the host's undo history). */
+    bool isInSong (uint64_t modification) const noexcept;
+    /** The step that undo () / redo () would take: the last one that changes something of the song as it is now; null: none.
+        The others stay in the list: the host may bring their events back. */
+    const EditStep* nextStep (const std::vector<EditStep>&) const noexcept;
 
     struct ViewCache
     {
