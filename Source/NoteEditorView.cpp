@@ -465,76 +465,6 @@ namespace
         auto s = juce::String (t < 0.0 && n > 0 ? "-" : "") + juce::String (seconds / 60) + ":" + juce::String (seconds % 60).paddedLeft ('0', 2);
         return decimals == 0 ? s : s + "." + juce::String (n % unit).paddedLeft ('0', decimals);
     }
-
-    //==============================================================================
-    // typed numbers (the same rules in all sister plug-ins)
-
-    /** What was typed in plain characters: an input method types full-width ones, and there are many kinds of dash. */
-    juce::String plainText (const juce::String& typed)
-    {
-        juce::String out;
-        for (auto p = typed.getCharPointer(); ! p.isEmpty();)
-        {
-            auto c = p.getAndAdvance();
-            if (c >= 0xff01 && c <= 0xff5e)
-                c -= 0xfee0;
-            else if (c == 0x2212 || (c >= 0x2010 && c <= 0x2015))                   // the minus sign, hyphens and dashes
-                c = '-';
-            else if (c == 0x3000 || c == 0x00a0 || c == 0x2009 || c == 0x202f)      // wide, no-break and thin spaces
-                c = ' ';
-            else if (c == 0x266f)
-                c = '#';
-            else if (c == 0x266d)
-                c = 'b';
-            out += c;
-        }
-        return out;
-    }
-
-    /** The first number in a plain text ("1/3" is 1), false: there is none. A comma is a decimal comma; it separates thousands ("1,200",
-        also "1 200") where exactly three digits follow and the value can reach 1000 ('most'), or a decimal point comes after them. */
-    bool readNumber (const juce::String& text, double most, double& value)
-    {
-        const int length = text.length();
-        auto at = [&] (int k) { return k >= 0 && k < length ? text[k] : (juce::juce_wchar) 0; };
-        auto digit = [&] (int k) { return at (k) >= '0' && at (k) <= '9'; };
-        int i = 0;
-        while (i < length && ! digit (i))
-            ++i;
-        if (i == length)
-            return false;
-        // in front of it: the point of ".5", the sign (also of "- 3")
-        const int first = i;
-        const bool pointFirst = at (i - 1) == '.' || at (i - 1) == ',';
-        int before = pointFirst ? i - 2 : i - 1;
-        while (at (before) == ' ' || at (before) == '+')
-            --before;
-        juce::String number (at (before) == '-' ? "-" : "");
-        if (pointFirst)
-            number += "0.";
-        while (digit (i))
-            number += at (i++);
-        if (! pointFirst)
-        {
-            int end = i;
-            if (i - first <= 3 && ! (i - first == 1 && at (first) == '0'))
-                while ((at (end) == ',' || at (end) == ' ') && digit (end + 1) && digit (end + 2) && digit (end + 3) && ! digit (end + 4))
-                    end += 4;
-            const bool pointAfter = at (end) == '.' && digit (end + 1);
-            if (end > i && (pointAfter || most >= 1000.0))
-                for (; i < end; ++i)
-                    if (digit (i))
-                        number += at (i);
-            if ((at (i) == '.' || at (i) == ',') && digit (i + 1))
-            {
-                number += '.';
-                for (++i; digit (i); ++i)
-                    number += at (i);
-            }
-        }
-        value = number.getDoubleValue();
-        return true;
-    }
 }
 
 //==============================================================================
@@ -5769,7 +5699,7 @@ void NoteInspector::typed (int row, const juce::String& rawText)
     // (how far the values go: +-1200 cents, +-1000 ms, else some hundreds)
     const double most = row == rowPitch || row == rowCents ? kMaxPitchCents : row == rowTiming ? kMaxMoveSeconds * 1000.0 : 0.0;
     double number = 0.0;
-    const bool read = readNumber (text, most, number);
+    const bool read = typedNumber (text, number, most);
     const auto unread = [this, row]
     {
         canvas.showNotice (row == rowPitch ? ko (u8"음 이름을 읽지 못해 바꾸지 않았습니다 — 예: A4, A4 +20, +1 (반음), -30c")
@@ -5834,7 +5764,7 @@ void NoteInspector::typed (int row, const juce::String& rawText)
             }
             const int octave = octaveText.getIntValue();
             double off = 0.0;
-            readNumber (rest.substring (octaveText.length()), most, off);
+            typedNumber (rest.substring (octaveText.length()), off, most);
             const double centre = 100.0 * (double) ((octave + 1) * 12 + pc) + off;
             sendChange ([this, centre] (NoteChange& ch, const EditNote& n)
             {

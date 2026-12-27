@@ -467,6 +467,5 @@ The final full `check_shell.py` run on `build_e4s`: 499 checks, 0 failed (the 42
 - **While a button is held on a note** the view stays: the wheel, H and Z rest (past an edge the view scrolls by itself). What the release applies is what was shown.
 - **The mouse**: only the left button changes anything. Shift, Ctrl and Cmd are fine movement: a quarter on the inspector's values, a tenth on the two amounts of
   음정 맞춤. The wheel moves the view in pitch, sideways or with Shift in time; Ctrl zooms the time, Alt the pitch.
-- **Typed numbers** (`readNumber`) follow the rules of `typedNumber` in `shell.md`; besides, a comma or a blank with exactly three digits behind it separates
-  thousands where the values reach 1000 (cents, ms): "1,200" is 1200 cents, in 볼륨 "1,5" is 1.5 dB. Only the first number counts. Without one nothing changes,
-  and the hint bar says so.
+- **Typed numbers** are read by `typedNumber` (`shell.md`), as everywhere in the window: "1,200" is 1200 cents, in 볼륨 "1,5" is 1.5 dB. Without a number nothing
+  changes, and the hint bar says so.

@@ -153,8 +153,9 @@ document the plug-in was written from; it is not part of this repository.)
 - **Knobs, bars and number boxes** (`mouse::FineSlider`): Ctrl, Cmd or Shift moves finely, small wheel messages add up to a notch, the wheel does nothing
   during a drag, and 0.7 s of rest end a run of the wheel as one step of the history (`kGestureMs`). With 연동 on, the two amounts keep the distance they
   had when the drag or the run began, also when one of them was at an end meanwhile. A right or a middle click changes nothing.
-- **Typed numbers** (`typedNumber`): the first number of the text; full-width digits are digits, a comma without a dot is a decimal comma, every kind of
-  dash is a minus. A text without a number changes nothing.
+- **Typed numbers** (`typedNumber`, for every box of the window): the first number of the text; full-width digits are digits, every kind of dash is a minus, a comma
+  is a decimal comma. A comma or a blank separates thousands only where exactly three digits follow and the value goes to 1000 or further (the note editor's
+  cents and ms), or a decimal point comes after them. A text without a number changes nothing.
 - **The track list** brings a newly selected track into view, and keeps it there when the size changes. Beside the note editor it is narrow and can be widened
   at every size; without the room for both it lies over the editor's left part until it is folded back. A bar's line stands at its value; where a name or a
   number is written there, only the line's ends show, above and below the letters.

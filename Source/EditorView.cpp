@@ -37,22 +37,32 @@ namespace
     }
 }
 
-bool typedNumber (const juce::String& typed, double& value)
+juce::String plainText (const juce::String& typed)
 {
-    juce::String t;                                             // in plain characters (an input method types full-width ones)
+    juce::String out;
     for (auto p = typed.getCharPointer(); ! p.isEmpty();)
     {
         auto c = p.getAndAdvance();
         if (c >= 0xff01 && c <= 0xff5e)
             c = (juce::juce_wchar) (c - 0xfee0);
-        else if (c == 0x2212 || c == 0x2013 || c == 0x2014)     // minus sign, en dash, em dash
+        else if (c == 0x2212 || (c >= 0x2010 && c <= 0x2015))                   // the minus sign, hyphens and dashes
             c = '-';
         else if (c == 0x3000 || c == 0x00a0 || c == 0x2009 || c == 0x202f)      // wide, no-break and thin spaces
             c = ' ';
-        t += c;
+        else if (c == 0x266f)
+            c = '#';
+        else if (c == 0x266d)
+            c = 'b';
+        out += c;
     }
-    const int length = t.length();
-    auto at = [&] (int k) { return k >= 0 && k < length ? t[k] : (juce::juce_wchar) 0; };
+    return out;
+}
+
+bool typedNumber (const juce::String& typed, double& value, double most)
+{
+    const auto text = plainText (typed);
+    const int length = text.length();
+    auto at = [&] (int k) { return k >= 0 && k < length ? text[k] : (juce::juce_wchar) 0; };
     auto isDigit = [&] (int k) { return at (k) >= '0' && at (k) <= '9'; };
     int i = 0;
     while (i < length && ! isDigit (i))
@@ -67,18 +77,18 @@ bool typedNumber (const juce::String& typed, double& value)
         --before;
     juce::String number (at (before) == '-' ? "-" : "");
     if (pointFirst)
-        number += '.';
+        number += "0.";
     while (isDigit (i))
         number += at (i++);
     if (! pointFirst)
     {
-        // groups of three digits with a decimal point behind them ("1,200.5"); without one the comma is the decimal comma: no
-        // value of this window reaches a thousand
+        // groups of three digits: thousands where the value goes that far or a decimal point comes after them, else a decimal comma
         int end = i;
         if (i - first <= 3 && ! (i - first == 1 && at (first) == '0'))
             while ((at (end) == ',' || at (end) == ' ') && isDigit (end + 1) && isDigit (end + 2) && isDigit (end + 3) && ! isDigit (end + 4))
                 end += 4;
-        if (at (end) == '.' && isDigit (end + 1))
+        const bool pointAfter = at (end) == '.' && isDigit (end + 1);
+        if (end > i && (pointAfter || most >= 1000.0))
             for (; i < end; ++i)
                 if (isDigit (i))
                     number += at (i);

@@ -511,9 +511,12 @@ private:
 juce::PopupMenu createSettingsMenu (juce::LookAndFeel&, float currentScale, int follow = -1, float shownScale = 0.0f);
 void settingsMenuChosen (ThemeManager&, int);
 
-/** The first number in a typed text ("80 %", "+2 st", "-12,5 cent", "１２０", "1/3": 1); false: there is none. Full-width characters and
-    every kind of dash count as the plain ones; a comma is a decimal comma ("1,200.5" is 1200.5 all the same). */
-bool typedNumber (const juce::String& text, double& value);
+/** What was typed, in plain characters: an input method types full-width ones, and there are many kinds of dash and of blank. */
+juce::String plainText (const juce::String& typed);
+/** The first number in a typed text ("80 %", "+2 st", "-12,5 cent", "１２０", "1/3": 1); false: there is none. A comma is a decimal
+    comma; it separates thousands ("1,200", also "1 200") where exactly three digits follow and the value goes to 1000 or further
+    ('most'), or a decimal point comes after them ("1,200.5"). For every value box of the window. */
+bool typedNumber (const juce::String& text, double& value, double most = 0.0);
 
 juce::String stateText (const TrackView&);
 /** The take-level states in Korean: the row / status line text, a shorter one for narrow rows, and the hint. */
