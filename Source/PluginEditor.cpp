@@ -301,6 +301,11 @@ void NazoriAudioProcessorEditor::poll()
         v.levelDb = t.levelDb;
         v.octaveBelowShare = t.octaveBelowShare;
         v.octaveAboveShare = t.octaveAboveShare;
+        v.harmonySeconds = t.harmonySeconds;
+        v.doubleSeconds = t.doubleSeconds;
+        v.harmonyShare = t.harmonyShare;
+        v.harmonySteps = t.harmonySteps;
+        v.pitchOnlyRegions = t.pitchOnlyRegions;
         if (firstTarget < 0 && t.resolved == Role::target)
             firstTarget = (int) s.tracks.size();
         trackSequences.push_back (t.sequence);
@@ -370,7 +375,37 @@ void NazoriAudioProcessorEditor::poll()
                 s.curvesSongStart = r->songStart;
             }
     s.canSeek = doc->canRequestPlayPosition();
+    if (const auto keys = doc->getSongKeys())
+    {
+        s.songKeysByHand = keys->byHand;
+        for (const auto& k : keys->map.spans)
+            s.songKeys.push_back ({ std::isfinite (k.t0) ? k.t0 : 0.0, k.scale, k.minor, k.margin < harmony::kUnsureKey });
+    }
     mainView->setState (s);
+}
+
+void NazoriAudioProcessorEditor::setSongKeys (const std::vector<ui::SongKey>& keys, const juce::String& what)
+{
+    if (doc == nullptr)
+        return;
+    std::vector<harmony::KeySpan> spans;
+    for (const auto& k : keys)
+    {
+        harmony::KeySpan s;
+        s.t0 = k.start;
+        s.scale = k.scale;
+        s.minor = k.minor;
+        spans.push_back (s);
+    }
+    doc->setSongKeys (spans, what);
+    poll();
+}
+
+void NazoriAudioProcessorEditor::findSongKeys()
+{
+    if (doc != nullptr)
+        doc->findSongKeys();
+    poll();
 }
 
 bool NazoriAudioProcessorEditor::playPosition (double& songSeconds, bool& playing)

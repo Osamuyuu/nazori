@@ -537,6 +537,10 @@ struct PitchMacro
     uint32_t mask = 0xFFF;              // the scale's 12-bit pitch-class set (Scales.h scaleMask), for scale / ghost
     bool hasMask = false;               // false: mask None (chromatic)
     double tuningCents = 0.0;           // the semitone grid shifted by this
+    /** C++ only: a scale that changes in the song (its keys), for the target scale without a mask. Each from its output time on, in
+        order (the first: from the beginning on); a note goes by the one in its middle. Empty: none. */
+    struct ScaleSpan { double u = 0.0; uint32_t mask = 0xFFF; double tuningCents = 0.0; };
+    std::vector<ScaleSpan> scales;
     double transition = std::numeric_limits<double>::quiet_NaN();   // transitionIn written when finite (None: NaN)
     bool includeEdited = false;         // include_edited: also the notes tuned by hand
 };

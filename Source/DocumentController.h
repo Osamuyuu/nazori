@@ -613,6 +613,8 @@ private:
     /** A track's active events in song order. */
     static std::vector<NazoriPlaybackRegion*> eventsInOrder (const juce::ARARegionSequence*);
     /** 'place': the event's index in that list and the number of them (listed for it when not given). */
+    /** The song's keys in the time of this event's view (ui::EditView::songKeys). */
+    std::vector<std::pair<double, ui::EditScale>> songKeysOf (NazoriPlaybackRegion&) const;
     std::shared_ptr<const ui::EditView> buildEditView (NazoriPlaybackRegion&, std::optional<std::pair<int, int>> place = {});
     /** testCommand's note-editor commands (empty when 't' is none of them). */
     juce::String testEditCommand (const juce::StringArray& t, const juce::String& command);

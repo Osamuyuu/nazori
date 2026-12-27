@@ -771,8 +771,9 @@ TakeEdits correctPitchCommand (const TakeEdits& edits, const std::vector<Note>& 
     automaticShiftInto (layers, f.P, f.D, shiftA);
     Decomposer dec (layers, shiftA.data(), f.P, f.D, notes, ed, bind, cfg, segCfg, nullptr);
     const bool ghostTarget = macro.target == PitchMacro::Target::ghost;
+    const bool overTime = macro.target != PitchMacro::Target::semitone && ! macro.hasMask && ! macro.scales.empty();
     std::vector<double> own;
-    if (ghostTarget && (outTime == nullptr || outTime->size() != layers.n))
+    if ((ghostTarget || overTime) && (outTime == nullptr || outTime->size() != layers.n))
     {
         composeTimingInto (layers, f.T, notes, bind, ed, cfg, ws, own, nullptr, false, nullptr);
         outTime = &own;
@@ -817,7 +818,20 @@ TakeEdits correctPitchCommand (const TakeEdits& edits, const std::vector<Note>& 
                 const Played plan { *outTime, layers.step };
                 g = ghostAt (*ghosts, plan.at (nt.onset), plan.at (nt.t1));
             }
-            const double T = g >= 0 ? (*ghosts)[(size_t) g].centre : scaleSnap (now, grid, macro.tuningCents);
+            uint32_t mask = grid;
+            double tuning = macro.tuningCents;
+            if (overTime && g < 0)
+            {
+                const Played plan { *outTime, layers.step };
+                const double middle = 0.5 * (plan.at (nt.onset) + plan.at (nt.t1));
+                const auto* s = &macro.scales.front();
+                for (const auto& x : macro.scales)
+                    if (x.u <= middle)
+                        s = &x;
+                mask = s->mask;
+                tuning = s->tuningCents;
+            }
+            const double T = g >= 0 ? (*ghosts)[(size_t) g].centre : scaleSnap (now, mask, tuning);
             pins.centre = now + (cpct / 100.0) * (T - now);
             bits |= NoteProp::centre;
         }

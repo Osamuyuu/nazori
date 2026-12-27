@@ -1676,9 +1676,9 @@ namespace
 
     /** One editor command on a take's edits (take time). es: the published render's edit state (notes, the final plan
         the command's output times are mapped through, the ghosts); scale: the track's key / scale (the macro's scale
-        target). False when the command cannot apply to this take. The result is canonical. */
+        target), keys: the song's, for a track without one (EditView::songKeys). False when the command cannot apply to this take. The result is canonical. */
     bool commandOnTake (const ui::EditCommand& cmd, const RenderEditState* es, const EventSpan& event, TakeEdits& take,
-                        const ui::EditScale& scale = {})
+                        const ui::EditScale& scale = {}, const std::vector<std::pair<double, ui::EditScale>>* keys = nullptr)
     {
         using K = ui::EditCommand::Kind;
         const NoteList* notes = es != nullptr ? &es->notes : nullptr;
@@ -1712,6 +1712,9 @@ namespace
                 m.tuningCents = scale.isSet() ? scale.tuningCents : 0.0;
                 m.hasMask = scale.isSet() && scale.type != ui::EditScale::Type::chromatic;
                 m.mask = scale.mask();
+                if (keys != nullptr)
+                    for (const auto& k : *keys)
+                        m.scales.push_back ({ k.first, k.second.mask(), k.second.tuningCents });
                 std::vector<int64_t> selection;
                 for (const auto& ch : cmd.changes)
                     if (const int64_t i = noteOf (*notes, ch.t0, ch.t1); i >= 0)
@@ -2130,7 +2133,8 @@ ui::EditAnswer NazoriDocumentController::applyEditImpl (const juce::ARAPlaybackR
             return A::refused;                  // (the event was just trimmed: the view shows its new notes in a moment)
         if (cmd.kind == K::split && es != nullptr && splitTooNear (*es, part))
             return A::tooNear;
-        if (! commandOnTake (part, es, span, take, toUiScale (mod->edits->scale)))
+        const auto keys = songKeysOf (*x);
+        if (! commandOnTake (part, es, span, take, toUiScale (mod->edits->scale), &keys))
         {
             if (cmd.kind != K::resetTrack)
                 return A::refused;
@@ -2499,6 +2503,22 @@ namespace
         return std::abs (median) > reach ? median : 0.0;
     }
 
+    /** What the harmony search says of a note (nullptr: nothing): of the list it looked at the one that overlaps it most (a note may
+        have been split or joined by hand since). */
+    const harmony::HarmonyNote* harmonyOf (const harmony::Harmony* h, const Note& note)
+    {
+        const harmony::HarmonyNote* best = nullptr;
+        double most = 0.0;
+        if (h != nullptr)
+            for (const auto& x : h->notes)
+                if (const double both = std::min (x.t1, note.t1) - std::max (x.t0, note.t0); both > most)
+                {
+                    most = both;
+                    best = &x;
+                }
+        return best;
+    }
+
     /** ui::EditNote::autoWeight / autoLeftCents: what the plan left of a note's pitch correction (the
         median weight over the points of [t0, t1] with a correction of their own, or in a phrase that is not corrected
         because the reference has too little sound there), and how far from the reference's pitch the note stays at full
@@ -2609,6 +2629,36 @@ std::vector<NazoriPlaybackRegion*> NazoriDocumentController::eventsInOrder (cons
     return events;
 }
 
+std::vector<std::pair<double, ui::EditScale>> NazoriDocumentController::songKeysOf (NazoriPlaybackRegion& r) const
+{
+    std::vector<std::pair<double, ui::EditScale>> out;
+    const auto table = currentRoles();
+    if (songKeys == nullptr || table == nullptr)
+        return out;
+    EventSpan span;
+    eventSpanOf (r, span);
+    const double start = r.getStartInPlaybackTime() - (span.s0 - span.origin);          // (EditView::songStart)
+    // what the track is corrected to lies this far from the song's own notes
+    const auto c = r.shared->corrected.get();
+    double onTop = 0.0;
+    if (table->roleOf (r.getRegionSequence()) == Role::target && c != nullptr && ! c->manualOnly)
+    {
+        const auto p = getParams();
+        onTop = 100.0 * p.transpose + p.fineCents;
+    }
+    const int semitones = (int) std::lround (onTop / 100.0);
+    const double tuning = harmony::tuningOfSong (songKeys->map.tuningCents) + onTop - 100.0 * semitones;
+    for (const auto& k : songKeys->map.spans)
+    {
+        ui::EditScale s;
+        s.type = k.minor ? ui::EditScale::Type::naturalMinor : ui::EditScale::Type::major;
+        s.key = ((k.tonic() + semitones) % 12 + 12) % 12;
+        s.tuningCents = std::round (tuning * 10.0) / 10.0;
+        out.push_back ({ std::isfinite (k.t0) ? k.t0 - start : -1.0e9, s });
+    }
+    return out;
+}
+
 std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (NazoriPlaybackRegion& r,
                                                                              std::optional<std::pair<int, int>> place)
 {
@@ -2640,7 +2690,7 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
        .add ((int64_t) (sh.applyFailedHash.load() == wanted ? 1 : 0)).add ((uint64_t) (uintptr_t) table.get())
        .add ((int64_t) index).add ((int64_t) count).add (r.getStartInPlaybackTime()).add (r.getDurationInPlaybackTime())
        .add (r.getStartInAudioModificationTime()).add (mod->getAudioSource<NazoriAudioSource>()->shared->contentId())
-       .add (wanted).add (suggestionsVersion);
+       .add (wanted).add (suggestionsVersion).add ((uint64_t) (uintptr_t) songKeys.get());
     if (const auto it = viewCaches.find (&r); it != viewCaches.end() && it->second.key == key.get() && it->second.view != nullptr)
         return it->second.view;
 
@@ -2693,6 +2743,7 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
     v->reachSeconds = (float) getParams().maxShiftSeconds();
     // (F5) the track's key / scale, and the answer of 기준에서 찾기 for these analyses (synchronous: never pending)
     v->scale = toUiScale (mod->edits->scale);
+    v->songKeys = songKeysOf (r);
     if (const auto it = suggestions.find (&r); it != suggestions.end() && it->second.baseHash == c->baseHash)
         v->suggestions = it->second.list;
     // (F9) the recording's level of each note; (F7) the knob's 디테일 where a note has none of its own
@@ -2772,6 +2823,13 @@ std::shared_ptr<const ui::EditView> NazoriDocumentController::buildEditView (Naz
             n.centre = n.autoCentre = note.centre;
         }
         n.levelDb = levels[i];
+        if (const auto* h = harmonyOf (c->harmony.get(), note); h != nullptr && h->harmony)
+        {
+            n.harmony = true;
+            n.harmonyAlone = h->reference == harmony::kNoSemitone;
+            n.harmonySteps = n.harmonyAlone ? 0 : h->steps;
+            n.harmonyUnsure = h->isUnsure();
+        }
         if (es->plan.layers != nullptr && es->plan.layers->consistent() && ! c->manualOnly && c->state == TakeState::ok)
             std::tie (n.autoWeight, n.autoLeftCents) = weightOfNote (*es->plan.layers, note.t0, note.t1);
         if (fillRoom)

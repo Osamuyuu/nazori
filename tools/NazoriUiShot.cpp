@@ -551,6 +551,10 @@ struct FakeModel : EditorActions
         mixes.push_back ({ i, m, what, gesture });
         state.tracks[(size_t) i].mix = m;
     }
+    std::vector<std::pair<std::vector<SongKey>, String>> keyCalls;
+    int finds = 0;
+    void setSongKeys (const std::vector<SongKey>& k, const String& what) override { keyCalls.push_back ({ k, what }); }
+    void findSongKeys() override { ++finds; }
     void setParams (const Params& p) override { ++paramCalls; state.params = p; }
     void changeParams (const Params& p, const String& what, int gesture) override { setParams (p); changes.push_back ({ what, gesture }); }
     std::vector<std::pair<String, int>> changes;
@@ -9621,10 +9625,452 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
     ignoreUnused (png);
 }
 
+//==============================================================================
+/** A harmony voice with a key change under it: eight notes a third above the reference's, from 2.9 s of the event (14.9 s of the song) on a
+    tone higher, and one where the reference rests; the third one may be meant to be another note. */
+static FakeEvent harmonyEvent()
+{
+    auto e = sampleEvent();
+    for (auto& p : e.pins)
+        p = {};
+    e.count = 3;
+    e.index = 0;
+    for (auto& g : e.ghosts)
+        if (g.u0 > 2.9)
+            g.centre += 200.0f;
+    for (auto& r : e.rec)
+        if (r.t0 > 2.9)
+            r.centre += 200.0f;
+    return e;
+}
+
+static void harmonyDecorate (EditView& v)
+{
+    const auto key = [] (int tonic) { EditScale s; s.type = EditScale::Type::major; s.key = tonic; return s; };
+    v.songKeys = { { -1.0e9, key (2) }, { 2.9, key (4) } };                    // D major, E major
+    for (size_t i = 0; i < v.notes.size(); ++i)
+    {
+        auto& n = v.notes[i];
+        n.harmony = true;
+        n.harmonyAlone = i + 1 == v.notes.size();
+        n.harmonySteps = n.harmonyAlone ? 0 : 2;
+        n.harmonyUnsure = i == 2;
+    }
+}
+
+static ViewState harmonyState()
+{
+    auto s = sampleState();
+    auto done = [] (const String& name, uint32 colour, harmony::Mode m, float voice, float twice, int steps, float share)
+    {
+        TrackView t;
+        t.name = name;
+        t.colour = Colour (colour);
+        t.hasColour = true;
+        t.role = Role::target;
+        t.state = TrackState::done;
+        t.progress = 1.0f;
+        t.numRegions = t.doneRegions = 3;
+        t.matchedShare = 0.94f;
+        t.mix.harmony = m;
+        t.harmonySeconds = voice;
+        t.doubleSeconds = twice;
+        t.harmonySteps = steps;
+        t.harmonyShare = share;
+        return t;
+    };
+    using M = harmony::Mode;
+    s.tracks = { s.tracks[0],
+                 done ("Harmony High", 0xffe0457b, M::automatic, 41.0f, 1.0f, 2, 0.93f),
+                 done ("Harmony Low", 0xff8a5bd5, M::on, 38.0f, 0.0f, -5, 0.71f),
+                 done ("Double R", 0xff2f9e8f, M::automatic, 0.0f, 43.0f, 0, 0.0f),
+                 done ("Harmony 3", 0xffd58a3b, M::automatic, 12.0f, 20.0f, -2, 0.88f),
+                 done ("Double 2", 0xff5b8ad5, M::off, 0.0f, 0.0f, 0, 0.0f),
+                 sampleState().tracks[2] };
+    s.features = feature::all;
+    s.selectedTrack = 1;
+    s.songKeys = { { 0.0, 2, false, false }, { 14.9, 4, false, false } };
+    s.curvesSongStart = 9.0;
+    return s;
+}
+
+static void harmonyTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                          const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle, const CheckFn& checkFn)
+{
+    say ("harmony voices and the song's keys");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto png = [&] (const String& name)
+    {
+        String err;
+        (void) snapshot (frame);
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    auto fresh = [&] (ViewMode mode, bool editor, int w, int h)
+    {
+        theme->setView (mode);
+        model.stopEditing();
+        model.state = harmonyState();
+        model.changes.clear();
+        model.mixes.clear();
+        model.keyCalls.clear();
+        model.finds = 0;
+        if (editor)
+        {
+            model.decorate = harmonyDecorate;
+            model.startEditing (harmonyEvent());
+        }
+        view.setNoteEditorOpen (editor);
+        applySize (w, h, 1.0f);
+        refresh();
+        if (editor)
+            canvas.fitEvent();
+    };
+    auto problemsNow = [&]
+    {
+        int texts = 0;
+        auto p = layoutProblems (view, view.layoutParts(), texts);
+        p.addArray (layoutProblems (panel, panel.layoutParts(), texts));
+        (void) snapshot (frame);
+        if (canvas.isShowing())
+            p.addArray (canvasTextProblems (canvas));
+        return p;
+    };
+    auto itemsOf = [] (const PopupMenu& m)
+    {
+        String s;
+        for (PopupMenu::MenuItemIterator it (m); it.next();)
+        {
+            const auto& i = it.getItem();
+            s << (i.isSectionHeader ? "#" : "") << (i.isSeparator ? "-" : i.text) << (i.isTicked ? "*" : "") << (i.isEnabled || i.isSeparator ? "" : "!") << "|";
+        }
+        return s;
+    };
+
+    // ---------------------------------------------------------------- pictures; every size, both views and themes: nothing cut or over another
+    {
+        StringArray wrong;
+        for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+            for (auto mode : { ViewMode::simple, ViewMode::full })
+                for (const bool editor : { false, true })
+                {
+                    theme->setTheme (themeId);
+                    const String name = String (mode == ViewMode::simple ? "simple" : "full") + (editor ? "_notes" : "") + "_" + String (themeName (themeId)).toLowerCase();
+                    for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight }, { kMinWidth, 440 }, { 1000, 380 }, { 1200, 700 }, { 1902, 402 } })
+                        for (int keys : { 2, 5, 1, 0 })
+                        {
+                            if (keys != 2 && (themeId != ThemeId::Sakura || editor))
+                                continue;
+                            fresh (mode, editor, w, h);
+                            if (keys == 5)
+                            {
+                                model.state.songKeys = { { 0.0, 1, true, true }, { 61.0, 3, false, false }, { 92.4, 10, true, false }, { 125.0, 6, true, true }, { 180.5, 8, false, false } };
+                                model.state.songKeysByHand = true;
+                            }
+                            else if (keys < 2)
+                                model.state.songKeys.resize ((size_t) keys);
+                            refresh();
+                            if (keys == 2 && w == kDefaultWidth)
+                                png ("harmony_" + name);
+                            if (keys == 5 && w == kDefaultWidth)
+                                png ("harmony_keys_" + name);
+                            if (keys == 2 && w == kMinWidth && h == kMinHeight)
+                                png ("harmony_" + name + "_min");
+                            for (const auto& p : problemsNow())
+                                wrong.addIfNotAlreadyThere (p + " (" + name + ", " + String (w) + "x" + String (h) + ", " + String (keys) + " keys)");
+                        }
+                }
+        theme->setTheme (ThemeId::Sakura);
+        check ("harmony tracks and keys, both views and themes, six sizes: nothing outside, overlapping or cut off", wrong.isEmpty(),
+               String (wrong.size()) + " wrong: " + wrong.joinIntoString ("; ").substring (0, 1200));
+    }
+
+    // ---------------------------------------------------------------- the tracks: what was found, and what is chosen
+    {
+        fresh (ViewMode::full, false, kDefaultWidth, kDefaultHeight);
+        StringArray says;
+        for (auto* r : view.trackList.rows)
+            says.add (r->harmonyButton.isVisible() ? r->harmonyButton.getButtonText() : String ("-"));
+        const auto want = StringArray { "-", ko (u8"자동: 3도 위"), ko (u8"화음: 6도 아래"), ko (u8"자동: 더블"), ko (u8"자동: 일부 3도 아래"), ko (u8"더블"), ko (u8"자동") };
+        check ("each target's button says what it sings and how that was decided; the reference has none", says == want, says.joinIntoString (" | "));
+        auto& row = *view.trackList.rows[1];
+        const auto before = itemsOf (row.createHarmonyMenu());
+        check ("its menu: automatic (with what was found, ticked), double, harmony",
+               before == ko (u8"자동 — 기준과 비교해서 정하기 (3도 위)*|더블 — 기준과 같은 음에 맞추기|화음 — 기준과 어울리는 음에 맞추기|"), before);
+        const auto hint = view.hintFor (&row.harmonyButton);
+        check ("its hint names the interval sung most and its share", hint.contains (ko (u8"3도 위 (93 %)")) && hint.contains (shareText (0.94f)) && fitsBar (view, hint), hint);
+        row.harmonyMenuChosen (TrackRow::kHarmonyDouble);
+        const bool sent = model.mixes.size() == 1 && model.mixes[0].track == 1 && model.mixes[0].mix.harmony == harmony::Mode::off
+                          && model.mixes[0].mix.pitch == 1.0 && row.harmonyButton.getButtonText() == ko (u8"더블");
+        refresh();
+        row.harmonyMenuChosen (TrackRow::kHarmonyDouble);                        // (already so: nothing is sent)
+        row.harmonyMenuChosen (0);                                               // (the menu left without a choice)
+        const bool quiet = model.mixes.size() == 1;
+        row.harmonyMenuChosen (TrackRow::kHarmonyVoice);
+        refresh();
+        check ("a choice goes to the model once, as a step of its own; the button shows it at once",
+               sent && quiet && model.mixes.size() == 2 && model.mixes[1].mix.harmony == harmony::Mode::on && model.mixes[1].gesture != model.mixes[0].gesture
+                   && row.harmonyButton.getButtonText() == ko (u8"화음: 3도 위"),
+               String ((int) model.mixes.size()) + " calls, " + row.harmonyButton.getButtonText());
+        // the hints of every state fit the bar
+        StringArray cut;
+        for (auto mode : { harmony::Mode::off, harmony::Mode::automatic, harmony::Mode::on })
+            for (int steps : { 0, 2, -5, 7, -14 })
+                for (int alone : { 0, 12 })
+                {
+                    auto t = model.state.tracks[1];
+                    t.mix.harmony = mode;
+                    t.harmonySteps = steps;
+                    t.pitchOnlyRegions = alone;
+                    if (! fitsBar (view, harmonyHint (t)))
+                        cut.add (harmonyHint (t));
+                }
+        check ("every hint of the button fits the hint bar", cut.isEmpty(), cut.joinIntoString (" | "));
+    }
+
+    // ---------------------------------------------------------------- the song's keys in the header
+    {
+        fresh (ViewMode::full, false, kDefaultWidth, kDefaultHeight);
+        const auto text = view.keyButton.getButtonText();
+        check ("the header says the song's keys and where they change", view.keyButton.isVisible() && ! view.subtitleLabel.isVisible() && text == ko (u8"조: D 장조 → 0:14 E 장조"), text);
+        check ("its hint: found, where, and what it is for", view.hintFor (&view.keyButton).contains (ko (u8"0:14 E 장조")) && fitsBar (view, view.hintFor (&view.keyButton)),
+               view.hintFor (&view.keyButton));
+        model.playKnown = true;
+        model.playAt = 40.0;
+        const auto menu = view.createKeyMenu();
+        const auto items = itemsOf (menu);
+        check ("its menu: each key with where it begins, one from the play position on, found again (only for keys set by hand)",
+               items == ko (u8"#곡의 조 (자동으로 찾음)|처음부터: D 장조|0:14부터: E 장조|-|재생 위치(0:40)부터 다른 조로|-|자동으로 다시 찾기!|"), items);
+        int choices = 0, ticked = 0;
+        for (PopupMenu::MenuItemIterator it (menu, true); it.next();)
+        {
+            choices += it.getItem().itemID >= MainView::kKeyBase ? 1 : 0;
+            ticked += it.getItem().isTicked ? 1 : 0;
+        }
+        // section 0 becomes B minor (choice 12 + 11)
+        view.keyMenuChosen (MainView::kKeyBase + 12 + 11);
+        const bool first = model.keyCalls.size() == 1 && model.keyCalls[0].first == std::vector<SongKey> { { 0.0, 2, true, false }, { 14.9, 4, false, false } };
+        check ("24 keys for each, the present one ticked; another key for the first part", choices == 49 && ticked == 2 && first,
+               String (choices) + " choices, " + String (ticked) + " ticked, " + String ((int) model.keyCalls.size()) + " calls");
+        model.state.songKeysByHand = true;
+        model.state.songKeys = { { 0.0, 2, false, false }, { 14.9, 4, false, false } };
+        refresh();
+        (void) view.createKeyMenu();
+        view.keyMenuChosen (MainView::kKeyHere + 5);                             // F major from 0:40 on
+        const bool added = model.keyCalls.size() == 2 && model.keyCalls[1].first == std::vector<SongKey> { { 0.0, 2, false, false }, { 14.9, 4, false, false }, { 40.0, 5, false, false } };
+        (void) view.createKeyMenu();
+        view.keyMenuChosen (MainView::kKeyBase + MainView::kKeyStride + MainView::kKeyRemove);
+        const bool gone = model.keyCalls.size() == 3 && model.keyCalls[2].first == std::vector<SongKey> { { 0.0, 2, false, false } };
+        model.playAt = 14.92;
+        (void) view.createKeyMenu();
+        view.keyMenuChosen (MainView::kKeyHere + 7);                             // (at the change itself: that one becomes G major)
+        const bool replaced = model.keyCalls.size() == 4 && model.keyCalls[3].first.size() == 2 && model.keyCalls[3].first[1].scale == 7;
+        const auto handMenu = itemsOf (view.createKeyMenu());
+        view.keyMenuChosen (MainView::kKeyFind);
+        view.keyMenuChosen (0);
+        check ("a change put in at the play position, one taken out, one replaced, all found again", added && gone && replaced && model.finds == 1
+               && model.keyCalls.size() == 4 && handMenu.startsWith (ko (u8"#곡의 조 (직접 정함)|")) && handMenu.endsWith (ko (u8"자동으로 다시 찾기|"))
+               && view.keyButton.getButtonText().startsWith (ko (u8"조(직접 정함): D 장조")),
+               handMenu + " " + view.keyButton.getButtonText());
+        model.playKnown = false;
+        // nothing known: the subtitle; something else is heard in the Simple view: both have a place
+        model.state.songKeys.clear();
+        refresh();
+        const bool none = ! view.keyButton.isVisible() && view.subtitleLabel.isVisible();
+        fresh (ViewMode::simple, false, kDefaultWidth, kDefaultHeight);
+        const bool alone = view.keyButton.isVisible() && ! view.listenButton.isVisible();
+        model.state.compare = true;
+        refresh();
+        check ("without a key the subtitle stands there; beside the Simple view's mark of what is heard there is room for both",
+               none && alone && view.listenButton.isVisible() && view.keyButton.isVisible() && view.keyButton.getX() >= view.listenButton.getRight(),
+               view.keyButton.getBounds().toString() + " " + view.listenButton.getBounds().toString());
+        model.state.compare = false;
+    }
+
+    // ---------------------------------------------------------------- the curves and the note editor
+    {
+        fresh (ViewMode::full, false, kDefaultWidth, kDefaultHeight);
+        (void) snapshot (frame);
+        check ("the curve view: a line where the key changes, the name of each", view.curveView.lastKeyLines == 1 && view.curveView.lastKeyNames == 2,
+               String (view.curveView.lastKeyLines) + " lines, " + String (view.curveView.lastKeyNames) + " names");
+        fresh (ViewMode::full, true, kDefaultWidth, kDefaultHeight);
+        (void) snapshot (frame);
+        const auto st = canvas.lastPaint();
+        check ("the note editor: a line where the key changes, both names, the lanes off each key shaded, one doubtful note marked",
+               st.keyLines == 1 && st.keyNames == 2 && st.scaleLanes > 0 && st.offScaleLanes > 0 && st.unsureMarks == 1 && panel.scaleButton.getButtonText() == ko (u8"스케일: 곡의 조"),
+               String (st.keyLines) + " lines, " + String (st.keyNames) + " names, " + String (st.scaleLanes) + " + " + String (st.offScaleLanes) + " lanes, "
+                   + String (st.unsureMarks) + " marks, " + panel.scaleButton.getButtonText());
+        // the shade itself: G (in D major, off E major) in the lane left and right of the line
+        {
+            const auto im = snapshot (frame);
+            const auto at = [&] (double u, double cents)
+            {
+                const auto p = frame.getLocalPoint (&canvas, Point<float> (canvas.xForTime (u), canvas.yForCents (cents)));
+                return im.getPixelAt (roundToInt (p.x), roundToInt (p.y));
+            };
+            const auto free = at (2.86, 7920.0), shaded = at (2.94, 7920.0), in = at (2.94, 8120.0);
+            check ("G is one of D major's notes and none of E major's: its lane is shaded from the change on",
+                   canvas.yForCents (7920.0) > 4.0f ? free != shaded && in != shaded : true, free.toString() + " " + shaded.toString() + " " + in.toString());
+        }
+        // 맞춤 스케일 and 음정 맞춤 go by the key where the note is
+        click (*panel.snapChoice.buttons[(int) SnapMode::scale]);
+        canvas.setTool (EditTool::select);
+        auto snapped = [&] (int note, double cents)
+        {
+            model.ev.pins[(size_t) note].set = prop::centre;
+            model.ev.pins[(size_t) note].centre = cents;
+            model.publish();
+            refresh();
+            canvas.beginGesture (canvas.noteBox (note).getCentre(), {}, 2);
+            refresh();
+            return model.lastApplied.changes.empty() ? 0.0 : model.lastApplied.changes[0].centre;
+        };
+        const double inD = snapped (1, 7520.0), inE = snapped (5, 7520.0);        // D#5 + 20: E of D major; D# of E major
+        ui::PitchMacro m;
+        m.target = ui::PitchMacro::Target::scale;
+        m.includeEdited = true;
+        m.selectionOnly = false;
+        for (int i : { 1, 5 })
+        {
+            model.ev.pins[(size_t) i].set = prop::centre;
+            model.ev.pins[(size_t) i].centre = 7520.0;
+        }
+        model.publish();
+        refresh();
+        double macroD = 0.0, macroE = 0.0;
+        const auto macro = canvas.pitchMacroCommand (m);
+        for (const auto& c : macro.changes)
+        {
+            if (c.index == 1)
+                macroD = c.centre;
+            if (c.index == 5)
+                macroE = c.centre;
+        }
+        check ("맞춤 '스케일' and 음정 맞춤 take the notes of the key the note lies in", inD == 7600.0 && inE == 7500.0 && macroD == 7600.0 && macroE == 7500.0,
+               String (inD, 1) + " " + String (inE, 1) + " " + String (macroD, 1) + " " + String (macroE, 1));
+
+        // the inspector: the interval; a doubtful one; several
+        fresh (ViewMode::full, true, kDefaultWidth, kDefaultHeight);
+        auto& insp = panel.inspector;
+        auto said = [&] (std::vector<int> notes)
+        {
+            canvas.setSelection (notes);
+            settle();
+            const auto t = insp.gatedNote.isVisible() ? insp.gatedNote.getText() : String ("-");
+            for (const auto& p : problemsNow())
+                check ("inspector with " + t, false, p);
+            if (! fitsBar (view, view.hintFor (&insp.gatedNote)))
+                check ("the hint of " + t + " fits", false, view.hintFor (&insp.gatedNote));
+            return t;
+        };
+        const auto one = said ({ 0 }), doubt = said ({ 2 });
+        png ("harmony_note_unsure");
+        const auto alone = said ({ 8 }), same = said ({ 0, 1 }), mixed = said ({ 0, 8 }), withDoubt = said ({ 1, 2, 3 });
+        check ("the inspector says what a chosen note sings against the reference, and which is not certain",
+               one == ko (u8"화음: 3도 위") && doubt == ko (u8"화음: 3도 위 (확실하지 않음)") && alone == ko (u8"화음 (기준이 쉬는 곳)") && same == one
+                   && mixed == ko (u8"화음: 음마다 다름") && withDoubt == ko (u8"화음: 확실하지 않은 음 1개"),
+               StringArray { one, doubt, alone, same, mixed, withDoubt }.joinIntoString (" | "));
+        const auto over = canvas.hoverHintAt (canvas.noteBox (2).getCentre()), overSure = canvas.hoverHintAt (canvas.noteBox (1).getCentre());
+        check ("hovered, too", over.contains (ko (u8"확실하지 않습니다")) && overSure.contains (ko (u8"화음: 3도 위")) && ! overSure.contains (ko (u8"확실하지"))
+               && fitsBar (view, over) && fitsBar (view, overSure), over);
+        // set by hand: no longer in doubt
+        canvas.setSelection ({ 2 });
+        canvas.nudgePitch (100.0);
+        refresh();
+        (void) snapshot (frame);
+        check ("its pitch set by hand: the mark is gone", canvas.lastPaint().unsureMarks == 0 && insp.gatedNote.getText() == ko (u8"화음: 3도 위"), insp.gatedNote.getText());
+
+        // the scale chooser: without a scale of its own the track goes by the song's keys
+        auto& sc = panel.scaleChooser;
+        click (panel.scaleButton);
+        refresh();
+        const auto title = [&] { for (auto* c : sc.getChildren()) if (auto* l = dynamic_cast<Label*> (c)) if (l->getText().startsWith (ko (u8"스케일 —"))) return l->getText(); return String(); };
+        const auto noScale = title();
+        const bool follows = canvas.followsSongKeys() && sc.noneButton.getButtonText() == ko (u8"곡의 조대로") && sc.typeButton.getButtonText() == ko (u8"곡의 조");
+        for (const auto& p : problemsNow())
+            check ("the scale chooser with the song's keys", false, p);
+        png ("harmony_scale_chooser");
+        click (*sc.keyButtons[9]);
+        (void) snapshot (frame);
+        const bool own = ! canvas.followsSongKeys() && canvas.lastPaint().keyLines == 0 && title() == ko (u8"스케일 — A 장조");
+        click (sc.noneButton);
+        const bool back = canvas.followsSongKeys();
+        click (sc.cancelButton);
+        refresh();
+        check ("the scale chooser: 곡의 조대로 unless a key is chosen", follows && noScale == ko (u8"스케일 — 곡의 조대로") && own && back, noScale + " | " + title());
+        // the track view: the keys lie on the song's time
+        model.others = { harmonyEvent() };
+        model.others[0].id = 9;
+        model.others[0].songStart = 20.0;
+        panel.setTrackView (true);
+        refresh();
+        canvas.fitEvent();
+        (void) snapshot (frame);
+        check ("the track view: the change where it is in the song", canvas.lastPaint().keyLines == 1 && std::abs (canvas.shownEdit()->songKeyAt (2.95).key - 4) == 0
+               && canvas.shownEdit()->songKeyAt (2.85).key == 2, String (canvas.lastPaint().keyLines) + " lines");
+        png ("harmony_track_view");
+        panel.setTrackView (false);
+        model.others.clear();
+    }
+
+    // ---------------------------------------------------------------- letters 12 % wider: everything still has its place
+    {
+        StringArray wrong;
+        setFontStretchForTesting (1.12f);
+        {
+            Component holder;
+            holder.setLookAndFeel (&frame.getLookAndFeel());
+            MainView wide (model);
+            holder.addAndMakeVisible (wide);
+            for (auto mode : { ViewMode::simple, ViewMode::full })
+                for (const bool editor : { false, true })
+                    for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kMinWidth, 620 }, { kDefaultWidth, kDefaultHeight }, { 1902, 402 } })
+                    {
+                        theme->setView (mode);
+                        model.stopEditing();
+                        model.state = harmonyState();
+                        if (editor)
+                        {
+                            model.decorate = harmonyDecorate;
+                            model.startEditing (harmonyEvent());
+                        }
+                        wide.setNoteEditorOpen (editor);
+                        holder.setBounds (0, 0, w, h);
+                        wide.setBounds (0, 0, w, h);
+                        wide.setState (model.state);
+                        settle();
+                        if (editor)
+                            wide.getNotePanel().canvas.setSelection ({ 2 });
+                        settle();
+                        (void) snapshot (holder);
+                        int texts = 0;
+                        auto p = layoutProblems (wide, wide.layoutParts(), texts);
+                        p.addArray (layoutProblems (wide.getNotePanel(), wide.getNotePanel().layoutParts(), texts));
+                        if (editor)
+                            p.addArray (canvasTextProblems (wide.getNotePanel().canvas));
+                        for (const auto& x : p)
+                            wrong.addIfNotAlreadyThere (x + " (" + (mode == ViewMode::simple ? "Simple" : "Full") + (editor ? ", notes, " : ", ") + String (w) + "x" + String (h) + ")");
+                    }
+            holder.setLookAndFeel (nullptr);
+        }
+        setFontStretchForTesting (1.0f);
+        check ("letters 12 % wider: harmony tracks, keys and their notes have their place", wrong.isEmpty(), String (wrong.size()) + " wrong: " + wrong.joinIntoString ("; ").substring (0, 1200));
+    }
+    model.stopEditing();
+    model.state = sampleState();
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+}
+
 int main (int argc, char* argv[])
 {
     ScopedJuceInitialiser_GUI init;
-    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|input|play|simple|marks|letters|frame]"); return 1; }
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|input|play|simple|marks|letters|frame|harmony]"); return 1; }
     const String prefix (argv[1]);
     const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
     auto runs = [&part] (const char* name) { return part == "all" || part == name; };
@@ -9873,7 +10319,8 @@ int main (int argc, char* argv[])
             check ("take state " + key + ": the row says \"" + want + "\" and the share \"" + shareWant + "\"",
                    row.statusLabel.getText().contains (want)
                    && (shareWant.isEmpty() ? ! row.shareLabel.isVisible()
-                                           : row.shareLabel.isVisible() && row.shareLabel.getText() == shareWant),
+                                           : row.shareLabel.getText() == shareWant       // (shown where the whole status leaves room)
+                                             && (row.shareLabel.isVisible() || view.hintFor (const_cast<mouse::PushButton*> (&row.harmonyButton)).contains (shareWant))),
                    row.statusLabel.getText() + " | " + row.shareLabel.getText());
             // (this track's events and the two of the other one: how many of them, or the short form with the numbers)
             auto what = takeStateText (k.st);
@@ -10660,6 +11107,8 @@ int main (int argc, char* argv[])
         noteEditorLetterTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("frame"))
         frameTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("harmony"))
+        harmonyTests (prefix, frame, view, model, applySize, settle, check);
 
     check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "changes" ? -1 : part == "play" || part == "input" ? 100 : 1000),
            String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));

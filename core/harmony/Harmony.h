@@ -60,6 +60,10 @@ struct HarmonyNote
     double wanted = std::numeric_limits<double>::quiet_NaN();   // the pitch it is corrected to (the centre of what it follows)
     double margin = 0.0;                // how much more likely than the next semitone (nats)
     bool passing = false;               // too short or too unsteady to have a pitch of its own: it goes with the notes beside it
+
+    /** Worth a look: another semitone is nearly as likely. (Of 2,722 notes of real voices 1 in 8 is one of these, and 2 of 3 of
+        the wrong ones; of the others 1 in 40 is wrong.) */
+    bool isUnsure() const noexcept { return harmony && ! passing && margin < 3.0; }
 };
 
 /** The harmony of a take. */
@@ -130,6 +134,9 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
     note), after the octave slips of the pitch track are put right in v. NaN without a value. steady (optional): the share of it
     that lies within 'range' cents of the middle. */
 double middleOf (std::vector<double>& v, double range = 0.0, double* steady = nullptr);
+
+/** How far the semitones of a song with this tuning (KeyMap::tuningCents) lie from A = 440 Hz: nothing up to Config::tuningDead. */
+double tuningOfSong (double tuningCents, const Config& cfg = {}) noexcept;
 
 /** What the key search reads of a take's notes (stability: edit::noteStability of them; empty = 1). dt is added to the times. */
 void addKeyNotes (std::vector<KeyNote>& out, const std::vector<edit::Note>& notes, const std::vector<double>& stability, double dt = 0.0);

@@ -445,7 +445,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
     }
 
     // what is followed, and the interval in steps of the scale
-    const double songTuning = tuning > 0.0 ? std::max (0.0, tuning - cfg.tuningDead) : std::min (0.0, tuning + cfg.tuningDead);
+    const double songTuning = tuningOfSong (tuning, cfg);
     std::map<int, double> degrees;
     double compared = 0.0;
     for (const size_t i : mine)
@@ -502,6 +502,11 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
         }
     }
     return out;
+}
+
+double tuningOfSong (double tuningCents, const Config& cfg) noexcept
+{
+    return tuningCents > 0.0 ? std::max (0.0, tuningCents - cfg.tuningDead) : std::min (0.0, tuningCents + cfg.tuningDead);
 }
 
 void addKeyNotes (std::vector<KeyNote>& out, const std::vector<edit::Note>& notes, const std::vector<double>& stability, double dt)

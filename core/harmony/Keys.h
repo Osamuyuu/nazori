@@ -49,6 +49,9 @@ struct KeySpan
     }
 };
 
+/** KeySpan::margin below this: another scale would do nearly as well. */
+constexpr double kUnsureKey = 3.0;
+
 struct KeyMap
 {
     std::vector<KeySpan> spans;         // in order, without gaps; empty: nothing known

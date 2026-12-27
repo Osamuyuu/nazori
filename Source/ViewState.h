@@ -75,6 +75,26 @@ struct TrackView
     float levelDb = 0.0f;
     // how much of what its finished events sing lies an octave (or more) under / over the reference (NaN: not known)
     float octaveBelowShare = std::numeric_limits<float>::quiet_NaN(), octaveAboveShare = std::numeric_limits<float>::quiet_NaN();
+    // a target as a harmony voice (docs/harmony.md; mix.harmony: what it was set to): how long it sings a harmony / a double, the
+    // interval it sings most (steps of the scale: 2 = a third above, -5 = a sixth below; 0: none) and its share of the harmony, and
+    // the events of which only the pitch was corrected (the reference does not reach them or sings something else)
+    float harmonySeconds = 0.0f, doubleSeconds = 0.0f, harmonyShare = 0.0f;
+    int harmonySteps = 0, pitchOnlyRegions = 0;
+};
+
+/** A stretch of the song in one key, up to the next one (ViewState::songKeys). */
+struct SongKey
+{
+    double start = 0.0;                 // song time (seconds); the first one's: from the beginning on, whatever stands here
+    int scale = 0;                      // the major key's tonic (C = 0); a minor key has its relative major's
+    bool minor = false;
+    bool unsure = false;                // another key would do nearly as well
+
+    int tonic() const noexcept { return minor ? (scale + 9) % 12 : scale; }
+    bool operator== (const SongKey& o) const noexcept
+    {
+        return start == o.start && scale == o.scale && minor == o.minor && unsure == o.unsure;
+    }
 };
 
 //==============================================================================
@@ -295,6 +315,10 @@ struct EditNote
     // the cents it stays from the reference's pitch at full strength (isDoubtful)
     double autoWeight = 1.0, autoLeftCents = 0.0;
     double levelDb = 0.0;                   // F9: the recording's level of the note against the event's loudest (<= 0)
+    // a harmony's note (docs/harmony.md): the interval from the reference's note in steps of the scale (0: the same note), whether
+    // the reference rests there, and whether another semitone is nearly as likely
+    bool harmony = false, harmonyAlone = false, harmonyUnsure = false;
+    int harmonySteps = 0;
     // (F6, owner decision 2026-12-23) the attack speeds the composition can meet on this note (the renderer's slope
     // limit and the rigid transient: proto reports/edit.md 11.3), from the model like the free room: NaN = not known
     // (the editor asks EditorActions::attackRange for the notes its inspector shows, and assumes 0.5 - 2 meanwhile);
@@ -498,6 +522,9 @@ struct EditView
     // F5: the key / scale set for the note grid (none: none), and the model's answer to EditorActions::suggestScale
     // ("기준에서 찾기": from the reference's notes, proto ghost_key's ranking)
     EditScale scale;
+    // the song's keys in this view's output time, each from 'first' on (the first one's: from the beginning on), as this event
+    // sings them (transposed: with it); empty: not known. The grid's scale where none is set
+    std::vector<std::pair<double, EditScale>> songKeys;
     std::vector<KeySuggestion> suggestions; // the best first, at most three (empty: not asked, or none found)
     bool suggesting = false;                // asked, no answer yet
     // the track view (F8; the editor's merged view of every event of the track): each event's output span in this view, the
@@ -509,6 +536,15 @@ struct EditView
     uint64_t shownEvent = 0;
 
     bool editable() const noexcept { return mode == EditMode::editable; }
+    /** The song's key at an output time (none: not known). */
+    EditScale songKeyAt (double u) const
+    {
+        const EditScale* s = songKeys.empty() ? nullptr : &songKeys.front().second;
+        for (const auto& k : songKeys)
+            if (k.first <= u)
+                s = &k.second;
+        return s != nullptr ? *s : EditScale();
+    }
 };
 
 /** One note's part of an edit: values for the bits in 'set', the bits in 'reset' back to automatic (following). */
@@ -529,6 +565,12 @@ struct NoteChange
 };
 
 /** A note the automatic correction left as it was sung because the reference has little sound there, by enough to hear. */
+/** A harmony's note that may be meant to be another semitone, as long as its pitch is not set by hand. */
+inline bool isUnsure (const EditNote& n) noexcept
+{
+    return n.harmony && n.harmonyUnsure && (n.pinned & prop::centre) == 0 && ! n.muted;
+}
+
 inline bool isDoubtful (const EditNote& n) noexcept
 {
     return n.autoWeight < 0.9 && std::abs (n.autoLeftCents) >= 15.0 && (n.pinned & prop::centre) == 0
@@ -669,6 +711,9 @@ struct ViewState
     std::shared_ptr<const Curves> curves;   // of the selected track (nullptr: none yet)
     double curvesSongStart = std::numeric_limits<double>::quiet_NaN();     // song time of their time 0 (NaN: not known)
     bool canSeek = false;                   // the host takes a play position (EditorActions::setPlayPosition)
+    // the song's keys in order (empty: not known yet, or nothing is sung), and whether they were set by hand
+    std::vector<SongKey> songKeys;
+    bool songKeysByHand = false;
     // the note editor (DESIGN_edit 8): the selected event (nullptr: none selected -> the curve view as before)
     std::shared_ptr<const EditView> edit;
     int compareMode = 2;                // 0 원본 (= compare), 1 자동, 2 최종 (8.6)
@@ -719,6 +764,9 @@ public:
     virtual void setTrackRole (int trackIndex, Role role) = 0;   // Role::reference or Role::target
     /** A track's own share of the strengths, as a step of the history ('what', 'gesture': as changeParams). */
     virtual void setTrackMix (int /*trackIndex*/, const TrackMix&, const juce::String& /*what*/, int /*gesture*/) {}
+    /** The song's keys from now on ('what': the step's name in the history), and: found by the model again. */
+    virtual void setSongKeys (const std::vector<SongKey>&, const juce::String& /*what*/) {}
+    virtual void findSongKeys() {}
     virtual void setParams (const Params&) = 0;
     /** setParams as a step of Nazori's own history (undo): 'what' names it; the values of one drag of a knob (the same
         'gesture', not 0) are one step. */

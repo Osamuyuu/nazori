@@ -60,6 +60,8 @@ private:
     // P2 (DESIGN_edit 2.3)
     bool attackRange (int note, nazori::ui::EditNote&) override;
     void suggestScale() override;
+    void setSongKeys (const std::vector<nazori::ui::SongKey>&, const juce::String& what) override;
+    void findSongKeys() override;
     void setTrackView (bool) override;
     bool playPosition (double& songSeconds, bool& playing) override;
     bool setPlayPosition (double songSeconds) override;

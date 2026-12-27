@@ -527,6 +527,20 @@ juce::String toolHint (EditTool t)
     return {};
 }
 
+juce::String intervalText (int steps)
+{
+    if (steps == 0)
+        return ko (u8"같은 음");
+    const int n = std::abs (steps);
+    return (n == 7 ? ko (u8"한 옥타브") : n == 14 ? ko (u8"두 옥타브") : juce::String (n + 1) + ko (u8"도"))
+           + (steps > 0 ? ko (u8" 위") : ko (u8" 아래"));
+}
+
+juce::String harmonyText (const EditNote& n)
+{
+    return n.harmonyAlone ? ko (u8"화음 (기준이 쉬는 곳)") : ko (u8"화음: ") + (n.harmonySteps == 0 ? ko (u8"기준과 같은 음") : intervalText (n.harmonySteps));
+}
+
 juce::String keyName (int pc)
 {
     static const char* const names[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
@@ -850,6 +864,17 @@ const EditScale& NoteEditorView::gridScale() const noexcept
         return *previewScale;
     const auto* e = shownEdit();
     return e != nullptr ? e->scale : none;
+}
+
+bool NoteEditorView::followsSongKeys() const noexcept
+{
+    const auto* e = shownEdit();
+    return e != nullptr && ! e->songKeys.empty() && ! gridScale().isSet();
+}
+
+EditScale NoteEditorView::scaleAt (double u) const
+{
+    return followsSongKeys() ? shownEdit()->songKeyAt (u) : gridScale();
 }
 
 std::pair<double, double> NoteEditorView::attackReach (int note)
@@ -2089,7 +2114,7 @@ double NoteEditorView::snapCentre (const EditView& e, int note, double wanted, d
     if (freeMode || snap == SnapMode::free)
         return (double) juce::roundToInt (wanted);
     if (snap == SnapMode::scale)
-        return gridScale().nearest (wanted);            // the nearest note of the key / scale (a semitone without one)
+        return scaleAt (e.notes[(size_t) note]).nearest (wanted);   // the nearest note of the key / scale (a semitone without one)
     if (snap == SnapMode::semitoneRelative)
         return startCentre + 100.0 * (double) juce::roundToInt (delta / 100.0);
     if (snap == SnapMode::reference)
@@ -2153,7 +2178,7 @@ EditCommand NoteEditorView::pitchMacroCommand (const PitchMacro& m) const
         bool pitch = false;
         if (centrePct > 0.0)
         {
-            double target = m.target == PitchMacro::Target::semitone ? chromatic.nearest (n.centre) : scale.nearest (n.centre);
+            double target = m.target == PitchMacro::Target::semitone ? chromatic.nearest (n.centre) : scaleAt (n).nearest (n.centre);
             if (m.target == PitchMacro::Target::ghost)
             {
                 const int g = ghostFor (e, n.u0, n.u1);
@@ -3058,7 +3083,7 @@ void NoteEditorView::doubleClick (juce::Point<float> pos, juce::ModifierKeys mod
                 // 기준 음: onto the reference note; 스케일: its nearest note; otherwise the nearest semitone (the fine
                 // offset to 0)
                 const double tune = gridScale().isSet() ? gridScale().tuningCents : 0.0;
-                double target = snap == SnapMode::scale ? gridScale().nearest (n.centre)
+                double target = snap == SnapMode::scale ? scaleAt (n).nearest (n.centre)
                                                         : tune + 100.0 * (double) juce::roundToInt (((double) n.centre - tune) / 100.0);
                 if (snap == SnapMode::reference)
                 {
@@ -3825,6 +3850,9 @@ juce::String NoteEditorView::hoverHintAt (juce::Point<float> p) const
             if (isDoubtful (n))
                 return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
                        + ko (u8") — 이 구절에는 기준 트랙의 소리가 적어 음정을 그대로 두었습니다. 맞는 음이면 [기준에 맞추기]");
+            if (n.harmony)
+                return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre) + ko (u8") — ") + harmonyText (n)
+                       + (isUnsure (n) ? ko (u8". 이 음이 맞는지는 확실하지 않습니다. 듣고 틀리면 위아래로 끌어 옮기세요") : juce::String());
             return ko (u8"음 ") + pitchText (n.centre) + ko (u8" (녹음 ") + pitchText (n.originalCentre)
                    + ko (u8") — 진한 선: 보정된 음높이, 회색 선: 녹음 그대로, 빗금: 자음·숨 (음높이를 바꾸지 않음)");
         }
@@ -3835,8 +3863,12 @@ juce::String NoteEditorView::hoverHintAt (juce::Point<float> p) const
     const float h = juce::jmax (6.0f, laneH * 0.86f);
     for (const auto& gh : e->ghosts)
         if (u >= gh.u0 && u <= gh.u1 && std::abs (p.y - yForCents (gh.centre)) <= h * 0.5f + 2.0f)
-            return ko (u8"기준 음 ") + pitchText (gh.centre)
-                   + ko (u8" (파란 점선) — 기준 트랙이 부르는 음. 맞춤이 '기준 음'이면 끌 때 여기에 붙습니다");
+        {
+            const bool moved = std::any_of (e->notes.begin(), e->notes.end(), [&gh] (const EditNote& n) { return n.harmony && n.u0 < gh.u1 && n.u1 > gh.u0; });
+            return (moved ? ko (u8"화음 음 ") : ko (u8"기준 음 ")) + pitchText (gh.centre)
+                   + (moved ? ko (u8" (파란 점선) — 기준 트랙의 음을 화음 간격만큼 옮긴 음") : ko (u8" (파란 점선) — 기준 트랙이 부르는 음"))
+                   + ko (u8". 맞춤이 '기준 음'이면 끌 때 여기에 붙습니다");
+        }
     return {};
 }
 
@@ -4089,25 +4121,43 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
     {
         juce::Graphics::ScopedSaveState save (g);
         g.reduceClipRegion (plot.getSmallestIntegerContainer());
-        const auto& scale = gridScale();
+        // the scale: one all over, or the song's keys one after the other
+        struct Stretch { float x0, x1; EditScale scale; };
+        std::vector<Stretch> stretches;
+        if (followsSongKeys())
+        {
+            const auto& keys = e->songKeys;
+            for (size_t i = 0; i < keys.size(); ++i)
+            {
+                const float x0 = i == 0 ? plot.getX() : juce::jmax (plot.getX(), std::floor (xForTime (keys[i].first)));
+                const float x1 = i + 1 == keys.size() ? plot.getRight() : juce::jmin (plot.getRight(), std::floor (xForTime (keys[i + 1].first)));
+                if (x1 > x0)
+                    stretches.push_back ({ x0, x1, keys[i].second });
+            }
+        }
+        else
+            stretches.push_back ({ plot.getX(), plot.getRight(), gridScale() });
         for (int m = bottom; m <= top; ++m)
         {
             const float y0 = yForCents (100.0 * m + 50.0), y1 = yForCents (100.0 * m - 50.0);
-            const auto lane = juce::Rectangle<float> (plot.getX(), y0, plot.getWidth(), y1 - y0);
-            if (scale.isSet() ? ! scale.contains (m) : isBlackKey (m))
+            for (const auto& [x0, x1, scale] : stretches)
             {
-                // a scale set (F5): the notes off the scale shaded (darker than black keys: they are the ones to avoid)
-                g.setColour (p.grid.withAlpha (scale.isSet() ? (p.light ? 0.85f : 0.75f) : (p.light ? 0.55f : 0.45f)));
-                g.fillRect (lane);
-            }
-            if (scale.isSet())
-            {
-                if (scale.contains (m) && ((m - scale.key) % 12 + 12) % 12 == 0)
+                const auto lane = juce::Rectangle<float> (x0, y0, x1 - x0, y1 - y0);
+                if (scale.isSet() ? ! scale.contains (m) : isBlackKey (m))
                 {
-                    g.setColour (p.accent.withAlpha (0.10f));       // the tonic
+                    // a scale set (F5): the notes off the scale shaded (darker than black keys: they are the ones to avoid)
+                    g.setColour (p.grid.withAlpha (scale.isSet() ? (p.light ? 0.85f : 0.75f) : (p.light ? 0.55f : 0.45f)));
                     g.fillRect (lane);
                 }
-                ++(scale.contains (m) ? stats.scaleLanes : stats.offScaleLanes);
+                if (scale.isSet())
+                {
+                    if (scale.contains (m) && ((m - scale.key) % 12 + 12) % 12 == 0)
+                    {
+                        g.setColour (p.accent.withAlpha (0.10f));       // the tonic
+                        g.fillRect (lane);
+                    }
+                    ++(scale.contains (m) ? stats.scaleLanes : stats.offScaleLanes);
+                }
             }
             const bool octave = ((m % 12) + 12) % 12 == 0;
             g.setColour (octave ? p.panelLine : p.grid);
@@ -4147,6 +4197,7 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
             }
         }
     }
+    paintKeys (g, plot, e);
     if (! paintGutter)
         return;
     // note names in the gutter: every lane when there is room for the letters, else the C of each octave
@@ -4167,6 +4218,60 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
             continue;
         drawText (g, noteName (m), box, juce::Justification::centredRight, isC ? p.text : p.textDim, isC);
         lastBottom = box.getBottom();
+    }
+}
+
+void NoteEditorView::paintKeys (juce::Graphics& g, juce::Rectangle<float> plot, const EditView* e)
+{
+    // where the song goes into another key: a line, and the keys' names at the lanes' top (that of the first one in view at the left edge)
+    if (! followsSongKeys())
+        return;
+    const auto& p = pal();
+    const auto& keys = e->songKeys;
+    juce::Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (plot.getSmallestIntegerContainer());
+    const auto font = frameFont (kSmallEm, true);
+    const float h = (float) lineOf (kSmallEm);
+    for (size_t i = 0; i < keys.size(); ++i)
+    {
+        const float x0 = i == 0 ? plot.getX() - 1.0f : xForTime (keys[i].first);
+        const float x1 = i + 1 == keys.size() ? plot.getRight() : juce::jmin (plot.getRight(), xForTime (keys[i + 1].first));
+        if (x1 <= plot.getX() || x0 >= plot.getRight())
+            continue;
+        if (x0 >= plot.getX())
+        {
+            g.setColour (p.accent.withAlpha (0.9f));
+            g.drawVerticalLine (juce::roundToInt (std::floor (x0)), plot.getY(), plot.getBottom());
+            ++stats.keyLines;
+        }
+        const auto name = scaleName (keys[i].second);
+        const float w = textWidth (name, font) + 8.0f, x = juce::jmax (plot.getX(), x0) + 3.0f;
+        if (x + w > x1)
+            continue;                           // (no room for it: the header has the keys, too)
+        // at the top, or where a note lies there at the bottom
+        auto box = juce::Rectangle<float> (x, plot.getY() + 2.0f, w, h);
+        auto covered = [this, e, &box]
+        {
+            for (int k = juce::jmax (0, firstVisibleNote (*e, timeForX (box.getX())) - 1); k < (int) e->notes.size(); ++k)
+            {
+                const auto note = noteBox (k);
+                if (note.getX() > box.getRight())
+                    return false;
+                if (note.expanded (4.0f, 1.0f).intersects (box))
+                    return true;
+            }
+            return false;
+        };
+        if (covered())
+        {
+            box.setY (plot.getBottom() - 2.0f - h);
+            if (covered())
+                continue;
+        }
+        g.setColour (p.panel.withAlpha (0.85f));
+        g.fillRoundedRectangle (box, 3.0f);
+        drawText (g, name, box, juce::Justification::centred, p.text, true, kSmallEm);
+        ++stats.keyNames;
     }
 }
 
@@ -4364,6 +4469,18 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         // (as far as the next note: past it the rest is three dots; the inspector lists every value)
         const float maxX = i + 1 < (int) e.notes.size() ? juce::jmax (box.getRight(), noteBox (i + 1).getX() - 2.0f)
                                                          : box.getRight() + 24.0f;
+        if (isUnsure (n))
+        {
+            // a harmony's note that may be meant to be another: a question mark, until its pitch is set by hand
+            const auto r = juce::Rectangle<float> (bx, by - 3.0f, 11.0f, 15.0f);
+            g.setColour (p.panel.withAlpha (0.9f));
+            g.fillRoundedRectangle (r, 2.0f);
+            g.setColour (p.busy);
+            g.setFont (frameFont (kSmallEm, true));
+            g.drawText ("?", r, juce::Justification::centred, false);
+            bx += 13.0f;
+            ++stats.unsureMarks;
+        }
         for (const auto& b : badges)
         {
             if ((n.pinned & b.bits) == 0)
@@ -5197,7 +5314,28 @@ void NoteInspector::refreshValues()
     if (have && ! gated)
         for (int i : sel)
             doubtful += isDoubtful (e->notes[(size_t) i]) ? 1 : 0;
-    gatedNote.setVisible (have && (gated || doubtful > 0) && page == 0);
+    // ... and a harmony's notes: which one of the reference's, and whether that is certain
+    int voices = 0, unsure = 0;
+    if (have && ! gated && doubtful == 0)
+        for (int i : sel)
+        {
+            voices += e->notes[(size_t) i].harmony ? 1 : 0;
+            unsure += isUnsure (e->notes[(size_t) i]) ? 1 : 0;
+        }
+    gatedNote.setVisible (have && (gated || doubtful > 0 || voices > 0) && page == 0);
+    if (voices > 0)
+    {
+        const auto which = common ([] (const EditNote& n) { return n.harmony ? harmonyText (n) : juce::String(); });
+        gatedNote.setText (unsure > 1 ? ko (u8"화음: 확실하지 않은 음 ") + juce::String (unsure) + ko (u8"개")
+                           : unsure == 1 && sel.size() == 1 ? which + ko (u8" (확실하지 않음)")
+                           : unsure == 1 ? ko (u8"화음: 확실하지 않은 음 1개")
+                           : which == ko (u8"—") ? ko (u8"화음: 음마다 다름") : which,
+                           juce::dontSendNotification);
+        gatedNote.setColour (juce::Label::textColourId, unsure > 0 ? p.busy : p.text);
+        setHint (gatedNote, unsure > 0
+                                ? ko (u8"화음 — 이 음은 다른 음이었을 가능성도 있습니다 (? 표시). 듣고 틀리면 음을 위아래로 끌거나 ↑↓ 키로 옮기세요")
+                                : ko (u8"화음 — 기준 트랙의 음과 몇 도 차이인지입니다. 이 간격과 곡의 조에 맞는 음으로 보정합니다"));
+    }
     if (doubtful > 0)
     {
         gatedNote.setText (doubtful == 1 ? ko (u8"기준 소리 적음: 보정 안 함")
@@ -6299,6 +6437,9 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
         if (e->eventId == current)
         {
             v->scale = e->scale;
+            v->songKeys = e->songKeys;
+            for (auto& k : v->songKeys)
+                k.first += off;
             v->suggestions = e->suggestions;
             v->suggesting = e->suggesting;
             v->eventIndex = e->eventIndex;
@@ -6647,7 +6788,7 @@ void PitchMacroPanel::open()
     const bool hasSelection = ! canvas.getSelection().empty();
     scopeChoice.buttons[0]->setEnabled (hasSelection);
     scopeChoice.setSelected (hasSelection ? 0 : 1);
-    targetChoice.buttons[1]->setEnabled (canvas.gridScale().isSet());
+    targetChoice.buttons[1]->setEnabled (canvas.hasScale());
     const auto* e = canvas.shownEdit();
     targetChoice.buttons[2]->setEnabled (e != nullptr && ! e->ghosts.empty());
     if (! targetChoice.buttons[targetChoice.getSelected()]->isEnabled())
@@ -7040,8 +7181,13 @@ void ScaleChooser::refresh()
         suggestionButtons[i]->setToggleState (have && seen[(size_t) i].scale == current, juce::dontSendNotification);
     }
     updateVisibility();
-    typeButton.setButtonText (current.isSet() ? scaleTypeName (current.type) : ko (u8"없음"));
-    auto name = ko (u8"스케일 — ") + scaleName (current);
+    const auto* e = canvas.shownEdit();
+    const bool song = e != nullptr && ! e->songKeys.empty();        // (without a scale the notes go by the song's keys)
+    noneButton.setButtonText (song ? ko (u8"곡의 조대로") : ko (u8"스케일 없음"));
+    setHint (noneButton, song ? ko (u8"곡의 조대로 — 음계를 따로 정하지 않고 곡의 조를 따릅니다 (중간에 조가 바뀌면 음 칸도 그 자리에서 바뀜)")
+                              : ko (u8"스케일 없음 — 음 칸을 반음으로만 보여 주고, 맞춤 '스케일'은 반음처럼 됩니다"));
+    typeButton.setButtonText (current.isSet() ? scaleTypeName (current.type) : song ? ko (u8"곡의 조") : ko (u8"없음"));
+    auto name = ko (u8"스케일 — ") + (song && ! current.isSet() ? ko (u8"곡의 조대로") : scaleName (current));
     if (current.isSet() && std::abs (current.tuningCents) >= 0.5)
         name << " (" << centsText (current.tuningCents) << ")";       // the reference's tuning
     title.setText (name, juce::dontSendNotification);
@@ -7228,11 +7374,12 @@ namespace
         return i == (int) EditTool::gain ? feature::gain : i == (int) EditTool::formant ? feature::formant : 0u;
     }
 
-    /** The scale button's text: "스케일: A 장조" / "스케일: 없음" (not to be read as the 맞춤 choice 스케일 beside it). */
-    juce::String scaleButtonText (const EditScale& s)
+    /** The scale button's text: "스케일: A 장조" / "스케일: 곡의 조" / "스케일: 없음" (not to be read as the 맞춤 choice 스케일 beside it). */
+    juce::String scaleButtonText (const EditView* e)
     {
+        const auto s = e != nullptr ? e->scale : EditScale();
         if (! s.isSet())
-            return ko (u8"스케일: 없음");
+            return e != nullptr && ! e->songKeys.empty() ? ko (u8"스케일: 곡의 조") : ko (u8"스케일: 없음");
         if (s.type == EditScale::Type::custom)
             return ko (u8"스케일: ") + keyName (s.key) + " " + scaleTypeName (s.type);
         return ko (u8"스케일: ") + scaleName (s);
@@ -7325,7 +7472,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     bannerButton.setButtonText (ko (u8"목록"));
     snapMenuButton.setButtonText (ko (u8"반음"));
     toolMoreButton.setButtonText (ko (u8"더 보기"));
-    scaleButton.setButtonText (scaleButtonText ({}));
+    scaleButton.setButtonText (scaleButtonText (nullptr));
     macroButton.setButtonText (ko (u8"음정 맞춤"));
     snapChoice.buttons[(int) SnapMode::scale]->setVisible (false);  // with the scale feature only
 
@@ -7418,7 +7565,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     setHint (snapChoice, snapHint);
     setHint (snapMenuButton, snapHint);
     setHint (snapLabel, snapHint);
-    setHint (*snapChoice.buttons[(int) SnapMode::scale], ko (u8"스케일 — 고른 스케일의 가장 가까운 음에 맞춥니다 (스케일이 없으면 반음)"));
+    setHint (*snapChoice.buttons[(int) SnapMode::scale], ko (u8"스케일 — 고른 스케일, 고르지 않았으면 곡의 조에서 가장 가까운 음에 맞춥니다 (조를 모르면 반음)"));
     snapLabel.setInterceptsMouseClicks (true, false);
     setHint (prevButton, ko (u8"이전 이벤트 — 이 트랙의 앞 이벤트를 편집합니다"));
     setHint (nextButton, ko (u8"다음 이벤트 — 이 트랙의 다음 이벤트를 편집합니다"));
@@ -7748,7 +7895,7 @@ juce::PopupMenu NoteEditorPanel::createToolMenu() const
             m.addSeparator();
         const auto* e = canvas.getEditPtr().get();
         if (menuScale)
-            m.addItem (kMenuScale, scaleButtonText (e != nullptr ? e->scale : EditScale()) + ko (u8"…"), editable);
+            m.addItem (kMenuScale, scaleButtonText (e) + ko (u8"…"), editable);
         if (menuMacro)
             m.addItem (kMenuMacro, ko (u8"음정 맞춤…"), editable);
         if (menuTrack)
@@ -7806,7 +7953,7 @@ void NoteEditorPanel::refreshToolbar()
     snapChoice.setSelected ((int) canvas.getSnap());
     snapMenuButton.setButtonText (ko (kSnapNames[(int) canvas.getSnap()]));
     const auto* own = canvas.getEditPtr().get();
-    scaleButton.setButtonText (scaleButtonText (own != nullptr ? own->scale : EditScale()));
+    scaleButton.setButtonText (scaleButtonText (own));
     scaleButton.setEnabled (editable);
     scaleButton.setToggleState (scaleChooser.isVisible(), juce::dontSendNotification);
     macroButton.setEnabled (editable);

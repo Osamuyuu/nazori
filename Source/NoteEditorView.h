@@ -34,6 +34,10 @@ juce::String toolHint (EditTool);
 /** "C 장조", "A 화성 단조", "반음계", "사용자 지정 (5음)", "스케일 없음" (F5). */
 juce::String scaleName (const EditScale&);
 juce::String scaleTypeName (EditScale::Type);
+/** "3도 위", "6도 아래", "한 옥타브 위": an interval in steps of the scale (0: "같은 음"). */
+juce::String intervalText (int steps);
+/** "화음: 3도 위", "화음 (기준이 쉬는 곳)": what a harmony's note sings against the reference. */
+juce::String harmonyText (const EditNote&);
 /** "C", "C#" ... (a pitch class 0..11). */
 juce::String keyName (int pitchClass);
 /** "-6.0 dB", "0 dB", "+3.5 dB"; "150 %" for a speed (1.5). */
@@ -87,6 +91,12 @@ public:
     static juce::String featureRefusal();
     /** The key / scale of the grid: a scale being chosen (setPreviewScale), else the event's. */
     const EditScale& gridScale() const noexcept;
+    /** ... and where neither is set the song's key at this output time (EditView::songKeys). */
+    EditScale scaleAt (double u) const;
+    EditScale scaleAt (const EditNote& n) const { return scaleAt (0.5 * (n.u0 + n.u1)); }
+    /** No scale is set: the grid goes by the song's keys. */
+    bool followsSongKeys() const noexcept;
+    bool hasScale() const noexcept { return gridScale().isSet() || followsSongKeys(); }
     /** While the scale chooser is open: the grid shows this scale (nullptr: the event's again). */
     void setPreviewScale (const EditScale*);
     /** The 음정 맞춤 macro's command for the notes it covers now (F4): their new centre / drift pins. Kind::none when
@@ -269,6 +279,8 @@ public:
         // and off it (a scale set), event borders (the track view)
         int handles = 0, transitionMarks = 0, muted = 0, formantMarks = 0, scaleLanes = 0, offScaleLanes = 0, eventBorders = 0;
         int lockedTransitions = 0;      // marks drawn crossed: the speed cannot be changed there
+        int keyLines = 0, keyNames = 0; // the song's keys: borders between two, names written
+        int unsureMarks = 0;            // a harmony's notes that may be meant to be another
         std::vector<float> guides;      // where a time drag's limits are drawn (x)
         float minBlobHeight = 0.0f, maxBlobHeight = 0.0f;   // F9: the blobs' heights (loudness)
     };
@@ -412,6 +424,7 @@ private:
     void applyTimeDelta (double seconds);
     void applyKeys (const EditCommand& c, const EditView& e);
     void paintLanes (juce::Graphics&, juce::Rectangle<float> plot, const EditView*);
+    void paintKeys (juce::Graphics&, juce::Rectangle<float> plot, const EditView*);
     void paintCurves (juce::Graphics&, const EditView&);
     void paintNotes (juce::Graphics&, juce::Rectangle<float> plot, const EditView&);
     void paintStrip (juce::Graphics&, juce::Rectangle<float> strip, const EditView&);

@@ -416,6 +416,56 @@ juce::String octaveHint (const TrackView& t)
                           : what + ko (u8" — 기준과 다른 옥타브로 부른 소리로 보고, 부른 옥타브 그대로 보정했습니다");
 }
 
+juce::String harmonyFound (const TrackView& t)
+{
+    const float all = t.harmonySeconds + t.doubleSeconds;
+    if (! (all > 0.0f))
+        return {};
+    const float share = t.harmonySeconds / all;
+    if (share < 0.1f)
+        return ko (u8"더블");
+    const auto what = t.harmonySteps != 0 ? intervalText (t.harmonySteps) : ko (u8"화음");
+    return share < 0.75f ? ko (u8"일부 ") + what : what;
+}
+
+juce::String harmonyButtonText (const TrackView& t)
+{
+    if (t.mix.harmony == harmony::Mode::off)
+        return ko (u8"더블");
+    const auto found = t.state == TrackState::done ? harmonyFound (t) : juce::String();
+    const bool set = t.mix.harmony == harmony::Mode::on;
+    if (found.isEmpty() || (set && found == ko (u8"더블")))
+        return set ? ko (u8"화음") : ko (u8"자동");
+    return (set ? ko (u8"화음: ") : ko (u8"자동: ")) + found;
+}
+
+juce::String harmonyHint (const TrackView& t)
+{
+    if (t.mix.harmony == harmony::Mode::off)
+        return ko (u8"더블 — 이 트랙을 기준과 같은 음으로 맞춥니다. 화음을 부른 트랙이면 눌러서 자동이나 화음을 고르세요");
+    const auto found = harmonyFound (t);
+    juce::String s = t.mix.harmony == harmony::Mode::on ? ko (u8"화음 — 이 트랙을 기준과 어울리는 화음으로 맞춥니다")
+                                                        : ko (u8"자동 — 기준과 몇 도 차이로 부르는지 계산해, 더블은 기준 음에, 화음은 화음 음에 맞춥니다");
+    if (t.state == TrackState::done && t.harmonySteps != 0 && t.harmonySeconds > 0.0f && found.isNotEmpty())
+        s << ko (u8". 가장 많이 부른 간격은 ") << intervalText (t.harmonySteps) << " (" << juce::roundToInt (100.0f * t.harmonyShare) << " %)";
+    if (t.state == TrackState::done && t.pitchOnlyRegions > 0)
+        s << ko (u8". 기준이 없는 이벤트 ") << t.pitchOnlyRegions << ko (u8"개는 음정만 맞췄습니다");
+    else if (t.state == TrackState::done && std::isfinite (t.matchedShare))
+        s << ". " << shareText (t.matchedShare);
+    return s + ko (u8". 누르면 바꿀 수 있습니다");
+}
+
+juce::String songKeyName (const SongKey& k)
+{
+    return keyName (k.tonic()) + (k.minor ? ko (u8" 단조") : ko (u8" 장조")) + (k.unsure ? "?" : "");
+}
+
+juce::String songTime (double seconds)
+{
+    const int s = (int) std::floor (std::abs (seconds) + 0.05);
+    return (seconds < -0.5 ? "-" : "") + juce::String (s / 60) + ":" + juce::String (s % 60).paddedLeft ('0', 2);
+}
+
 juce::String shareText (float share)
 {
     if (! std::isfinite (share))
@@ -1006,6 +1056,14 @@ TrackRow::TrackRow()
     styleLabel (shareLabel, kTextEm, false, juce::Justification::centredRight);
     setTextEm (refButton, kTextEm);
     setTextEm (targetButton, kTextEm);
+    setTextEm (harmonyButton, kTextEm);
+    addChildComponent (harmonyButton);                     // a target's
+    harmonyButton.onClick = [this]
+    {
+        juce::Component::SafePointer<TrackRow> safe (this);
+        createHarmonyMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&harmonyButton),
+                                           [safe] (int r) { if (safe != nullptr) safe->harmonyMenuChosen (r); });
+    };
     nameLabel.getProperties().set ("userText", true);      // the host's track name: may be cut off with "..."
     for (auto* c : std::initializer_list<juce::Component*> { &refButton, &targetButton, &nameLabel, &statusLabel })
         addAndMakeVisible (c);
@@ -1041,9 +1099,10 @@ TrackRow::TrackRow()
     allMix.setDoubleClickReturnValue (false, 1.0);         // (its value is the largest of the three)
     allMix.onReset = [this]
     {
-        const auto epoch = view.mix.epoch;
+        const auto was = view.mix;
         view.mix = TrackMix();
-        view.mix.epoch = epoch;
+        view.mix.epoch = was.epoch;
+        view.mix.harmony = was.harmony;
         if (onMix)
             onMix (view.mix, ko (u8"트랙 믹스"), nextGesture());
         showMix();
@@ -1075,6 +1134,32 @@ void TrackRow::showMix()
     setHint (levelMix, ko (u8"레벨 믹스 — 이 트랙에만 적용: 100 % = 레벨 맞춤 그대로, 0 % = 원래 크기 (더블클릭 = 100 %)") + by);
 }
 
+juce::PopupMenu TrackRow::createHarmonyMenu() const
+{
+    juce::PopupMenu m;
+    m.setLookAndFeel (&getLookAndFeel());
+    const auto mode = view.mix.harmony;
+    const auto found = mode == harmony::Mode::automatic && view.state == TrackState::done ? harmonyFound (view) : juce::String();
+    m.addItem (kHarmonyAuto, ko (u8"자동 — 기준과 비교해서 정하기") + (found.isNotEmpty() ? " (" + found + ")" : juce::String()), true,
+               mode == harmony::Mode::automatic);
+    m.addItem (kHarmonyDouble, ko (u8"더블 — 기준과 같은 음에 맞추기"), true, mode == harmony::Mode::off);
+    m.addItem (kHarmonyVoice, ko (u8"화음 — 기준과 어울리는 음에 맞추기"), true, mode == harmony::Mode::on);
+    return m;
+}
+
+void TrackRow::harmonyMenuChosen (int r)
+{
+    if (r < kHarmonyAuto || r > kHarmonyVoice || ! hasMix())
+        return;
+    const auto wanted = r == kHarmonyDouble ? harmony::Mode::off : r == kHarmonyVoice ? harmony::Mode::on : harmony::Mode::automatic;
+    if (wanted == view.mix.harmony)
+        return;
+    view.mix.harmony = wanted;
+    if (onMix)
+        onMix (view.mix, ko (u8"더블·화음 선택"), nextGesture());
+    update (view, selected);
+}
+
 juce::String TrackRow::selectHint() { return ko (u8"트랙을 누르면 오른쪽에 그 트랙의 음정·박자 곡선이 나옵니다"); }
 
 juce::String narrowStateText (const TrackView& t)
@@ -1104,6 +1189,8 @@ juce::String narrowStateText (const TrackView& t)
                 return ko (u8"완료 · 편집 ") + juce::String (t.editedNotes);
             if (const auto octave = octaveText (t, true); octave.isNotEmpty())
                 return octave.startsWith (ko (u8"일부")) ? ko (u8"옥타브 차이") : octave;     // (the row is too narrow for the rest)
+            if (t.harmonySteps != 0 && t.mix.harmony != harmony::Mode::off && t.harmonySeconds >= t.doubleSeconds)
+                return ko (u8"완료 · ") + intervalText (t.harmonySteps);
             return ko (u8"완료");
         case TrackState::noReference:
             if (t.manualOnly)
@@ -1146,6 +1233,9 @@ void TrackRow::update (const TrackView& v, bool sel)
     const bool showShare = ! narrow && v.role == Role::target && v.state == TrackState::done && std::isfinite (v.matchedShare);
     shareLabel.setText (showShare ? shareText (v.matchedShare) : juce::String(), juce::dontSendNotification);
     shareLabel.setVisible (showShare);
+    harmonyButton.setVisible (! narrow && v.role == Role::target);
+    harmonyButton.setButtonText (harmonyButtonText (view));
+    setHint (harmonyButton, harmonyHint (view));
     refButton.setToggleState (v.role == Role::reference, juce::dontSendNotification);
     targetButton.setToggleState (v.role == Role::target, juce::dontSendNotification);
     const auto& p = pal();
@@ -1223,20 +1313,43 @@ void TrackRow::resized()
     }
     const int barW = juce::jmax (10, (w - 15 - 8 - 2 * 6) / 3);
     for (int i = 0; i < 3; ++i)
-        (i == 0 ? pitchMix : i == 1 ? timingMix : levelMix).setBounds (15 + i * (barW + 6), 51, barW, 20);
+        (i == 0 ? pitchMix : i == 1 ? timingMix : levelMix).setBounds (15 + i * (barW + 6), 55, barW, 20);
     const int targetW = 92, refW = 58, gap = 6;
     targetButton.setBounds (w - 8 - targetW, 6, targetW, 26);
     refButton.setBounds (targetButton.getX() - gap - refW, 6, refW, 26);
     nameLabel.setBounds (16, 6, juce::jmax (10, refButton.getX() - 8 - 16), 24);
-    // the status line; the share at its right end; the shorter status text when the full one does not fit
+    // the status line; at its right end the harmony button and before it the share, where they leave room: the button for an error's
+    // whole text, the share for the short status, or for the whole one where that tells of a problem (the button's hint has the share)
     const auto font = frameFont (kTextEm);
-    const int shareW = shareLabel.isVisible() ? (int) std::ceil (textWidth (shareLabel.getText(), font)) + 4 : 0;
-    if (shareW > 0)
-        shareLabel.setBounds (w - 8 - shareW, 32, shareW, 18);
-    const int statusW = juce::jmax (10, w - 16 - 8 - (shareW > 0 ? shareW + 8 : 0));
-    statusLabel.setBounds (16, 32, statusW, 18);
-    statusLabel.setText (textWidth (fullStatus, font) <= (float) statusW ? fullStatus : shortStatus,
-                         juce::dontSendNotification);
+    const int lineY = hasMix() ? 34 : 32;
+    const int fullW = (int) std::ceil (textWidth (fullStatus, font)), shortW = (int) std::ceil (textWidth (shortStatus, font));
+    int right = w - 8;
+    if (hasMix())
+    {
+        const int buttonW = (int) std::ceil (textWidth (harmonyButton.getButtonText(), buttonFont (harmonyButton))) + 16;
+        const bool room = right - buttonW - 8 - 16 >= (isErrorState (view.state) ? fullW : shortW);
+        harmonyButton.setVisible (room);
+        if (room)
+        {
+            harmonyButton.setBounds (right - buttonW, 33, buttonW, 20);
+            right = harmonyButton.getX() - 8;
+        }
+    }
+    if (shareLabel.getText().isNotEmpty())
+    {
+        const int shareW = (int) std::ceil (textWidth (shareLabel.getText(), font)) + 4;
+        const bool whole = view.gatedRegions > 0 && right - 16 >= fullW;
+        const bool room = right - shareW - 8 - 16 >= (whole ? fullW : shortW);
+        shareLabel.setVisible (room);
+        if (room)
+        {
+            shareLabel.setBounds (right - shareW, lineY, shareW, 18);
+            right = shareLabel.getX() - 8;
+        }
+    }
+    const int statusW = juce::jmax (10, right - 16);
+    statusLabel.setBounds (16, lineY, statusW, 18);
+    statusLabel.setText (fullW <= statusW ? fullStatus : shortStatus, juce::dontSendNotification);
 }
 
 void TrackRow::mouseDown (const juce::MouseEvent& e)
@@ -1487,6 +1600,14 @@ void CurveView::seekTo (float px, bool play)
 
 void CurveView::resized() { playhead.setBounds (getLocalBounds().reduced (10)); }
 
+void CurveView::setKeys (const std::vector<SongKey>& k)
+{
+    if (k == keys)
+        return;
+    keys = k;
+    repaint();
+}
+
 void CurveView::setData (std::shared_ptr<const Curves> c, const juce::String& empty, double maxShift, double start)
 {
     const bool moved = start != songStart && ! (std::isnan (start) && std::isnan (songStart));
@@ -1568,6 +1689,38 @@ void CurveView::paint (juce::Graphics& g)
     const double t0 = cv.start, t1 = cv.start + (double) juce::jmax<size_t> (1, n - 1) * cv.step;
     const int columns = juce::jmax (1, (int) plot.getWidth());
     auto xOf = [&] (double t) { return (float) ((t - t0) / (t1 - t0)); };
+
+    // the song's keys: a line where one begins, and its name (under the curves)
+    lastKeyLines = lastKeyNames = 0;
+    if (! keys.empty() && std::isfinite (songStart))
+    {
+        const auto font = frameFont (kSmallEm, true);
+        float free = plot.getX();                                       // up to where a name stands
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            const double from = i == 0 ? -1.0e9 : keys[i].start - songStart;
+            const double to = i + 1 < keys.size() ? keys[i + 1].start - songStart : 1.0e9;
+            if (to <= t0 || from >= t1)
+                continue;
+            float x = plot.getX();
+            if (from > t0)
+            {
+                x += xOf (from) * plot.getWidth();
+                g.setColour (p.accent.withAlpha (0.8f));
+                g.drawVerticalLine (juce::roundToInt (x), plot.getY(), plot.getBottom());
+                ++lastKeyLines;
+            }
+            const auto text = songKeyName (keys[i]);
+            const float w = textWidth (text, font) + 6.0f;
+            if (x + 6.0f < free || x + 6.0f + w > plot.getRight())
+                continue;                                               // (no room: the header has them all)
+            g.setColour (p.text);
+            g.setFont (font);
+            g.drawText (text, juce::Rectangle<float> (x + 6.0f, plot.getY() + 1.0f, w, 18.0f), juce::Justification::centredLeft, false);
+            free = x + 6.0f + w + 4.0f;
+            ++lastKeyNames;
+        }
+    }
 
     // min / max per pixel column (at most one vertical stroke per column and curve), broken at unvoiced gaps that
     // span at least one whole column (a gap inside one column is narrower than a pixel)
@@ -1947,13 +2100,13 @@ MainView::MainView (EditorActions& a)
     editCaption.setText (ko (u8"음을 하나씩 손으로 고치기"), juce::dontSendNotification);
     for (auto* l : { &linkCaption, &editCaption })
         styleLabel (*l, kHintEm, false, juce::Justification::centred);
-    for (auto* c : std::initializer_list<juce::Component*> { &editButton, &listenButton, &linkCaption, &editCaption })
+    for (auto* c : std::initializer_list<juce::Component*> { &editButton, &listenButton, &keyButton, &linkCaption, &editCaption })
         addChildComponent (c);
 
     styleLabel (hintLabel, kHintEm);
     styleLabel (versionLabel, kSmallEm, false, juce::Justification::centredRight);
     versionLabel.setText (juce::String (JucePlugin_Name) + " " + JucePlugin_VersionString, juce::dontSendNotification);
-    for (auto* b : { &compareButton, &linkButton, &protectButton, &rowToggle, &editButton, &openEditorButton, &listenButton })
+    for (auto* b : { &compareButton, &linkButton, &protectButton, &rowToggle, &editButton, &openEditorButton, &listenButton, &keyButton })
         setTextEm (*b, kControlEm);
     for (auto* c : { &compareChoice, &octaveChoice, &matchChoice, &flexChoice })
         c->setChoiceEm (kControlEm);
@@ -2027,6 +2180,12 @@ MainView::MainView (EditorActions& a)
         actions.setTrackMix (i, m, what, step);
         takeKeys();
     };
+    keyButton.onClick = [this]
+    {
+        juce::Component::SafePointer<MainView> safe (this);
+        createKeyMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&keyButton),
+                                       [safe] (int r) { if (safe != nullptr) safe->keyMenuChosen (r); });
+    };
     gearButton.onClick = [this]
     {
         juce::Component::SafePointer<MainView> safe (this);
@@ -2053,7 +2212,7 @@ MainView::MainView (EditorActions& a)
     setHint (flexChoice, ko (u8"늘이기 범위 — 모음을 늘이고 줄일 수 있는 폭 (좁게 0.8~1.25배 / 보통 0.67~1.5배 / 넓게 0.5~2배)"));
     setHint (protectButton, ko (u8"자음·숨 보호 — 켜면 자음, 짧은 숨, 소리 시작 30 ms는 늘이지 않고 옮기기만 합니다 (긴 숨은 가운데만 늘어남)"));
     setHint (rowToggle, ko (u8"창이 낮을 때: 기본 설정과 고급 설정을 번갈아 보여 줍니다"));
-    setHint (legendRef, ko (u8"기준 — 기준 트랙의 음정"));
+    setHint (legendRef, ko (u8"기준 — 기준 트랙의 음정 (화음을 부른 곳에서는 화음 간격만큼 옮긴 음정)"));
     setHint (legendTarget, ko (u8"원래 — 고른 트랙을 녹음한 그대로의 음정"));
     setHint (legendCorrected, ko (u8"보정 — 고른 트랙을 보정한 뒤의 음정 (원래와 다른 곳만 그립니다)"));
     setHint (mainTitle, ko (u8"기본 — 기준에 얼마나 맞출지, 옥타브와 조옮김"));
@@ -2154,6 +2313,7 @@ void MainView::setState (const ViewState& s)
     else
         empty = ko (u8"아직 분석 결과가 없습니다 (작업이 끝나면 그려집니다).");
     curveView.setData (s.curves, empty, s.params.maxShiftMs, s.curvesSongStart);
+    curveView.setKeys (s.songKeys);
     refreshControls();
     notePanel->setState (s);
     refreshEditorHeader();
@@ -2164,6 +2324,7 @@ void MainView::setState (const ViewState& s)
         || openEditorButton.isVisible() != (! simple && ! showsNoteEditor() && s.edit != nullptr) || listenButton.isVisible() != (simple && listensToOther()))
         resized();
     refreshStatus();
+    refreshKeyButton();
 }
 
 bool MainView::showsNoteEditor() const noexcept { return state.edit != nullptr && editorOpen; }
@@ -2237,6 +2398,146 @@ void MainView::refreshPlayButton()
         return;
     setHint (playButton, text);
     playButton.repaint();
+}
+
+juce::String MainView::songKeysText (float room) const
+{
+    const auto& keys = state.songKeys;
+    if (keys.empty())
+        return {};
+    const auto font = buttonFont (keyButton);
+    const auto head = state.songKeysByHand ? ko (u8"조(직접 정함): ") : ko (u8"조: ");
+    auto upTo = [&] (size_t n)
+    {
+        juce::String s = head + songKeyName (keys[0]);
+        for (size_t i = 1; i < n; ++i)
+            s << ko (u8" → ") << songTime (keys[i].start) << " " << songKeyName (keys[i]);
+        if (n < keys.size())
+            s << ko (u8" … ") << (int) keys.size() - 1 << ko (u8"번 바뀜");
+        return s;
+    };
+    for (size_t n = keys.size(); n > 1; --n)
+        if (const auto s = upTo (n); textWidth (s, font) <= room)
+            return s;
+    return upTo (1);
+}
+
+void MainView::refreshKeyButton()
+{
+    const bool shows = ! state.songKeys.empty() && ! state.engineIsStub && ! keyArea.isEmpty();
+    keyButton.setVisible (shows);
+    subtitleLabel.setVisible (! shows && ! listenButton.isVisible());
+    if (! shows)
+        return;
+    const auto text = songKeysText ((float) keyArea.getWidth() - 22.0f);
+    keyButton.setButtonText (text);
+    keyButton.setBounds (keyArea.withWidth (juce::jmin (keyArea.getWidth(), (int) std::ceil (textWidth (text, buttonFont (keyButton))) + 22)));
+    juce::String all;
+    for (size_t i = 1; i < state.songKeys.size() && i <= 6; ++i)
+        all << (i > 1 ? ", " : "") << songTime (state.songKeys[i].start) << " " << songKeyName (state.songKeys[i]);
+    if (state.songKeys.size() > 7)
+        all << ko (u8" …");
+    setHint (keyButton, (state.songKeysByHand ? ko (u8"곡의 조 — 직접 정한 조") : ko (u8"곡의 조 — 트랙들이 부른 음으로 찾은 조"))
+                            + (all.isEmpty() ? ko (u8"이고, 중간에 바뀌지 않습니다") : ko (u8"이고, 바뀌는 곳은 ") + all + ko (u8"입니다"))
+                            + ko (u8". 화음 트랙은 이 조에 맞춰 보정합니다. 누르면 고칠 수 있습니다"));
+}
+
+namespace
+{
+    /** 12 major and 12 minor keys beside each other. */
+    juce::PopupMenu keyChoices (juce::LookAndFeel& look, int base, const SongKey* now)
+    {
+        juce::PopupMenu m;
+        m.setLookAndFeel (&look);
+        for (int c = 0; c < 24; ++c)
+        {
+            if (c == 12)
+                m.addColumnBreak();
+            const bool minor = c >= 12;
+            const int tonic = c % 12;
+            m.addItem (base + c, keyName (tonic) + (minor ? ko (u8" 단조") : ko (u8" 장조")), true,
+                       now != nullptr && now->minor == minor && now->tonic() == tonic);
+        }
+        return m;
+    }
+    SongKey keyOfChoice (int c, double start)
+    {
+        SongKey k;
+        k.start = start;
+        k.minor = c >= 12;
+        k.scale = k.minor ? (c - 12 + 3) % 12 : c;      // (its relative major)
+        return k;
+    }
+}
+
+juce::PopupMenu MainView::createKeyMenu() const
+{
+    auto& look = getLookAndFeel();
+    juce::PopupMenu m;
+    m.setLookAndFeel (&look);
+    keyMenuKeys = state.songKeys;
+    m.addSectionHeader (state.songKeysByHand ? ko (u8"곡의 조 (직접 정함)") : ko (u8"곡의 조 (자동으로 찾음)"));
+    for (int i = 0; i < (int) keyMenuKeys.size() && i < 60; ++i)
+    {
+        const auto& k = keyMenuKeys[(size_t) i];
+        const int base = kKeyBase + i * kKeyStride;
+        auto choices = keyChoices (look, base, &k);
+        if (i > 0)
+        {
+            juce::PopupMenu one;
+            one.setLookAndFeel (&look);
+            one.addItem (base + kKeyRemove, ko (u8"여기서 바꾸지 않기 (앞의 조가 이어짐)"));
+            one.addSeparator();
+            one.addSubMenu (ko (u8"다른 조로"), choices);
+            choices = std::move (one);
+        }
+        m.addSubMenu ((i == 0 ? ko (u8"처음부터: ") : songTime (k.start) + ko (u8"부터: ")) + songKeyName (k), choices);
+    }
+    bool playing = false;
+    keyMenuTime = 0.0;
+    if (double at = 0.0; actions.playPosition (at, playing) && std::isfinite (at) && at > 0.0)
+    {
+        keyMenuTime = std::round (at * 100.0) / 100.0;
+        m.addSeparator();
+        m.addSubMenu (ko (u8"재생 위치(") + songTime (keyMenuTime) + ko (u8")부터 다른 조로"), keyChoices (look, kKeyHere, nullptr));
+    }
+    m.addSeparator();
+    m.addItem (kKeyFind, ko (u8"자동으로 다시 찾기"), state.songKeysByHand, false);
+    return m;
+}
+
+void MainView::keyMenuChosen (int r)
+{
+    auto keys = keyMenuKeys;
+    if (r == kKeyFind)
+        actions.findSongKeys();
+    else if (r >= kKeyHere && r < kKeyHere + 24 && keyMenuTime > 0.0 && ! keys.empty())
+    {
+        size_t i = 0;                                   // from there to the next change
+        while (i + 1 < keys.size() && keys[i + 1].start <= keyMenuTime + 0.05)
+            ++i;
+        const auto k = keyOfChoice (r - kKeyHere, keyMenuTime);
+        if (i > 0 && std::abs (keys[i].start - keyMenuTime) <= 0.05)
+            keys[i] = k;
+        else
+            keys.insert (keys.begin() + (std::ptrdiff_t) i + 1, k);
+        actions.setSongKeys (keys, ko (u8"조 바뀌는 곳 넣기"));
+    }
+    else if (r >= kKeyBase)
+    {
+        const auto i = (size_t) ((r - kKeyBase) / kKeyStride);
+        const int c = (r - kKeyBase) % kKeyStride;
+        if (i >= keys.size() || c > kKeyRemove || (c == kKeyRemove && i == 0))
+            return;
+        if (c == kKeyRemove)
+            keys.erase (keys.begin() + (std::ptrdiff_t) i);
+        else
+            keys[i] = keyOfChoice (c, keys[i].start);
+        actions.setSongKeys (keys, c == kKeyRemove ? ko (u8"조 바뀌는 곳 지우기") : ko (u8"곡의 조"));
+    }
+    else
+        return;
+    takeKeys();
 }
 
 void MainView::refreshControls()
@@ -2575,6 +2876,7 @@ void MainView::resized()
     const int textX = headerRight - 12 - 136 < 280 ? 108 : 136, textW = headerRight - 12 - textX;
     titleLabel.setBounds (16, buttonsY - 1, textX - 24, 36);
     subtitleLabel.setBounds (textX, compact ? 3 : 8, textW, kSmallLine);
+    keyArea = { textX - 6, compact ? 1 : 5, textW + 6, compact ? 22 : 24 };     // (its letters begin where the status' do)
     statusLabel.setBounds (textX, compact ? 24 : 31, textW, kSmallLine);
     // the Simple view: what is heard, if it is not the result, stands lit in the header, and a click ends it
     const bool other = simple && listensToOther();
@@ -2589,6 +2891,9 @@ void MainView::resized()
             text = what;
         listenButton.setButtonText (text);
         listenButton.setBounds (textX, compact ? 1 : 5, juce::jmin (textW, (int) std::ceil (textWidth (text, font)) + 24), compact ? 22 : 24);
+        keyArea.setLeft (listenButton.getRight() + 8);
+        if (keyArea.getWidth() < 160)
+            keyArea = {};
         setHint (listenButton, what + ko (u8" — 지금 나는 소리는 보정된 결과가 아닙니다. 누르면 보정된 소리로 돌아갑니다"));
     }
 
@@ -2644,6 +2949,7 @@ void MainView::resized()
     historyKeys.setBounds (0, H - 1, 1, 1);      // (last in the order the focus goes: the note view comes first)
     refreshSwitch();        // the list in its hint and the status text's form depend on the room
     refreshStatus();
+    refreshKeyButton();
 }
 
 /** One row: the three strengths, large, 연동 between the first two (and tied to them), 음 편집 at the right. */
@@ -2922,6 +3228,7 @@ std::vector<std::pair<juce::String, juce::Component*>> MainView::layoutParts()
     std::vector<std::pair<juce::String, juce::Component*>> v {
         { "title", &titleLabel }, { "subtitle", &subtitleLabel }, { "status", &statusLabel },
         { "compare", &compareButton }, { "view switch", &viewSwitch }, { "gear", &gearButton }, { "listen mark", &listenButton },
+        { "song keys", &keyButton },
         { "link caption", &linkCaption }, { "note edit button", &editButton }, { "note edit caption", &editCaption }, { "track list", &trackList }, { "curve view", &curveView },
         { "legend reference", &legendRef }, { "legend target", &legendTarget }, { "legend corrected", &legendCorrected },
         { "row title main", &mainTitle }, { "row title advanced", &advancedTitle },

@@ -158,10 +158,10 @@ class TrackRow : public juce::Component
 public:
     TrackRow();
     void update (const TrackView&, bool selected);
-    /** 58, and more with the track's mix (a target). */
+    /** 58, and more with the harmony button and the track's mix (a target). */
     int idealHeight() const noexcept { return ! hasMix() ? kRowHeight : narrow ? kNarrowMixRowHeight : kMixRowHeight; }
     bool hasMix() const noexcept { return view.role == Role::target; }
-    static constexpr int kRowHeight = 58, kMixRowHeight = 80, kNarrowMixRowHeight = 76;
+    static constexpr int kRowHeight = 58, kMixRowHeight = 84, kNarrowMixRowHeight = 76;
     static constexpr float kNameEm = 14.0f, kTextEm = 13.0f;
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -169,7 +169,12 @@ public:
 
     mouse::PushButton refButton, targetButton;
     juce::Label nameLabel, statusLabel;
-    juce::Label shareLabel;             // "일치도 94%": the engine's weighted matched share (targets with one)
+    juce::Label shareLabel;             // "일치도 94%": the engine's weighted matched share (targets with one), where there is room
+    /** A target: what it sings against the reference ("자동: 3도 위", "더블", "화음: 6도 아래"), and a menu to say it. */
+    mouse::PushButton harmonyButton;
+    juce::PopupMenu createHarmonyMenu() const;
+    void harmonyMenuChosen (int);
+    static constexpr int kHarmonyAuto = 1, kHarmonyDouble = 2, kHarmonyVoice = 3;
     /** The track's own share of 음정 강도, 박자 강도 and 레벨 맞춤; in a narrow row one bar for the three (a drag keeps their
         proportions). */
     ShareBar pitchMix, timingMix, levelMix, allMix;
@@ -310,12 +315,16 @@ public:
     bool lastCorrectedDrawn = false;
     int lastCorrectedPoints = 0;
     juce::String emptyText;
+    /** The song's keys: a line where one begins, its name beside it (at the left edge: the one the curves begin in). */
+    void setKeys (const std::vector<SongKey>&);
+    int lastKeyLines = 0, lastKeyNames = 0;     // drawn in the last paint (tests)
 
 private:
     EditorActions& actions;
     std::shared_ptr<const Curves> source, curves;       // as given, and without the strays (hideStrays): what is drawn
     double maxShiftMs = 250.0, songStart = std::numeric_limits<double>::quiet_NaN();
     bool canSeek = false;
+    std::vector<SongKey> keys;
 };
 
 //==============================================================================
@@ -414,6 +423,16 @@ public:
     /** Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, and the keys that take every edit back; false: not one of them. */
     bool historyKey (const juce::KeyPress&);
     mouse::PushButton openEditorButton; // the curve view's layout with an event to edit: back to the note editor
+    /** "조: G 장조 → 1:32 A 장조": the keys of the song, in the subtitle's place once they are known; a click opens a menu that
+        changes them, adds one at the play position, or has them found again. */
+    mouse::PushButton keyButton;
+    juce::PopupMenu createKeyMenu() const;
+    void keyMenuChosen (int);
+    /** The button's text in 'room' px: every key, else as many as fit and how often it changes. */
+    juce::String songKeysText (float room) const;
+    /** The menu's ids: section 'i' becomes the key 'choice' (0 .. 11: major, 12 .. 23: minor, by the tonic), or goes with the one
+        before it (kKeyRemove); from the play position on a new one; found again. */
+    static constexpr int kKeyBase = 1000, kKeyStride = 32, kKeyRemove = 24, kKeyHere = 900, kKeyFind = 899;
     NoteEditorPanel& getNotePanel() noexcept { return *notePanel; }
     bool showsNoteEditor() const noexcept;
     void setNoteEditorOpen (bool);
@@ -451,6 +470,7 @@ private:
     void refreshStatus();
     void refreshEditorHeader();
     void refreshPlayButton();
+    void refreshKeyButton();
     /** Something was changed here: the keyboard comes to the window if it is elsewhere (HistoryKeys). */
     void takeKeys();
     /** level 0: everything; 1: the gated state in its short form; 2: also the reference's name shortened; 3: also
@@ -473,6 +493,9 @@ private:
     bool listOver = false;              // the wide list lies over the note editor (no room beside it), until it is folded again
     bool listHasRoom = false;
     bool hasState = false;              // the model's first state came
+    juce::Rectangle<int> keyArea;       // the subtitle's place, free for keyButton (empty: something else stands there)
+    mutable double keyMenuTime = 0.0;   // the play position its menu was opened at, and the keys it was about
+    mutable std::vector<SongKey> keyMenuKeys;
     // the knob being turned: its values are one step (a wheel's notches too, less than kGestureMs apart)
     int gesture = 0;
     const void* gestureKnob = nullptr;
@@ -535,6 +558,15 @@ juce::String manualOnlyHint();
     empty: none, or not known. And what that means. */
 juce::String octaveText (const TrackView&, bool shortForm);
 juce::String octaveHint (const TrackView&);
+/** What was found of a target: "3도 위", "일부 3도 위", "더블" (empty: nothing yet, or nothing to compare); what its row's harmony
+    button says, and the hint on it. */
+juce::String harmonyFound (const TrackView&);
+juce::String harmonyButtonText (const TrackView&);
+juce::String harmonyHint (const TrackView&);
+/** "G 장조", "E 단조" ("?" behind it when another key would do nearly as well). */
+juce::String songKeyName (const SongKey&);
+/** "1:32" */
+juce::String songTime (double seconds);
 /** "일치도 94%" (empty when the share is not known). */
 juce::String shareText (float share);
 /** Content cut at an event edge (TrackView::headLostSeconds / tailLostSeconds) is shown from this many seconds. */
