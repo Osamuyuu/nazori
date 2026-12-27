@@ -50,7 +50,7 @@ public:
 class IconButton : public mouse::LeftOnly<juce::Button>
 {
 public:
-    enum class Icon { undo, redo, reset, previous, next, zoomIn, zoomOut, close, foldLeft, foldRight, menu, play, stop, minus, plus };
+    enum class Icon { undo, redo, reset, previous, next, zoomIn, zoomOut, fit, close, foldLeft, foldRight, menu, play, stop, minus, plus };
     explicit IconButton (Icon);
     void paintButton (juce::Graphics&, bool over, bool down) override;
     Icon icon;

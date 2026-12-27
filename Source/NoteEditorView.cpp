@@ -7272,7 +7272,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     : trackAdapter (a),
       snapChoice ({ ko (kSnapNames[0]), ko (kSnapNames[1]), ko (kSnapNames[2]), ko (kSnapNames[3]), ko (kSnapNames[4]) }),
       prevButton (IconButton::Icon::previous), nextButton (IconButton::Icon::next),
-      zoomOutButton (IconButton::Icon::zoomOut), zoomInButton (IconButton::Icon::zoomIn),
+      zoomOutButton (IconButton::Icon::zoomOut), zoomInButton (IconButton::Icon::zoomIn), fitButton (IconButton::Icon::fit),
       closeButton (IconButton::Icon::close), canvas (trackAdapter), inspectorFold (IconButton::Icon::foldRight),
       inspectorPage ({ ko (u8"기본"), ko (u8"고급") }), inspector (canvas), pitchBox (inspector), macroPanel (canvas),
       scaleChooser (canvas, trackAdapter), actions (a)
@@ -7293,7 +7293,6 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     styleText (eventLabel, kEm, false, juce::Justification::centred);
     styleText (bannerLabel, kEm, true);
     bannerLabel.setInterceptsMouseClicks (true, false);
-    fitButton.setButtonText (ko (u8"전체"));
     originalButton.setButtonText (ko (u8"원래 곡선"));
     originalButton.setClickingTogglesState (true);
     bannerButton.setButtonText (ko (u8"목록"));
@@ -7400,7 +7399,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     eventLabel.setInterceptsMouseClicks (true, false);
     setHint (zoomInButton, ko (u8"시간 확대 (Ctrl+휠) — Z: 선택한 음에 맞춰 확대"));
     setHint (zoomOutButton, ko (u8"시간 축소 (Ctrl+휠) — H: 이벤트 전체 보기"));
-    setHint (fitButton, ko (u8"전체 (H) — 이벤트 전체가 보이게 맞춥니다"));
+    setHint (fitButton, ko (u8"전체 보기 (H) — 이벤트 전체가 보이게 맞춥니다"));
     setHint (originalButton, ko (u8"원래 곡선 (O) — 녹음된 그대로의 음높이를 회색으로 함께 보여 줍니다"));
     setHint (closeButton, ko (u8"음 편집 닫기 — 트랙 목록과 곡선 보기로 돌아갑니다 (위의 [음 편집]으로 다시 열기)"));
     setHint (bannerButton, ko (u8"목록 — 다시 붙이지 못한 편집을 보고 지웁니다"));
@@ -7557,7 +7556,7 @@ void NoteEditorPanel::setLetters()
 {
     for (auto* t : toolButtons)
         setTextEm (*t, simple ? kToolEm : kEm);
-    for (auto* t : { &toolMoreButton, &fitButton, &bannerButton })
+    for (auto* t : { &toolMoreButton, &bannerButton })
         setTextEm (*t, simple ? kToolEm : kEm);
     for (auto* t : { &snapMenuButton, &scaleButton, &trackViewButton, &macroButton, &originalButton })
         setTextEm (*t, kEm);                                            // (in the Full view only)
@@ -7841,7 +7840,7 @@ int NoteEditorPanel::toolbarMinWidth() const
         for (int i = 0; i < toolButtons.size(); ++i)
             if (isSimpleTool (i))
                 tools += buttonWidth (toolButtons[i]->getButtonText(), kToolEm) - kSqueeze + (shown++ == 0 ? 0 : 4);
-        return tools + 8 + simpleMoreWidth() - kSqueeze + 8 + kSimpleRowH;
+        return tools + 8 + simpleMoreWidth() - kSqueeze + 14 + kSimpleRowH;
     }
     for (int i = 0; i < toolButtons.size(); ++i)
         if (! isP2Tool (i))
@@ -7982,7 +7981,7 @@ void NoteEditorPanel::resized()
                fTrack = canvas.hasFeature (feature::trackView);
     const int snapW = snapChoice.getIdealWidth();
     const int eventW = eventWidth (eventLabel, state.edit.get());
-    const int originalW = buttonWidth (originalButton.getButtonText()), fitW = buttonWidth (fitButton.getButtonText());
+    const int originalW = buttonWidth (originalButton.getButtonText());
     const int moreW = moreButtonWidth(), scaleW = buttonWidth (scaleButton.getButtonText());
     const int viewW = buttonWidth (trackViewButton.getButtonText()), macroW = buttonWidth (macroButton.getButtonText());
     int snapMenuW = 0;
@@ -8013,8 +8012,8 @@ void NoteEditorPanel::resized()
         const bool several = e != nullptr && e->eventCount > 1;
         for (auto* c : std::initializer_list<juce::Component*> { &prevButton, &eventLabel, &nextButton })
             c->setVisible (false);
-        std::vector<Item> right { { &closeButton, rowH, 8, false }, button (fitButton, buttonWidth (fitButton.getButtonText(), kToolEm), 14, true),
-                                  { &zoomInButton, rowH, 4, true, 0, 1 }, { &zoomOutButton, rowH, 4, true, 0, 1 } };
+        std::vector<Item> right { { &closeButton, rowH, 14, false }, { &fitButton, rowH, 4, true }, { &zoomInButton, rowH, 4, true, 0, 1 },
+                                  { &zoomOutButton, rowH, 4, true, 0, 1 } };
         const int required = total (left, false) + total (right, true), boxW = pitchBox.getIdealWidth();
         // (closer together, with narrower arrows, before one of them has to go)
         const bool tight = required + (several ? 14 + 2 * (rowH + 2) + eventW : 0) + 14 + boxW > r.getWidth();
@@ -8048,7 +8047,7 @@ void NoteEditorPanel::resized()
         left.push_back ({ &nextButton, 26, 2, false });
         left.push_back ({ &zoomOutButton, 26, 10, true, 0, 1 });
         left.push_back ({ &zoomInButton, 26, 3, true, 0, 1 });
-        left.push_back (button (fitButton, fitW, 3, true));
+        left.push_back ({ &fitButton, 26, 3, true });
         left.push_back (button (originalButton, originalW, 10, true));
         left.push_back ({ &pitchBox, pitchBox.getIdealWidth(), 14, true });
         placeRow (row, left, { { &closeButton, 26, 6, false } });
@@ -8058,7 +8057,7 @@ void NoteEditorPanel::resized()
         auto row1 = r.removeFromTop (rowH);
         r.removeFromTop (4);
         auto row2 = r.removeFromTop (rowH);
-        // row 2: 맞춤 [snap] [scale]  [이벤트 | 트랙]  ◀ n/m ▶  [음정 맞춤] ... [전체] [+] [-]. Where it is short, in turn:
+        // row 2: 맞춤 [snap] [scale]  [이벤트 | 트랙]  ◀ n/m ▶  [음정 맞춤] ... [-] [+] [whole event]. Where it is short, in turn:
         // the label goes (the choices explain themselves with the hint) and the choices close up, the snap choice becomes a menu (with
         // the label again where there is room), then 음정 맞춤, the view switch and the scale move into the 더 보기 menu (row 1)
         const int labelW = (int) std::ceil (textWidth (snapLabel.getText(), snapLabel.getFont())) + 6;
@@ -8082,7 +8081,7 @@ void NoteEditorPanel::resized()
             left2.push_back ({ &nextButton, 26, 2, false });
             if (fMacro && stage < 3)
                 left2.push_back (button (macroButton, macroW, apart, false));
-            right2 = { button (fitButton, fitW, 3, true), { &zoomInButton, 26, 3, true, 0, 1 }, { &zoomOutButton, 26, 10, true, 0, 1 } };
+            right2 = { { &fitButton, 26, 3, true }, { &zoomInButton, 26, 3, true, 0, 1 }, { &zoomOutButton, 26, 10, true, 0, 1 } };
             if (! originalOnRow1)
                 right2.insert (right2.begin(), button (originalButton, originalW, 10, true));
             if (stage != 1 && labelW + 4 + total (left2, false) + total (right2, false) <= row2.getWidth())

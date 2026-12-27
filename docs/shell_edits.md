@@ -454,8 +454,8 @@ The final full `check_shell.py` run on `build_e4s`: 499 checks, 0 failed (the 42
   a drag 20 bold, messages 15. Full: tools, names, values and messages 14. Both: the numbers at the scales and the small remarks 13. In Simple 음정 맞춤 and
   스케일 have names of 18 and values of 20 where the note view is high enough for their tall form; the low form (three rows, over the toolbar) has 14 in both views.
 - **A short row** of tools: first every button gives up to 8 px of its width away, then the five kinds of snap close up, then they become a menu, then 음정 맞춤,
-  트랙 보기 and 스케일 go into 더 보기. The zoom buttons are left out where there is no room (Ctrl + wheel and H do the same). The inspector is there from a window
-  of 900 x 440 on. Simple has the chosen note's name and cents on its row from the smallest window on, Full only where there is no inspector (a window lower than 440 px) and
+  트랙 보기 and 스케일 go into 더 보기. The zoom buttons and the one that shows the whole event (a picture beside the magnifiers: the word 전체 names the view in the
+  header right above) are left out where there is no room (Ctrl + wheel and H do the same). The inspector is there from a window of 900 x 440 on. Simple has the chosen note's name and cents on its row from the smallest window on, Full only where there is no inspector (a window lower than 440 px) and
   the row has room (from 1140 px of width on).
 - **Marks**: the ruler's ticks, the zero line of 박자, events' edges, a drag's limits, protected areas, time handles, formants, legato joints and the breath before a
   note stand out 3 : 1 or more in both themes. A track's colour that is too close to the panel's is mixed towards the text's (`withContrast`): notes of a

@@ -915,8 +915,8 @@ public:
     mouse::PushButton macroButton;       // 음정 맞춤 (F4)
     IconButton prevButton, nextButton;
     juce::Label eventLabel;
-    IconButton zoomOutButton, zoomInButton;
-    mouse::PushButton fitButton, originalButton;
+    IconButton zoomOutButton, zoomInButton, fitButton;
+    mouse::PushButton originalButton;
     IconButton closeButton;
     juce::Label bannerLabel;
     mouse::PushButton bannerButton;

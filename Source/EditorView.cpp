@@ -666,6 +666,16 @@ void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
                 g.drawLine (lens.x, lens.y - rad * 0.55f, lens.x, lens.y + rad * 0.55f, lw);
             break;
         }
+        case Icon::fit:
+            // |<->|: from one end to the other
+            for (float d : { -1.0f, 1.0f })
+            {
+                g.drawLine (c.x + d * s * 0.6f, c.y - s * 0.36f, c.x + d * s * 0.6f, c.y + s * 0.36f, lw);
+                arrowHead ({ c.x + d * s * 0.46f, c.y }, { d, 0.0f }, s * 0.26f);
+            }
+            g.drawLine (c.x - s * 0.24f, c.y, c.x + s * 0.24f, c.y, lw);
+            g.fillPath (path);
+            break;
         case Icon::close:
             g.drawLine (c.x - s * 0.3f, c.y - s * 0.3f, c.x + s * 0.3f, c.y + s * 0.3f, lw);
             g.drawLine (c.x - s * 0.3f, c.y + s * 0.3f, c.x + s * 0.3f, c.y - s * 0.3f, lw);

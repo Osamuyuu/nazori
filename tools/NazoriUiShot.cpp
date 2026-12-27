@@ -9544,6 +9544,38 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
                "least " + String (least, 1) + " px, " + String (lost.size()) + " lost: " + lost.joinIntoString ("; ").substring (0, 500));
     }
 
+    // ---------------------------------------------------------------- one word, one meaning: the header's buttons and those of the note editor's rows below it
+    {
+        StringArray twice;
+        int looked = 0;
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kDefaultWidth, kDefaultHeight }, { 1902, 402 }, { 1600, 1000 } })
+            {
+                fresh (mode, true, w, h);
+                Array<Component*> all;
+                collect (view, all);
+                std::map<String, int> above, below;
+                for (auto* c : all)
+                    if (auto* b = dynamic_cast<TextButton*> (c); b != nullptr && b->isShowing() == frame.isShowing() && b->isVisible() && b->getButtonText().isNotEmpty())
+                    {
+                        bool seen = true;
+                        for (Component* k = b; k != nullptr && k != &view; k = k->getParentComponent())
+                            seen = seen && k->isVisible();
+                        const bool inEditor = panel.isParentOf (b);
+                        if (! seen || (inEditor ? panel.inspectorView.isParentOf (b) || panel.macroPanel.isParentOf (b) || panel.scaleChooser.isParentOf (b)
+                                                : view.getLocalArea (b, b->getLocalBounds()).getBottom() > panel.getY()))
+                            continue;
+                        ++looked;
+                        ++(inEditor ? below : above)[b->getButtonText()];
+                    }
+                for (const auto& [text, n] : above)
+                    if (below.count (text) > 0)
+                        twice.addIfNotAlreadyThere ("\"" + text + "\" " + (mode == ViewMode::simple ? "Simple" : "Full") + " " + String (w) + "x" + String (h));
+            }
+        check ("no button of the note editor's rows says the same as one of the header right above it", twice.isEmpty() && looked > 80,
+               String (looked) + " buttons; " + twice.joinIntoString (", "));
+    }
+
     // ---------------------------------------------------------------- the notice (an ordinary insert)
     {
         StringArray wrong;
