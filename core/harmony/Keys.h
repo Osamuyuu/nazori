@@ -70,7 +70,8 @@ struct KeyMap
         their borders to the millisecond. Takes that lie the same in the same keys get the same map, wherever in the song that is. */
     KeyMap window (double t0, double t1, double pad = 0.0) const;
     /** To the precision a song keeps it with, so that a map found again from a few notes more is mostly the same one: the tuning to
-        1 cent, margins to half a nat (8 at most), the evidence to 4 nats (24 at most: more decides nothing). */
+        1 cent, margins to half a nat (8 at most), the evidence to 4 nats (24 at most: more decides nothing), borders to the
+        millisecond (a key that begins and ends in the same one is dropped). */
     KeyMap rounded() const;
     bool operator== (const KeyMap& o) const noexcept
     {

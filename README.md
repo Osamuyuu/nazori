@@ -118,7 +118,7 @@ section another key, puts a change at the play position, takes one out, or has t
 another one is nearly as likely.
 
 It can be wrong. On harmonies made from 26 recordings of solo singing, 94 % of the notes of thirds and 85 % of those of fourths and sixths below went to the
-right note. The key of whole songs (373 pop melodies, sung out of tune on purpose) was right about 99 % of the time, and 96 to 99 % with a change in the middle; in
+right note. The key of whole songs (the notes of 373 pop melodies, put out of tune as a singer would) was right about 99 % of the time, and 96 to 99 % with a change in the middle; in
 pieces of 40 seconds with a change, 67 % from one voice and 81 % with a harmony. All numbers, and how it works: [docs/harmony.md](docs/harmony.md).
 
 ## Controls

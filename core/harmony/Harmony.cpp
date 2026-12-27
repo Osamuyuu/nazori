@@ -338,11 +338,11 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
     const std::vector<uint8_t> state = linesOf (in, facts, sung, cfg);
     if (in.mode != Mode::off)
     {
-        const auto isHarmony = [] (uint8_t x) { return x == kHarmony; };
-        const auto compared = [] (const Fact& f) { return std::isfinite (f.interval); };
+        // (what is neither in these keys may be a harmony in others)
         const std::vector<uint8_t> most = in.mode == Mode::automatic ? linesOf (in, facts, sung, cfg, true) : state;
-        out.dependsOnKeys = std::any_of (state.begin(), state.end(), isHarmony) || std::any_of (most.begin(), most.end(), isHarmony)
-                         || std::none_of (facts.begin(), facts.end(), compared);
+        for (size_t i = 0; i < n; ++i)
+            out.dependsOnKeys = out.dependsOnKeys || state[i] == kHarmony || most[i] == kHarmony
+                             || (state[i] == kNeither && std::isfinite (facts[i].interval));
     }
     out.notes.resize (n);
     std::vector<size_t> mine;                                            // the notes of a harmony

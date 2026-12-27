@@ -531,6 +531,7 @@ std::vector<uint8_t> writeTrackHarmony (const TrackMix& m, bool singsHarmony, co
         w.u32 (tracks[i].order);
         w.str (tracks[i].track.substr (0, kMaxTrackName));
         w.u8 ((uint8_t) tracks[i].mix.clamped().harmony);
+        w.u8 (tracks[i].singsHarmony ? 1 : 0);
     }
     w.u8 (keys.byHand ? 1 : 0);
     w.u64 (keys.epoch);
@@ -582,20 +583,29 @@ bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& si
     for (uint32_t i = 0; i < count; ++i)
     {
         NamedTrackMix t;
-        if (! r.u32 (t.order) || ! r.str (t.track, kMaxTrackName) || ! mode (t.mix.harmony))
+        uint8_t found = 0;
+        if (! r.u32 (t.order) || ! r.str (t.track, kMaxTrackName) || ! mode (t.mix.harmony) || ! r.u8 (found))
             return false;
+        t.singsHarmony = found != 0;
         const auto it = std::find_if (named.begin(), named.end(), [&] (const auto& x) { return x.order == t.order && x.track == t.track; });
         if (it != named.end())
+        {
             it->mix.harmony = t.mix.harmony;
+            it->singsHarmony = t.singsHarmony;
+        }
         else
             named.push_back (std::move (t));
     }
+    singsHarmony = sings != 0;
+    mix.harmony = own;
+    tracks = std::move (named);
+
     SongKeys k;
     uint8_t byHand = 0;
     if (! r.u8 (byHand) || ! r.u64 (k.epoch) || ! r.f64 (k.map.tuningCents) || ! r.f64 (k.map.evidence) || ! r.u32 (spans)
         || spans > kMaxKeySpans || ! std::isfinite (k.map.tuningCents) || std::fabs (k.map.tuningCents) > 100.0
         || ! std::isfinite (k.map.evidence))
-        return false;
+        return true;
     k.byHand = byHand != 0;
     constexpr double kInf = std::numeric_limits<double>::infinity();
     for (uint32_t i = 0; i < spans; ++i)
@@ -604,7 +614,7 @@ bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& si
         uint8_t scale = 0, minor = 0, other = 0;
         if (! r.f64 (s.t0) || ! r.u8 (scale) || ! r.u8 (minor) || ! r.u8 (other) || ! r.f64 (s.margin) || scale > 11
             || (other > 11 && other != 255) || ! (s.margin >= 0.0) || (i > 0 && ! (std::isfinite (s.t0) && s.t0 > k.map.spans.back().t0)))
-            return false;
+            return true;
         if (i == 0)
             s.t0 = -kInf;
         else
@@ -615,9 +625,6 @@ bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& si
         s.other = other == 255 ? -1 : (int) other;
         k.map.spans.push_back (s);
     }
-    singsHarmony = sings != 0;
-    mix.harmony = own;
-    tracks = std::move (named);
     keys = std::move (k);
     return true;
 }

@@ -112,7 +112,7 @@ document the plug-in was written from; it is not part of this repository.)
   its own ("NZHM") with the song's keys. A record without it is from before 1.3 and its track a double. The keys belong to the document
   (`SongKeys`, `settleKeys`, `setSongKeys`); a job carries those of its own stretch of the song. They are part of a take's hash only where its
   correction can depend on them (`CorrectSpec::withKeys`, `plainHash`): a song of doubles does not see them. A bounce that starts before they are known finds them
-  itself (`lookForKeys`, `settleSong`).
+  itself (`lookForKeys`, `settleSong`); what an event wants is then decided anew, and `collectBounceWork` returns false until it is.
 - **Host communication**: a 30 Hz message-thread timer sends `notifyContentChanged` for regions with new renders
   (samples affected; also when head/tail change), for modifications whose stored state the plug-in changed (role
   edits, inherited roles, parameters, pasted states that now differ), and the merged analysis progress of each source

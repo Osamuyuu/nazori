@@ -135,8 +135,12 @@ struct NamedTrackMix
     std::string track;                  // its name
     uint32_t order = 0;                 // its place among the tracks
     TrackMix mix;
+    bool singsHarmony = false;          // (in the harmony blob) it was found to sing a harmony
 
-    bool operator== (const NamedTrackMix& o) const noexcept { return track == o.track && order == o.order && mix == o.mix; }
+    bool operator== (const NamedTrackMix& o) const noexcept
+    {
+        return track == o.track && order == o.order && mix == o.mix && singsHarmony == o.singsHarmony;
+    }
 };
 
 /** The mix blob (empty when never set: epoch 0 and every share 1, in 'tracks' too). */
@@ -156,13 +160,15 @@ struct SongKeys
 };
 
 /** The harmony blob of a record: "NZHM" | u32 version 1 | u8 mode of the track | u8 1 = the track was found to sing a harmony |
-    u32 count | count x (u32 the track's place | u32 length | its name | u8 mode) for a modification on several tracks | u8 byHand |
+    u32 count | count x (u32 the track's place | u32 length | its name | u8 mode | u8 as above) for a modification on several tracks
+    (then these count, not the ones before them) | u8 byHand |
     u64 epoch | f64 tuningCents | f64 evidence | u32 spans | spans x (f64 where it starts | u8 scale | u8 minor | u8 the next best
     scale, 255 none | f64 margin). Never empty. With it a song that is opened again is corrected as it was at once, before every
     event's notes have been compared again. */
 std::vector<uint8_t> writeTrackHarmony (const TrackMix&, bool singsHarmony, const std::vector<NamedTrackMix>& tracks, const SongKeys&);
 /** Reads it into 'mix' and into those of 'tracks' (as readTrackMix gave them; a track that is not among them is added). An empty
-    input is a record of a build before 1.3: everything a double (true). False on any problem: the modes stay as they are, no keys. */
+    input is a record of a build before 1.3: everything a double (true). False when the modes cannot be read: they stay as they are,
+    no keys. True without keys when only these are damaged. */
 bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& singsHarmony, std::vector<NamedTrackMix>& tracks,
                        SongKeys& keys);
 

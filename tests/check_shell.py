@@ -173,6 +173,8 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H85 a song stored before 1.3 keeps its sound          H86 notes of the chorus and of its lead edited by hand
         H87 bounces that start before the keys are known; copied events, one without a reference, cut events
         H88 the plug-in's window with a chorus: buttons, menus, texts
+        H89 the same keys, harmonies and sound whatever came before: events of a single note, a bounce that begins with an event shown
+            or in the middle of one, a piece of the chorus on another track, undo and redo, voices that begin together
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the Simple view and the switch, the height and the contrast of
       every text measured in the pictures, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
@@ -5419,6 +5421,97 @@ def check_host_harmony_window(build: Path, work: Path):
 TIMED = ["check_host_edit_latency", "check_host_first_sound", "check_uishot"]        # these measure times: alone, after the others
 
 
+def check_host_harmony_history(build: Path, work: Path):
+    print("H89 NazoriAraHost: the same keys, harmonies and sound whatever came before: events of a single note, a bounce that begins with an event shown or in the middle of one, "
+          "a piece of the chorus on another track, keys undone and redone, voices that begin together, key changes in one millisecond", flush=True)
+    d = work / "h89"
+    d.mkdir(exist_ok=True)
+    lead, chorus = write_harmony_song(d, seed=8, half=20, keys=(0, 0))
+    n = len(lead)
+    settled, opened = ["settle", "pump 300", "settle"], ["store s1", "reload r1", "settle", "pump 300", "settle"]
+    songs = {}
+    # one long event and 24 of a single note each
+    notes = [Region(f"P{k}", d / "C1.wav", 1.0 + 0.6 * k + 0.02, 0.6 * k + 0.02, 0.56, share_of="C1", own_mod=True) for k in range(16, n)]
+    songs["notes"] = ([("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Chorus", 1, "-", [Region("C1", d / "C1.wav", 1.0, 0.0, 9.6)] + notes)],
+                      settled + ["render a offline"] + opened + ["render b offline"], {})
+    # the chorus sings before the lead begins: that event is shown in the note editor when the bounce starts
+    alone = [Region("C0", d / "C1.wav", 1.0, 0.0, 3.6), Region("C1", d / "C1.wav", 6.0)]
+    late = ("Lead", 0, "-", [Region("L1", d / "L1.wav", 6.0)])
+    songs["shown"] = ([late, ("Chorus", 1, "-", alone)], ["command select Chorus 0", "render a offline", "state x", "command select -"] + settled + ["render b offline"], {})
+    # blocks of one size, and the first one begins inside an event
+    fixed = dict(block=4096, extra=["random-blocks 0"])
+    songs["begin"] = ([late, ("Chorus", 1, "-", alone)], ["render-range a offline 2 9", "state x"] + settled + ["render-range b offline 2 9"], fixed)
+    songs["begin441"] = ([("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Chorus", 1, "-", [Region("C1", d / "C1.wav", 1.0)])],
+                         settled + ["store s1", "reload r1", "pump 120", "render-range a offline 4.2 20", "state x"] + settled + ["render-range b offline 4.2 20"], dict(fixed, rate=44100))
+    # five notes of the chorus lie on another track too (one modification), which sings something of its own where the lead rests
+    piece = Region("A1", d / "C1.wav", 6.0 + 14.4, 14.4, 3.0, share_of="C1")
+    songs["shared"] = ([late, ("Chorus", 1, "-", [Region("C1", d / "C1.wav", 6.0, 0.0, 14.4)]), ("Adlib", 2, "-", [Region("A0", d / "D1.wav", 1.0, 0.0, 4.2), piece])],
+                       settled + ["command harmony Chorus", "command harmony Adlib", "render a offline"] + opened + ["command harmony Chorus", "command harmony Adlib", "render b offline"], {})
+    # keys by hand, then another reference that is tuned 32 cents higher; both undone and redone, and stored
+    rng = np.random.default_rng(5)
+    write_voice(d / "D2.wav", lead, np.full(n, 32.0) + np.clip(rng.normal(0, 6, n), -15, 15), 0.02, 3)
+    write_voice(d / "C2.wav", chorus, np.full(n, 32.0) + np.clip(rng.normal(0, 10, n), -20, 20), 0.03, 2)
+    high = [Region("C0", d / "C2.wav", 1.0, 0.0, 3.6), Region("C1", d / "C2.wav", 6.0)]
+    songs["tuning"] = ([late, ("Double", 1, "-", [Region("D1", d / "D2.wav", 6.0)]), ("Chorus", 2, "-", high)],
+                       settled + ["command keys-set 0:0"] + settled + ["command role Double reference"] + settled + ["command keys", "render a offline", "command undo"] + settled + ["command redo"]
+                       + settled + ["command keys", "render b offline"] + opened + ["command keys", "render c offline"], {})
+    # an intro for two voices, which begin together, and no lead under it
+    e = d / "together"
+    e.mkdir(exist_ok=True)
+    g = np.random.default_rng(5)
+    low, third = write_harmony_song(e, seed=5, half=14, keys=(0, 0))
+    walk = np.cumsum(g.integers(-2, 3, 10))
+    ta, tb = g.uniform(5, 22), g.uniform(-22, -5)
+    a = [scale_note(0, int(k) + 2) for k in walk] + third
+    b = [scale_note(0, int(k) - 5) for k in walk] + [x - 12 + (3 if (x - 9) % 12 in MAJOR else 4) for x in low]
+    write_voice(e / "A.wav", a, ta + np.clip(g.normal(0, 16, len(a)), -35, 35), 0.02, 6)
+    write_voice(e / "B.wav", b, tb + np.clip(g.normal(0, 16, len(b)), -35, 35), 0.03, 7)
+    sf.write(str(e / "L.wav"), np.concatenate([np.zeros(6 * 48000, np.float32), sf.read(str(e / "L1.wav"), dtype="float32")[0]]), 48000, subtype="FLOAT")
+    songs["together"] = ([("Lead", 0, "-", [Region("L", e / "L.wav", 1.0)]), ("Third", 1, "-", [Region("A", e / "A.wav", 1.0)]), ("Sixth", 2, "-", [Region("B", e / "B.wav", 1.0)])],
+                         settled + ["command keys", "render a offline"] + opened + ["command keys", "reload r2"] + settled + ["command keys", "render b offline"], {})
+    songs["millisecond"] = ([("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Chorus", 1, "-", [Region("C1", d / "C1.wav", 1.0)])],
+                            settled + ["command keys-set 0:0,5.0002:3,5.0004:5,9:7", "command harmony Chorus off"] + settled + ["command keys"] + opened + ["command keys", "command harmony Chorus"], {})
+
+    def go(label):
+        tracks, actions, more = songs[label]
+        out = fresh(d / f"out_{label}")
+        script_spec(d / f"spec_{label}.txt", out, tracks, actions, **more)
+        code, text, r = run_host(build, d / f"spec_{label}.txt", env=HOOKS)
+        (d / f"log_{label}.txt").write_text(text, encoding="utf-8")
+        ids = [r.id for t in tracks for r in t[3]]
+        return label, (code == 0 and r.get("ok") == "1", out, text, lambda p, q: [i for i in ids if differing(read_out(out, i, p), read_out(out, i, q)) != "identical"])
+    with ThreadPoolExecutor(2) as pool:
+        done = dict(pool.map(go, songs))
+    if not check("H89 host ran the scripts", all(x[0] for x in done.values()), f"{[k for k, x in done.items() if not x[0]]}"):
+        return
+    _, out, _, differ = done["notes"]
+    off = {r.id: round(o, 1) for r, m in zip(notes, chorus[16:]) if abs(o := heard_cents(event_audio(out, r, "a"), 48000, 0.13, 0.38) - 100.0 * (m - 33)) > 12.0}
+    check("H89 events of a single note on a chorus' track: every one on the harmony's pitch, the same when the song is opened again", len(off) <= 1 and not differ("a", "b"), f"off: {off}, differ: {differ('a', 'b')}")
+    _, out, text, differ = done["shown"]
+    three = sung_right(event_audio(out, alone[0], "a"), chorus[:6])
+    whole = lambda text: parse_state(parse_lines(text, "STATE").get("x", "")).get("bounce_incomplete") == "0"
+    check("H89 a bounce that starts with the song while the note editor shows an event without a lead under it: corrected as later", not three and not differ("a", "b") and whole(text),
+          f"off: {three}, differ: {differ('a', 'b')}")
+    for label, name in (("begin", "of a new song"), ("begin441", "of a song opened just before, at another rate than its recordings")):
+        _, out, text, differ = done[label]
+        check(f"H89 a bounce {name} that begins inside an event: the first block as later", not differ("a", "b") and whole(text), f"differ: {differ('a', 'b')}")
+    _, out, text, differ = done["shared"]
+    har = cmd_replies(text, "harmony")
+    check("H89 a piece of the chorus lies on another track: that track is no harmony for it, also when the song is opened again", len(har) == 4 and [h.get("harmony_track") for h in har] == ["1", "0"] * 2
+          and not differ("a", "b"), f"{[h.get('harmony_track') for h in har]}, differ: {differ('a', 'b')}")
+    _, out, text, differ = done["tuning"]
+    tuned = [float(k.get("tuning", "0")) for k in cmd_replies(text, "keys")[1:]]
+    check("H89 keys set by hand, then a reference tuned higher; undone, redone, opened again: the tuning found for it, the same sound", len(tuned) == 3 and all(abs(t - 32.0) <= 6.0 for t in tuned)
+          and not differ("a", "b") and not differ("b", "c"), f"tuning {tuned}, differ: {differ('a', 'b')}, {differ('b', 'c')}")
+    _, out, text, differ = done["together"]
+    found = [(k.get("tuning"), k.get("spans")) for k in cmd_replies(text, "keys")]
+    check("H89 two voices that begin together without a lead: the same keys and tuning each time the song is opened", len(found) == 3 and len(set(found)) == 1 and not differ("a", "b"), f"{found}, differ: {differ('a', 'b')}")
+    _, out, text, differ = done["millisecond"]
+    keys, har = cmd_replies(text, "keys"), cmd_replies(text, "harmony")
+    check("H89 two keys that begin in the same millisecond: one of them stays, and the song keeps its keys and what its tracks are", len(keys) == 3 and [k for _, k in keys_of(keys[1])] == [0, 3, 7]
+          and keys_of(keys[2]) == keys_of(keys[1]) and keys[2].get("by_hand") == "1" and har[-1].get("mode") == "off", f"{[k.get('spans') for k in keys]}, {har[-1].get('mode')}")
+
+
 def side_by_side(names: list, a) -> int:
     def one(name):
         t = time.time()
@@ -5555,6 +5648,7 @@ def main():
         ("check_host_harmony_edits", lambda: check_host_harmony_edits(build, work)),
         ("check_host_harmony_events", lambda: check_host_harmony_events(build, work)),
         ("check_host_harmony_window", lambda: check_host_harmony_window(build, work)),
+        ("check_host_harmony_history", lambda: check_host_harmony_history(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),

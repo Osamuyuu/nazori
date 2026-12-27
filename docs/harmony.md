@@ -93,23 +93,25 @@ go to the scale that holds where the note is.
 
 The keys are the song's, not a take's. `DocumentController::settleKeys` finds them on the message thread when the first corrections of
 all takes are there, from the notes of the reference and then of the tracks on 자동 or 화음: a note of a later take counts only where none
-of those before it sings, so a line that is doubled four times counts once. Below an evidence of 8 there is no music and no key.
+of those before it sings, so a line that is doubled four times counts once. Of takes that begin together the one that sings the most goes first.
+Below an evidence of 8 there is no music and no key.
 
 - A track sings a harmony when it does so for 4 s at least and three times as long as it doubles; it stays one until it is a double for
   the most part.
 - The map is rounded (tuning to 1 cent, margins to half a nat, borders to a millisecond) and kept as long as a new search gives the same one:
   the same keys, borders within half a second, the tuning within 4 cents. So an edit elsewhere does not recompute the song.
-- A take gets the spans that reach into it (`KeyMap::window`), in its own time. Its correction depends on them only when a line in it is a
-  harmony, or could become one with other keys (`Harmony::dependsOnKeys`): a song of doubles is corrected once and never again because of
-  its keys. A take that turns out to depend on them is hashed with them from then on (`CorrectSpec::withKeys`).
-- Keys set by hand in the window hold until 자동으로 다시 찾기. They are one step of the undo history.
+- A take gets the spans that reach into it (`KeyMap::window`), in its own time. Its correction depends on them when a line in it is a
+  harmony or could become one with other keys (`Harmony::dependsOnKeys`), and on a track that sings a harmony always, down to an event of a
+  single note: a song of doubles is corrected once and never again because of its keys. A take that turns out to depend on them is
+  hashed with them from then on (`CorrectSpec::withKeys`).
+- Keys set by hand in the window hold until 자동으로 다시 찾기. They are one step of the undo history. The tuning is found all the same.
 - **A bounce** may start before the keys are known: right after a song was opened, or after an event was added. Every bounce makes the
   first corrections of all takes, finds the keys from them by the same search, and goes on by those (`settleSong`). It gives the
   same samples whether it starts at once or after everything was settled, one event after the other or all together
-  (`tests/check_shell.py`, H87).
+  (`tests/check_shell.py`, H87, H89).
 
-Stored with every event: the track's mode, whether it was found to sing a harmony, and the keys (the blob `NZHM`, `core/Archive.h`), so
-a song that is opened again is corrected right the first time. A record without the blob is from before 1.3: its tracks are doubles, and the
+Stored with every event: the track's mode, whether it was found to sing a harmony (of an event on several tracks: each of them), and the keys
+(the blob `NZHM`, `core/Archive.h`), so a song that is opened again is corrected right the first time. A record without the blob is from before 1.3: its tracks are doubles, and the
 song sounds as it did. An older Nazori reads the rest of a record that has it, and corrects everything as doubles.
 
 ## 6. Measured
@@ -160,7 +162,8 @@ to 화음 does it.
 
 `tests/check_shell.py`: H84 (a chorus in a song that changes its key: found, heard on the right pitches, the track's modes, keys by hand,
 stored, bit for bit `NazoriCli --harmony auto --keys ...`), H85 (songs from before 1.3), H86 (edits of the chorus and of the lead, as patches and
-in full), H87 (bounces that start early, copies, a chorus without a reference under it, cut events), H88 (the window). `NazoriUiShot … harmony`: the
+in full), H87 (bounces that start early, copies, a chorus without a reference under it, cut events), H88 (the window), H89 (the same keys and sound
+whatever came before: events of a single note, bounces that begin inside an event, shared pieces, undo). `NazoriUiShot … harmony`: the
 buttons, menus, key lines and marks in both themes and at every size.
 
 Data: vocadito CC BY 4.0, VocalSet CC BY 4.0, POP909 MIT, the spoken takes from CMU ARCTIC. None of it is in this repository or in the plug-in;

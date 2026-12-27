@@ -283,12 +283,27 @@ KeyMap KeyMap::rounded() const
     KeyMap m = *this;
     m.tuningCents = std::round (tuningCents);
     m.evidence = std::min (24.0, 4.0 * std::floor (evidence / 4.0));
-    for (size_t i = 0; i < m.spans.size(); ++i)
+    m.spans.clear();
+    for (auto s : spans)
     {
-        auto& s = m.spans[i];
         s.margin = std::isfinite (s.margin) ? std::min (8.0, 0.5 * std::round (2.0 * s.margin)) : s.margin;
-        if (i > 0)
-            m.spans[i - 1].t1 = s.t0 = std::round (s.t0 * 1000.0) / 1000.0;
+        if (! m.spans.empty())
+        {
+            s.t0 = std::round (s.t0 * 1000.0) / 1000.0;
+            if (! (s.t0 > m.spans.back().t0))                            // (the one before it has no millisecond of its own)
+            {
+                s.t0 = m.spans.back().t0;
+                m.spans.pop_back();
+                if (! m.spans.empty() && m.spans.back().scale == s.scale && m.spans.back().minor == s.minor)
+                {
+                    m.spans.back().t1 = s.t1;
+                    continue;
+                }
+            }
+            if (! m.spans.empty())
+                m.spans.back().t1 = s.t0;
+        }
+        m.spans.push_back (s);
     }
     return m;
 }

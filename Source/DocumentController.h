@@ -209,10 +209,12 @@ public:
     PlayClock& getPlayClock() noexcept { return playClock; }
 
     /** Bounce (Realtime::no). collectBounceWork() runs inside the EditGate and only looks at the graph: it lists what
-        this region needs at this playback rate and is missing. runBounceWork() runs outside the gate and does it on
-        the calling thread (no waiting for workers; an edit can start meanwhile). */
+        this region needs at this playback rate and is missing. False: what it wants is not decided yet (the song's keys were
+        found just now, or the message thread decides it at this moment): ask again, even if nothing was listed.
+        runBounceWork() runs outside the gate and does it on the calling thread (no waiting for workers; an edit can start
+        meanwhile). */
     struct BounceWork;
-    void collectBounceWork (NazoriPlaybackRegion&, double playbackRate, std::vector<std::shared_ptr<BounceWork>>&);
+    bool collectBounceWork (NazoriPlaybackRegion&, double playbackRate, std::vector<std::shared_ptr<BounceWork>>&);
     void runBounceWork (BounceWork&) noexcept;
     /** A worker makes this correction just now: other work first, it may be there then. */
     static bool beingMade (const BounceWork&);
@@ -411,7 +413,7 @@ private:
     void timerCallbackImpl();
     void scheduleWork();
     void scheduleWorkImpl();
-    void collectBounceWorkImpl (NazoriPlaybackRegion&, double, std::vector<std::shared_ptr<BounceWork>>&);
+    bool collectBounceWorkImpl (NazoriPlaybackRegion&, double, std::vector<std::shared_ptr<BounceWork>>&);
     void addBounceRead (const std::shared_ptr<SourceShared>&, int64_t a, int64_t b, std::vector<std::shared_ptr<BounceWork>>&);
     static void adoptHold (const CorrectSpec&, RegionShared&, uint64_t was);
     bool listCorrection (NazoriPlaybackRegion&, const RoleTable&, double, std::vector<std::shared_ptr<BounceWork>>&, bool ofAnother = false);

@@ -170,10 +170,12 @@ void NazoriPlaybackRenderer::prepareBounce (int64_t blockStart, int numSamples) 
         const double R = sampleRate;
         const int64_t blockEnd = blockStart + numSamples;
         // read -> correct -> convert, before that the same for the events beside it and, for a harmony voice, for every event of
-        // the song, until its keys are known (settleSong): each round lists what is still missing
-        for (int round = 0; round < 40; ++round)
+        // the song, until its keys are known (settleSong): each round lists what is still missing. A round may also end with an
+        // event undecided and nothing listed (its keys were found just now): the next one knows more, at once or in a moment
+        for (int round = 0, waits = 0; round < 40; ++round)
         {
             std::vector<std::shared_ptr<NazoriDocumentController::BounceWork>> work;
+            bool decided = true;
             if (! enterGateForBounce())
                 return;
             {
@@ -188,11 +190,18 @@ void NazoriPlaybackRenderer::prepareBounce (int64_t blockStart, int numSamples) 
                     if (blockEnd <= samplePos (region->getStartInPlaybackTime() - ht, R)
                         || blockStart >= samplePos (region->getEndInPlaybackTime() + ht, R))
                         continue;
-                    doc.collectBounceWork (*region, R, work);
+                    decided = doc.collectBounceWork (*region, R, work) && decided;
                 }
             }
             if (work.empty())
-                return;
+            {
+                if (decided || ++waits > 2000)
+                    return;
+                --round;
+                if (waits > 1)
+                    std::this_thread::sleep_for (std::chrono::milliseconds (1));
+                continue;
+            }
             for (const bool last : { false, true })
                 for (auto& w : work)
                     if (w != nullptr && (last || ! NazoriDocumentController::beingMade (*w)))
