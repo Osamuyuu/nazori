@@ -7118,6 +7118,8 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
             const bool there = row->refButton.isVisible() && row->targetButton.isVisible()
                                && list.getBounds().contains (view.getLocalArea (row->getParentComponent(), row->getBounds()).withHeight (30));
             auto* hit = view.getComponentAt (place.getCentre());
+            if (h == kMinHeight && mode == ViewMode::simple)
+                png ("wide_list_min");
             const int roles = model.roleCalls;
             if (narrowRow || ! there || hit != &row->refButton)
                 wrong.add ("the [Reference] button is not there to press" + where);
@@ -7606,6 +7608,8 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
                         refresh();
                         const auto text = view.statusLabel.getText(), hint = view.hintFor (&view.statusLabel);
                         shown.addIfNotAlreadyThere (text);
+                        if (mode == ViewMode::simple && ! editor && w == kDefaultWidth && String (name) == "Lead")
+                            png ("empty_reference");
                         const auto font = view.statusLabel.getLookAndFeel().getLabelFont (view.statusLabel);
                         if (! text.contains (ko (u8"비어 ")) || ! text.startsWith (ko (u8"기준 트랙")) || GlyphArrangement::getStringWidth (font, text) > (float) view.statusLabel.getWidth()
                             || ! hint.contains (ko (u8"이벤트가 없어")) || ! hint.contains (ko (u8"원본")) || ! fitsBar (view, hint))

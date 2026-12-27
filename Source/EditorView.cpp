@@ -1753,13 +1753,13 @@ int HintBar::maxLines() const { return juce::jmax (1, getHeight() / lineOf (kHin
 
 juce::StringArray HintBar::linesOf (const juce::String& text) const
 {
-    const auto font = getFont();
+    const auto letters = getFont();
     juce::StringArray lines;
     juce::String line;
     for (const auto& word : juce::StringArray::fromTokens (text, " ", {}))
     {
         const auto longer = line.isEmpty() ? word : line + " " + word;
-        if (line.isNotEmpty() && textWidth (longer, font) > (float) getWidth())
+        if (line.isNotEmpty() && textWidth (longer, letters) > (float) getWidth())
         {
             lines.add (line);
             line = word;
