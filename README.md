@@ -224,8 +224,8 @@ On a Mac: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` (or `-G Xcod
 | `NazoriUiShot out_prefix [part]` | the real window with a fake model: pictures for both themes and every size, checks of the layout, of every control, and of the height and contrast of every text |
 | `NazoriDump`, `NazoriOomTest`, `NazoriOomEngine` | the engine's building blocks for comparison with the Python reference it was ported from; allocation failures |
 
-`.github/workflows/build.yml` builds, tests and packs the Mac version on GitHub; a version tag also builds and tests on Windows and
-makes a release.
+`.github/workflows/build.yml` builds, tests and packs the Mac version on GitHub; a version tag does the same on Windows and makes a
+release with both.
 
 ## Test
 
