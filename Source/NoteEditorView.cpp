@@ -7868,7 +7868,7 @@ int NoteEditorPanel::toolbarMinWidth() const
         for (int i = 0; i < toolButtons.size(); ++i)
             if (isSimpleTool (i))
                 tools += buttonWidth (toolButtons[i]->getButtonText(), kToolEm) - kSqueeze + (shown++ == 0 ? 0 : 4);
-        return tools + 8 + simpleMoreWidth() - kSqueeze + 14 + kSimpleRowH;
+        return tools + 8 + simpleMoreWidth() - kSqueeze + 8 + kSimpleRowH;
     }
     for (int i = 0; i < toolButtons.size(); ++i)
         if (! isP2Tool (i))
@@ -8040,12 +8040,13 @@ void NoteEditorPanel::resized()
         const bool several = e != nullptr && e->eventCount > 1;
         for (auto* c : std::initializer_list<juce::Component*> { &prevButton, &eventLabel, &nextButton })
             c->setVisible (false);
-        std::vector<Item> right { { &closeButton, rowH, 14, false }, { &fitButton, rowH, 4, true }, { &zoomInButton, rowH, 4, true, 0, 1 },
+        std::vector<Item> right { { &closeButton, rowH, 8, false }, { &fitButton, rowH, 4, true }, { &zoomInButton, rowH, 4, true, 0, 1 },
                                   { &zoomOutButton, rowH, 4, true, 0, 1 } };
         const int required = total (left, false) + total (right, true), boxW = pitchBox.getIdealWidth();
         // (closer together, with narrower arrows, before one of them has to go)
-        const bool tight = required + (several ? 14 + 2 * (rowH + 2) + eventW : 0) + 14 + boxW > r.getWidth();
+        const bool tight = required + 6 + (several ? 14 + 2 * (rowH + 2) + eventW : 0) + 14 + boxW > r.getWidth();
         const int apart = tight ? 6 : 14, arrowW = tight ? 28 : rowH;
+        right.front().gap = tight ? 8 : 14;
         if (several && required + apart + 2 * (arrowW + 2) + eventW <= r.getWidth())
         {
             left.push_back ({ &prevButton, arrowW, apart, false });
