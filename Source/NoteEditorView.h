@@ -7,6 +7,11 @@
 
 #include "EditorView.h"
 
+#include <limits>
+#include <optional>
+#include <tuple>
+#include <utility>
+
 namespace nazori::ui
 {
 
@@ -75,6 +80,8 @@ public:
     SnapMode getSnap() const noexcept { return snap; }
     void setShowOriginal (bool);
     bool isShowingOriginal() const noexcept { return showOriginal; }
+    /** The Simple view's letters: the value beside a drag and what there is to read instead of notes. */
+    void setLarge (bool);
     /** The model takes this P2 part (feature::); else its tool / field is refused with featureRefusal (). */
     bool hasFeature (uint32_t f) const noexcept { return (context.features & f) != 0; }
     static juce::String featureRefusal();
@@ -172,10 +179,18 @@ public:
     /** Sends a committed edit (fills serial and label) and remembers it. */
     /** (the answer: what the model did with it; 'refused' too when nothing was sent) */
     EditAnswer apply (EditCommand);
-    /** An edit made outside the note view (the inspector's value drags): previewed and shown like a drag of the view;
-        endExternal commits it (one undo step) or drops it. */
+    /** An edit made outside the note view (the inspector's value drags, 음정 맞춤): previewed and shown like a drag of the view;
+        endExternal commits it (one undo step) or drops it. beginExternal: from the state shown now (previewExternal begins one
+        too, when none runs). */
+    void beginExternal();
     void previewExternal (const EditCommand&);
     void endExternal (bool commit);
+    /** The state such an edit measures from (nullptr: none runs; Esc, an undo or another event can have ended it). */
+    const EditView* externalBase() const noexcept { return drag.kind == DragKind::external ? drag.base.get() : nullptr; }
+    /** Rises when the notes changed under such an edit (an undo, other notes): its maker makes it again. */
+    int externalChangeCount() const noexcept { return externalChanges; }
+    /** The notes 'notes' of 'was', an earlier state of the shown event(s), by their index now; the ones that are gone are left out. */
+    std::vector<int> notesNow (const EditView& was, const std::vector<int>& notes) const;
     /** Something outside changed what the hint shows (the inspector shown or hidden). */
     void changedFromOutside() { changed (false); }
     /** The model's answer to the edit just applied (the adapter calls it right after EditorActions::applyEdit):
@@ -254,6 +269,7 @@ public:
         // and off it (a scale set), event borders (the track view)
         int handles = 0, transitionMarks = 0, muted = 0, formantMarks = 0, scaleLanes = 0, offScaleLanes = 0, eventBorders = 0;
         int lockedTransitions = 0;      // marks drawn crossed: the speed cannot be changed there
+        std::vector<float> guides;      // where a time drag's limits are drawn (x)
         float minBlobHeight = 0.0f, maxBlobHeight = 0.0f;   // F9: the blobs' heights (loudness)
     };
     const PaintStats& lastPaint() const noexcept { return stats; }      // (of the last whole paint)
@@ -335,7 +351,6 @@ private:
         bool hitLo = false, hitHi = false;
     };
 
-    static juce::Font uFont15();
     void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override;
     /** The host plays at 'songSeconds', where the view does not reach: the page with it (its left part). */
     void followPlayhead (double songSeconds);
@@ -370,7 +385,26 @@ private:
     void finishDrag();
     void doubleClick (juce::Point<float>, juce::ModifierKeys);
     void selectFromClick (int note, juce::ModifierKeys);
-    void keepSelection (const EditView& previous, const EditView& now);
+    /** After a new state came ('was': the one before it, of the same view): every index held here (the selection, the note under
+        the mouse, a drag's notes, a protected area) goes to its note's place in the new list, or goes with it. A drag goes on when
+        its notes are all there, else it is over. True when the selection's indices changed. */
+    bool followNotes (const EditView& was);
+    /** The drag on the notes of the new state (at: the new index of each note); false: one of its notes is gone. */
+    bool followDrag (const std::vector<int>& at);
+    /** Ends a drag whose notes (or area) are gone: nothing is applied. */
+    void endLostDrag();
+    /** The view shows what the drag began on: a value back where it started. (Not 'base': it can hold the drag's preview, or lack
+        a commit on its way.) */
+    void showDragBase();
+    /** The drag is over and nothing is applied: its preview is withdrawn, and what it began on is shown at once, until the model's
+        view has caught up. */
+    void leaveDrag();
+    /** After a finished drag its preview (or what a dropped one began on) stays until the model's view shows the commit, or no
+        longer shows the dropped preview, or it takes too long. True when it goes now. */
+    bool modelCaughtUp();
+    /** The new state with the values and curves 'was' had for its notes: what a drag measures from, or the preview of a commit on its
+        way, when the list of notes changed meanwhile (the new state can hold the drag's own preview). */
+    std::shared_ptr<EditView> withValuesOf (const EditView& was, const std::vector<int>& at) const;
     NoteChange changeFor (const EditView&, int note) const;
     double snapCentre (const EditView&, int note, double wanted, double startCentre, double delta, bool freeMode) const;
     int ghostFor (const EditView&, double u0, double u1) const;
@@ -384,8 +418,9 @@ private:
     void paintRuler (juce::Graphics&, juce::Rectangle<float> ruler, const EditView*);
     void paintDragOverlay (juce::Graphics&, juce::Rectangle<float> plot, const EditView&);
     void drawText (juce::Graphics&, const juce::String&, juce::Rectangle<float>, juce::Justification, juce::Colour,
-                   bool bold = false);
-    void drawPill (juce::Graphics&, const juce::String&, juce::Point<float> anchor, juce::Colour textColour,
+                   bool bold = false, float em = 13.0f);
+    /** The value of a drag beside its note. */
+    void drawPill (juce::Graphics&, const juce::String&, juce::Rectangle<float> note, juce::Colour textColour,
                    juce::Colour fill);
     int firstVisibleNote (const EditView&, double u) const;
 
@@ -404,12 +439,17 @@ private:
     uint32_t nextSerial = 1, lastPreviewSerial = 0;
     uint64_t awaitRevision = 0;                     // after a commit: keep the preview until a newer revision comes
     juce::uint32 awaitSince = 0, awaitTimeout = 1500;
-    bool awaiting = false;
+    bool awaiting = false;                          // a commit's composed state is still to come
+    bool dropping = false;                          // the model's view still shows the preview of a drag that was dropped
     std::vector<Span> neighbourPreview;             // the neighbours a drag moves (drawn dashed)
     RoomBar roomBar;
     EditCommand last, lastPreviewCommand;
-    int numApplied = 0, numPreviews = 0;
+    int numApplied = 0, numPreviews = 0, externalChanges = 0;
     juce::String feedback, hover, notice;
+    /** Where the mouse was when 'feedback' was said: the note or area under it, and the part of the view. */
+    using MousePlace = std::tuple<int, int, int>;
+    MousePlace placeAt (juce::Point<float>) const;
+    std::optional<MousePlace> saidOver;
     double noticeSince = 0.0;                       // (on 'clock')
     bool feedbackIsLimit = false, clamped = false;
     uint64_t fittedEvent = 0;
@@ -446,6 +486,7 @@ private:
     std::vector<std::pair<int, std::pair<double, double>>> attackAsked;    // attackReach's answers for 'base'
     int attackRequests = 0;
     bool modal = false;                             // a panel over the view (setModal)
+    bool large = false;                             // the letters of the Simple view
     bool seeking = false;                           // a press in the ruler is held
     float soughtX = 0.0f;                           // where it last asked for
     // what paint draws: the notes and curves between these x, the note names. The play position moving over the view has
@@ -460,7 +501,18 @@ private:
 };
 
 //==============================================================================
-/** A value of the inspector: drag up / down to change it (Shift: fine), double-click to type it. */
+/** The inspector's rows scroll with the wheel, but not under a value that is being dragged. */
+class InspectorViewport : public juce::Viewport
+{
+public:
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (! e.mods.isAnyMouseButtonDown())
+            juce::Viewport::mouseWheelMove (e, w);
+    }
+};
+
+/** A value of the inspector: drag up / down to change it (Shift, Ctrl, Cmd: fine), double-click to type it. */
 class ValueField : public juce::Label
 {
 public:
@@ -468,11 +520,16 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
     void paint (juce::Graphics&) override;
 
-    /** Pixels moved up since the press (fine: Shift held). */
+    static constexpr float kFine = 0.25f;
+    /** Pixels moved up since the press, those with a key for fine movement held counted as kFine of a pixel ('fine': all of them are
+        still to be counted so). */
     std::function<void (float pixels, bool fine)> onDrag;
     std::function<void()> onDragEnd;
+    /** The box to type in opened. */
+    std::function<void()> onOpened;
     std::function<void (const juce::String&)> onTyped;
     /** Enter or Esc ended the typing (not a click elsewhere). */
     std::function<void()> onKeyEnd;
@@ -490,11 +547,12 @@ private:
         bool ended = false;
     };
     juce::TextEditor* createEditorComponent() override;
+    void editorShown (juce::TextEditor*) override;
     void editorAboutToBeHidden (juce::TextEditor*) override;
     EndKeys endKeys;
     void textWasEdited() override;
-    float startY = 0.0f;
-    bool dragging = false;
+    float lastY = 0.0f, moved = 0.0f;
+    bool held = false, dragging = false;
 };
 
 /** The inspector (DESIGN_edit 8.4): the selection's values; drag, type, reset. */
@@ -507,7 +565,7 @@ public:
     /** The height the rows need at this width (in the current form, or in the dense form or not). */
     int idealHeight (int width) const { return idealHeight (width, dense); }
     int idealHeight (int width, bool denseForm) const;
-    /** The dense form, for a column too low for the rows (window heights 440 - 640 px): rows of 20 px instead of 22,
+    /** The dense form, for a column too low for the rows (window heights 440 - 640 px): rows of 20 px instead of 24,
         원래 and 자동 on one line where both fit the width, buttons of 26 px. */
     void setDense (bool);
     bool isDense() const noexcept { return dense; }
@@ -537,18 +595,21 @@ public:
     juce::Label centLabel;
     ValueField centValue;
     IconButton centDown, centUp;
-    juce::TextButton linkButton, resetButton, matchButton, offButton;
+    mouse::PushButton linkButton, resetButton, matchButton, offButton;
     IconButton resetMenuButton;
     // the 고급 page (P2); under 전환 속도 how fast a slow transition really gets or that it cannot be changed, under 어택
     // the speeds the note can reach
     juce::Label gainLabel, formantLabel, transitionLabel, attackLabel, detailLabel, transitionReach, attackReach;
     ValueField gainValue, formantValue, transitionValue, attackValue, detailValue;
     IconButton gainReset, formantReset, transitionReset, attackReset, detailReset;
-    juce::TextButton muteButton;
+    mouse::PushButton muteButton;
 
-    /** The menu 종류별로 되돌리기 (built and answered without a window, for the tests). */
+    /** The menu 종류별로 되돌리기 (built and answered without a window, for the tests). Its answer is for the event it was opened on. */
     juce::PopupMenu createResetMenu() const;
     void resetMenuChosen (int);
+    /** A field's box opened: what is typed there is for the notes selected now, whatever is selected or how many notes there are
+        when it comes. */
+    void boxOpened (ValueField&);
     /** Every manual edit of the event (of the selected notes' events; 'track': of the whole track) away, one undo step:
         Ctrl+Delete, Ctrl+Shift+Delete. The hint bar says what happened. */
     void resetEdits (bool track);
@@ -556,7 +617,7 @@ public:
     std::function<void()> onRefreshed;
     /** The name of the selected notes' pitch, where it is one ("A#4"; else empty). */
     juce::String noteNameShown() const { return nameShown; }
-    bool hasSelection() const { return canvas.shownEdit() != nullptr && ! targets().empty(); }
+    bool hasSelection() const { return canvas.shownEdit() != nullptr && ! canvas.getSelection().empty(); }
 
 private:
     void refreshValues();
@@ -579,13 +640,19 @@ private:
     void setStrengths (double value, const juce::String& label);
     void sendChange (const std::function<void (NoteChange&, const EditNote&)>&, uint32_t bits, const juce::String& label,
                      bool preview);
+    /** The notes an edit is for: the selection, or the notes the box of a typed value was opened on. */
     std::vector<int> targets() const;
+    std::pair<uint64_t, uint64_t> shownEvent() const;
 
     NoteEditorView& canvas;
     bool link = true, linkSet = false, dense = false;
     int page = 0;
-    EditCommand dragCommand;
-    std::shared_ptr<const EditView> dragBase;
+    bool dragHeld = false;                  // a field's drag runs (the button is down)
+    juce::Component::SafePointer<ValueField> box;       // the open box, and the notes it was opened on
+    std::shared_ptr<const EditView> boxView;
+    std::vector<int> boxNotes;
+    const std::vector<int>* typedFor = nullptr;         // during 'typed'
+    mutable std::pair<uint64_t, uint64_t> menuEvent;    // the event the menu was opened on (createResetMenu)
     std::vector<int> rows;
     juce::String limitReason;               // of the change being made: the first reason, how many notes were stopped
     int numLimited = 0;
@@ -643,7 +710,7 @@ private:
     bool active = false;
     uint64_t currentEvent = 0;
     std::vector<std::shared_ptr<const EditView>> events;
-    std::vector<Source> notes, areas;
+    std::vector<Source> notes;
     std::vector<std::pair<uint64_t, double>> offsets;      // per event: its id and its shift in the merged view
     std::shared_ptr<const EditView> view;
 };
@@ -660,28 +727,38 @@ public:
     void close (bool apply);
     PitchMacro getMacro() const;
     void setMacro (const PitchMacro&);
+    /** The model's state changed: when the notes did under the open panel, its result is made again from them. */
+    void refreshFromModel();
     /** The notes the macro changes now. */
     int changedNotes() const noexcept { return changed; }
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than kHeight: the compact layout). */
+    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
     void setWide (bool);
     bool isWide() const noexcept { return wide; }
+    /** The Simple view's letters (in the tall form). */
+    void setLarge (bool);
     int idealWidth() const;
+    int idealHeight() const;
     int wideWidth() const;
-    static constexpr int kHeight = 214, kWideHeight = 106;
+    static constexpr int kWideHeight = 106;
 
     juce::Label title, centreLabel, centreValue, driftLabel, driftValue, targetLabel, scopeLabel, countLabel;
-    juce::Slider centreSlider, driftSlider;
+    mouse::FineSlider centreSlider, driftSlider;
     ChoiceButtons targetChoice, scopeChoice;
-    juce::TextButton includeEdited, applyButton, cancelButton;
+    mouse::PushButton includeEdited, applyButton, cancelButton;
     std::function<void()> onClosed;
 
 private:
     void update();
+    void setLetters();
+    int rowHeight() const;
+    int labelColumn() const;
+    int valueColumn() const;
     NoteEditorView& canvas;
-    int changed = 0;
-    bool updating = false, wide = false;
+    int changed = 0, changesSeen = 0;
+    bool updating = false, wide = false, large = false;
+    float em = 14.0f;                   // the names' and the buttons' letters now
     double transition = std::numeric_limits<double>::quiet_NaN();     // PitchMacro::transition (setMacro)
 };
 
@@ -703,18 +780,21 @@ public:
     void typeMenuChosen (int);
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than kHeight: the compact layout). */
+    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
     void setWide (bool);
     bool isWide() const noexcept { return wide; }
+    /** The Simple view's letters (in the tall form). */
+    void setLarge (bool);
     int idealWidth() const;
     int wideWidth() const;
-    /** The tall form's height: kHeight with the custom degrees' row, one row less without it. */
-    int idealHeight() const noexcept;
-    static constexpr int kHeight = 214, kWideHeight = 106;
+    /** The tall form's height, with the custom degrees' row or not. */
+    int heightWith (bool degreesRow) const;
+    int idealHeight() const;
+    static constexpr int kWideHeight = 106;
 
     juce::Label title, keyLabel, typeLabel, suggestionLabel, degreesLabel;
-    juce::OwnedArray<juce::TextButton> keyButtons, degreeButtons, suggestionButtons;
-    juce::TextButton typeButton, suggestButton, noneButton, applyButton, cancelButton;
+    juce::OwnedArray<mouse::PushButton> keyButtons, degreeButtons, suggestionButtons;
+    mouse::PushButton typeButton, suggestButton, noneButton, applyButton, cancelButton;
     std::function<void()> onClosed;
     /** Its height changed (the custom degrees' row came or went): the owner places it again. */
     std::function<void()> onLayoutChanged;
@@ -722,7 +802,14 @@ public:
 private:
     void refresh();
     /** The width of the widest suggestion button (any key, major or minor, its score). */
-    static int suggestionWidth();
+    int suggestionWidth() const;
+    void setLetters();
+    int rowHeight() const;
+    int keyWidth() const;
+    int labelColumn() const;
+    int typeWidth() const;
+    bool large = false;
+    float em = 14.0f;                   // the letters now
     /** The custom degrees and the suggestion: in the wide form they share the third row (the degrees while custom). */
     void updateVisibility();
     NoteEditorView& canvas;
@@ -755,6 +842,8 @@ public:
     explicit PitchBox (NoteInspector&);
     /** As the inspector shows it now. */
     void refresh();
+    /** The Simple view's letters. */
+    void setLarge (bool);
     int getIdealWidth() const;
     void resized() override;
 
@@ -763,7 +852,10 @@ public:
     IconButton down, up;
 
 private:
+    int centsWidth() const;
+    int buttonSize() const noexcept { return large ? 32 : 26; }
     NoteInspector& inspector;
+    bool large = false;
 };
 
 class NoteEditorPanel : public juce::Component
@@ -789,7 +881,7 @@ public:
     bool isInspectorShown() const noexcept { return inspectorNow; }
     /** The narrowest the editor column may be for the toolbar's required buttons (more: optional ones). */
     int toolbarMinWidth() const;
-    static constexpr int kInspectorW = 206;
+    static constexpr int kInspectorW = 236;
     void resized() override;
     void paint (juce::Graphics&) override;
     /** Every part with a name, for the layout tests. */
@@ -813,26 +905,26 @@ public:
                          kMenuFit = 204, kMenuSnapBase = 300;
 
     TrackViewAdapter trackAdapter;      // (before the canvas: its actions)
-    juce::OwnedArray<juce::TextButton> toolButtons;
-    juce::TextButton toolMoreButton;    // the P2 tools as a menu when the row has no room for them
+    juce::OwnedArray<mouse::PushButton> toolButtons;
+    mouse::PushButton toolMoreButton;    // the P2 tools as a menu when the row has no room for them
     juce::Label snapLabel;
     ChoiceButtons snapChoice;
-    juce::TextButton snapMenuButton;    // the snap choice as a menu (the compact layout, or a short row)
-    juce::TextButton scaleButton;       // the key / scale (F5)
-    juce::TextButton trackViewButton;   // 트랙 보기 (F8): on = the track view
-    juce::TextButton macroButton;       // 음정 맞춤 (F4)
+    mouse::PushButton snapMenuButton;    // the snap choice as a menu (the compact layout, or a short row)
+    mouse::PushButton scaleButton;       // the key / scale (F5)
+    mouse::PushButton trackViewButton;   // 트랙 보기 (F8): on = the track view
+    mouse::PushButton macroButton;       // 음정 맞춤 (F4)
     IconButton prevButton, nextButton;
     juce::Label eventLabel;
     IconButton zoomOutButton, zoomInButton;
-    juce::TextButton fitButton, originalButton;
+    mouse::PushButton fitButton, originalButton;
     IconButton closeButton;
     juce::Label bannerLabel;
-    juce::TextButton bannerButton;
+    mouse::PushButton bannerButton;
     NoteEditorView canvas;
     IconButton inspectorFold;
     juce::Label inspectorTitle;
     ChoiceButtons inspectorPage;        // 기본 | 고급
-    juce::Viewport inspectorView;
+    InspectorViewport inspectorView;
     NoteInspector inspector;
     PitchBox pitchBox;                  // (after the inspector: it shows the inspector's values)
     ModalShade shade;
@@ -843,6 +935,8 @@ public:
 private:
     void refreshToolbar();
     void refreshBanner();
+    /** The letters of the view: em px. */
+    void setLetters();
     void refreshInspectorTitle();
     /** The inspector's rows at their height for the selection (the view scrolls when they are taller). */
     void fitInspector();
@@ -862,6 +956,7 @@ private:
     // what the toolbar had no room for: in the 더 보기 menu (the P2 tools, the scale, 음정 맞춤, the view switch)
     bool menuTools = false, menuScale = false, menuMacro = false, menuTrack = false;
     juce::Rectangle<int> toolbarArea, bannerArea;
+    mutable uint64_t listedEvent = 0;   // the event [목록] was opened on (createOrphanMenu)
 };
 
 } // namespace nazori::ui

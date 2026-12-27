@@ -28,19 +28,32 @@ namespace
     /** How far a job is, as the track's row shows it: "42%". */
     juce::String progressText (float progress) { return juce::String (juce::roundToInt (juce::jlimit (0.0f, 1.0f, progress) * 100.0f)) + "%"; }
 
-    void styleText (juce::Label& l, float height, bool bold = false,
+    // the letters, in em px at 100 % (frameFont). Full: names, values and buttons; the numbers at the scales and remarks. Simple: the tools;
+    // the chosen note and the value beside a drag; messages
+    constexpr float kEm = 14.0f, kSmallEm = 13.0f, kToolEm = 18.0f, kNoteEm = 20.0f, kMessageEm = 15.0f;
+
+    void styleText (juce::Label& l, float em, bool bold = false,
                     juce::Justification j = juce::Justification::centredLeft)
     {
-        l.setFont (uiFont (height, bold));
+        l.setFont (frameFont (em, bold));
         l.setMinimumHorizontalScale (1.0f);
         l.setJustificationType (j);
         l.setBorderSize ({ 0, 0, 0, 0 });
         l.setInterceptsMouseClicks (false, false);
     }
 
+    /** A caption says in the hint bar what the control beside it says. */
+    void captionOf (juce::Label& caption, const juce::Component& control)
+    {
+        caption.setInterceptsMouseClicks (true, false);
+        setHint (caption, control.getProperties()["hint"].toString());
+    }
+
     float textWidth (const juce::String& s, const juce::Font& f) { return juce::GlyphArrangement::getStringWidth (f, s); }
 
-    int buttonWidth (const juce::String& text, float height = 15.0f) { return (int) std::ceil (textWidth (text, uiFont (height, true))) + 18; }
+    /** The width of a button with this text; in a short row it gives up to kSqueeze of it away. */
+    int buttonWidth (const juce::String& text, float em = kEm) { return (int) std::ceil (textWidth (text, frameFont (em, true))) + (em > 16.0f ? 20 : 16); }
+    constexpr int kSqueeze = 8;
 
     bool isBlackKey (int midi)
     {
@@ -60,6 +73,18 @@ namespace
             g.drawLine (x, r.getBottom(), x + r.getHeight(), r.getY(), thickness);
     }
 
+    /** The colour of the notes' bodies: the track's, as far towards the theme's text colour as it takes to be seen on the panel (a
+        white track in Sakura, a black one in Dark). */
+    juce::Colour noteBodyColour (juce::Colour track)
+    {
+        const auto& p = pal();
+        const auto solid = track.withAlpha (1.0f);
+        for (float t = 0.0f; t < 1.0f; t += 0.05f)
+            if (const auto c = solid.interpolatedWith (p.text, t); contrast (c, p.panel) >= 2.5f)
+                return c;
+        return p.text;
+    }
+
     void dashedRect (juce::Graphics& g, juce::Rectangle<float> r, float thickness, float corner)
     {
         juce::Path p, dashed;
@@ -71,6 +96,8 @@ namespace
 
     void dashedVertical (juce::Graphics& g, float x, float y0, float y1, float thickness)
     {
+        if (thickness < 1.5f)
+            x = std::floor (x) + 0.5f;          // (on one column of pixels: between two it would be half as strong)
         juce::Path p, dashed;
         p.startNewSubPath (x, y0);
         p.lineTo (x, y1);
@@ -90,6 +117,197 @@ namespace
         if (std::isfinite (a) && std::isfinite (b))
             return a + (b - a) * f;
         return f < 0.5f ? a : b;
+    }
+
+    /** A note moved by 'off' seconds on both time axes (the track view shows an event from its start against the first
+        event's); the sentinels and infinities of an unknown or unlimited room stay. */
+    void shiftNote (EditNote& n, double off)
+    {
+        auto sh = [off] (double& v) { if (std::isfinite (v) && std::abs (v) < 1.0e8) v += off; };
+        for (double* v : { &n.t0, &n.t1, &n.u0, &n.u1, &n.autoU0, &n.autoU1, &n.onsetMin, &n.onsetFree, &n.onsetMax, &n.endMin,
+                           &n.endFree, &n.endMax, &n.frontMin, &n.frontMax, &n.backMin, &n.backMax })
+            sh (*v);
+        for (auto& h : n.timeHandles)
+        {
+            h.first += off;
+            h.second += off;
+        }
+    }
+
+    /** The free room of a note (every field of it) from another state of the note. */
+    void copyRoom (EditNote& to, const EditNote& from)
+    {
+        to.onsetMin = from.onsetMin;
+        to.onsetFree = from.onsetFree;
+        to.onsetMax = from.onsetMax;
+        to.endMin = from.endMin;
+        to.endFree = from.endFree;
+        to.endMax = from.endMax;
+        to.onsetMinWhy = from.onsetMinWhy;
+        to.onsetMaxWhy = from.onsetMaxWhy;
+        to.endMinWhy = from.endMinWhy;
+        to.endMaxWhy = from.endMaxWhy;
+        to.frontMin = from.frontMin;
+        to.frontMax = from.frontMax;
+        to.backMin = from.backMin;
+        to.backMax = from.backMax;
+        to.frontMinWhy = from.frontMinWhy;
+        to.frontMaxWhy = from.frontMaxWhy;
+        to.backMinWhy = from.backMinWhy;
+        to.backMaxWhy = from.backMaxWhy;
+    }
+
+    // the same note, the same protected area in another state of a view: a note is its event and the start of its input span
+    // (DESIGN_edit 5.3: it survives moves and edits), counted from the event's start (the track view's time 0 is its first
+    // event's start, which can change); its index is only its place in one state's list
+
+    constexpr double kSameTime = 1.0e-6;
+
+    uint64_t eventOf (const std::vector<uint64_t>& events, int i) noexcept
+    {
+        return i >= 0 && i < (int) events.size() ? events[(size_t) i] : 0;
+    }
+
+    double eventStart (const EditView& e, uint64_t event) noexcept
+    {
+        for (const auto& s : e.eventStarts)
+            if (s.first == event)
+                return s.second;
+        return 0.0;
+    }
+
+    /** The model's committed state as it is: no preview of a drag in it, and no newer commit still to be shown. */
+    bool isSettled (const EditView& e) noexcept { return e.previewSerial == 0 && ! e.pending; }
+
+    struct NoteKey
+    {
+        uint64_t event = 0;
+        double t0 = 0.0;
+        int index = -1;
+    };
+
+    std::vector<NoteKey> noteKeys (const EditView& e)
+    {
+        std::vector<NoteKey> keys;
+        keys.reserve (e.notes.size());
+        double start = 0.0;
+        for (int i = 0; i < (int) e.notes.size(); ++i)
+        {
+            const auto event = eventOf (e.noteEvents, i);
+            if (i == 0 || event != keys.back().event)
+                start = eventStart (e, event);
+            keys.push_back ({ event, e.notes[(size_t) i].t0 - start, i });
+        }
+        return keys;
+    }
+
+    /** Where each note of 'was' is in 'now', another state of the same view: its index there, -1 when it is gone. */
+    std::vector<int> notesIn (const EditView& was, const EditView& now)
+    {
+        auto before = [] (const NoteKey& a, const NoteKey& b) { return a.event != b.event ? a.event < b.event : a.t0 < b.t0; };
+        auto keys = noteKeys (now);
+        std::sort (keys.begin(), keys.end(), before);
+        std::vector<int> at;
+        at.reserve (was.notes.size());
+        for (const auto& k : noteKeys (was))
+        {
+            const auto it = std::lower_bound (keys.begin(), keys.end(), NoteKey { k.event, k.t0 - kSameTime, -1 }, before);
+            at.push_back (it != keys.end() && it->event == k.event && std::abs (it->t0 - k.t0) < kSameTime ? it->index : -1);
+        }
+        return at;
+    }
+
+    /** The protected area of 'event' that shares most time with [t0, t1] (input; -1: none). */
+    int areaWith (const EditView& e, uint64_t event, double t0, double t1)
+    {
+        int best = -1;
+        double shared = kSameTime;
+        for (int i = 0; i < (int) e.protectedAreas.size(); ++i)
+        {
+            const auto& a = e.protectedAreas[(size_t) i];
+            const double both = juce::jmin (a.t1, t1) - juce::jmax (a.t0, t0);
+            if (eventOf (e.areaEvents, i) == event && both > shared)
+            {
+                shared = both;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Where a protected area of 'was' is in 'now' (-1: gone). An edge moved, or the area beside it taken in, leave it the same. */
+    int areaIn (const EditView& was, int area, const EditView& now)
+    {
+        if (area < 0 || area >= (int) was.protectedAreas.size())
+            return -1;
+        const auto event = eventOf (was.areaEvents, area);
+        const auto& a = was.protectedAreas[(size_t) area];
+        const double off = eventStart (now, event) - eventStart (was, event);
+        return areaWith (now, event, a.t0 + off, a.t1 + off);
+    }
+
+    /** The track view's event whose span holds u, else the nearest (0 in an event's own view). */
+    uint64_t eventAt (const EditView& e, double u)
+    {
+        uint64_t best = 0;
+        double nearest = 1.0e18;
+        for (size_t i = 0; i < e.eventStarts.size() && i < e.eventSpans.size(); ++i)
+        {
+            const auto& sp = e.eventSpans[i];
+            const double dist = u < sp.first ? sp.first - u : u > sp.second ? u - sp.second : 0.0;
+            if (dist < nearest)
+            {
+                nearest = dist;
+                best = e.eventStarts[i].first;
+            }
+        }
+        return best;
+    }
+
+    /** The areas as the model keeps them: each event's in their order, those that overlap or touch as one
+        (TakeEdits::canonical). So an area of a drag's preview has the index there that it gets with the commit. */
+    void joinAreas (EditView& e)
+    {
+        struct Area { size_t event; EditArea a; };
+        std::vector<Area> all;
+        for (int i = 0; i < (int) e.protectedAreas.size(); ++i)
+        {
+            const auto event = eventOf (e.areaEvents, i);
+            size_t place = 0;
+            while (place < e.eventStarts.size() && e.eventStarts[place].first != event)
+                ++place;
+            all.push_back ({ place, e.protectedAreas[(size_t) i] });
+        }
+        std::stable_sort (all.begin(), all.end(), [] (const Area& x, const Area& y)
+                          { return x.event != y.event ? x.event < y.event : x.a.t0 < y.a.t0; });
+        const bool merged = ! e.areaEvents.empty();
+        e.protectedAreas.clear();
+        e.areaEvents.clear();
+        for (size_t i = 0; i < all.size(); ++i)
+        {
+            const auto& a = all[i].a;
+            if (i > 0 && all[i].event == all[i - 1].event && a.t0 <= e.protectedAreas.back().t1)
+            {
+                auto& b = e.protectedAreas.back();
+                b.t1 = juce::jmax (b.t1, a.t1);
+                b.u1 = juce::jmax (b.u1, a.u1);
+                continue;
+            }
+            e.protectedAreas.push_back (a);
+            if (merged)
+                e.areaEvents.push_back (all[i].event < e.eventStarts.size() ? e.eventStarts[all[i].event].first : 0);
+        }
+    }
+
+    /** The protected area a command is about: its event and its index there (in an event's own view: 0 and the index). */
+    void nameArea (EditCommand& c, const EditView& e, int area)
+    {
+        jassert (area >= 0 && area < (int) e.protectedAreas.size());
+        c.eventId = eventOf (e.areaEvents, area);
+        c.area = 0;
+        for (int i = 0; i < area; ++i)
+            if (eventOf (e.areaEvents, i) == c.eventId)
+                ++c.area;
     }
 
     bool sameChange (const NoteChange& a, const NoteChange& b)
@@ -240,14 +458,82 @@ namespace
 
     juce::String secondsLabel (double t, double step)
     {
-        const bool negative = t < 0.0;
-        t = std::abs (t);
-        const int minutes = (int) std::floor (t / 60.0);
-        const double s = t - 60.0 * minutes;
-        juce::String sec = step < 0.999 ? juce::String (s, step < 0.0999 ? 2 : 1) : juce::String (juce::roundToInt (s));
-        if (s < 10.0)
-            sec = "0" + sec;
-        return (negative ? "-" : "") + juce::String (minutes) + ":" + sec;
+        // as many decimals as the step has (0.25 s: two), and rounded to them before the minutes are taken off (59.99 s is 1:00)
+        const bool tenths = std::abs (step * 10.0 - std::round (step * 10.0)) < 1.0e-6;
+        const int decimals = step > 0.999 ? 0 : tenths ? 1 : 2, unit = decimals == 0 ? 1 : decimals == 1 ? 10 : 100;
+        const auto n = (juce::int64) std::llround (std::abs (t) * unit), seconds = n / unit;
+        auto s = juce::String (t < 0.0 && n > 0 ? "-" : "") + juce::String (seconds / 60) + ":" + juce::String (seconds % 60).paddedLeft ('0', 2);
+        return decimals == 0 ? s : s + "." + juce::String (n % unit).paddedLeft ('0', decimals);
+    }
+
+    //==============================================================================
+    // typed numbers (the same rules in all sister plug-ins)
+
+    /** What was typed in plain characters: an input method types full-width ones, and there are many kinds of dash. */
+    juce::String plainText (const juce::String& typed)
+    {
+        juce::String out;
+        for (auto p = typed.getCharPointer(); ! p.isEmpty();)
+        {
+            auto c = p.getAndAdvance();
+            if (c >= 0xff01 && c <= 0xff5e)
+                c -= 0xfee0;
+            else if (c == 0x2212 || (c >= 0x2010 && c <= 0x2015))                   // the minus sign, hyphens and dashes
+                c = '-';
+            else if (c == 0x3000 || c == 0x00a0 || c == 0x2009 || c == 0x202f)      // wide, no-break and thin spaces
+                c = ' ';
+            else if (c == 0x266f)
+                c = '#';
+            else if (c == 0x266d)
+                c = 'b';
+            out += c;
+        }
+        return out;
+    }
+
+    /** The first number in a plain text ("1/3" is 1), false: there is none. A comma is a decimal comma; it separates thousands ("1,200",
+        also "1 200") where exactly three digits follow and the value can reach 1000 ('most'), or a decimal point comes after them. */
+    bool readNumber (const juce::String& text, double most, double& value)
+    {
+        const int length = text.length();
+        auto at = [&] (int k) { return k >= 0 && k < length ? text[k] : (juce::juce_wchar) 0; };
+        auto digit = [&] (int k) { return at (k) >= '0' && at (k) <= '9'; };
+        int i = 0;
+        while (i < length && ! digit (i))
+            ++i;
+        if (i == length)
+            return false;
+        // in front of it: the point of ".5", the sign (also of "- 3")
+        const int first = i;
+        const bool pointFirst = at (i - 1) == '.' || at (i - 1) == ',';
+        int before = pointFirst ? i - 2 : i - 1;
+        while (at (before) == ' ' || at (before) == '+')
+            --before;
+        juce::String number (at (before) == '-' ? "-" : "");
+        if (pointFirst)
+            number += "0.";
+        while (digit (i))
+            number += at (i++);
+        if (! pointFirst)
+        {
+            int end = i;
+            if (i - first <= 3 && ! (i - first == 1 && at (first) == '0'))
+                while ((at (end) == ',' || at (end) == ' ') && digit (end + 1) && digit (end + 2) && digit (end + 3) && ! digit (end + 4))
+                    end += 4;
+            const bool pointAfter = at (end) == '.' && digit (end + 1);
+            if (end > i && (pointAfter || most >= 1000.0))
+                for (; i < end; ++i)
+                    if (digit (i))
+                        number += at (i);
+            if ((at (i) == '.' || at (i) == ',') && digit (i + 1))
+            {
+                number += '.';
+                for (++i; digit (i); ++i)
+                    number += at (i);
+            }
+        }
+        value = number.getDoubleValue();
+        return true;
     }
 }
 
@@ -528,16 +814,14 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
     if (e == base)
     {
         // the adapter polls: the same snapshot again; only an old preview after a commit may need dropping
-        if (awaiting && juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout)
-        {
-            awaiting = false;
-            preview.reset();
+        if (base != nullptr && modelCaughtUp())
             repaint();
-        }
         return;
     }
     const auto previous = base;
+    const std::shared_ptr<const EditView> shownBefore = preview != nullptr ? std::shared_ptr<const EditView> (preview) : base;
     base = std::move (e);
+    bool selectionMoved = false;
     roomed = roomedFrom = nullptr;          // rooms asked for the previous state are not this one's
     attackAsked.clear();
     attackRequests = 0;
@@ -545,7 +829,7 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
     {
         drag = {};
         preview.reset();
-        awaiting = false;
+        awaiting = dropping = false;
         selection.clear();
         selectedArea = anchorNote = -1;
         playhead.viewMoved();
@@ -562,7 +846,13 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         lastPreviewSerial = 0;
         drag = {};
         preview.reset();
+        ++externalChanges;
     }
+    modelCaughtUp();
+    // the same view with other notes (an undo, a split, another event of the track analysed): every note held here, the
+    // selection's and a drag's, is found again in the new list
+    if (previous != nullptr && previous->eventId == base->eventId)
+        selectionMoved = followNotes (*previous);
     if (base->eventId != fittedEvent || ! fitted)
     {
         // another event: its own view and selection
@@ -572,8 +862,9 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         fitted = false;
         opened.reset();
         selection.clear();
-        selectedArea = anchorNote = -1;
-        awaiting = false;
+        selectedArea = anchorNote = hoverNote = -1;
+        selectionMoved = false;             // (the panel shows the new event's anyway)
+        awaiting = dropping = false;
         preview.reset();
         askedFrom.reset();
         if (const auto place = places.find (fittedEvent); place != places.end())
@@ -590,29 +881,36 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         fitEvent();                         // the first notes of an event opened while it was analysed: a low voice lies
                                             // outside the range shown without notes
     }
-    else if (previous != nullptr && ! isDragging())
-        keepSelection (*previous, *base);
-
-    if (isDragging())
-    {
-        // the composed result of the newest preview of this drag replaces the local preview (DESIGN_edit 8.3)
-        if (lastPreviewSerial != 0 && base->previewSerial == lastPreviewSerial)
-            preview.reset();
-    }
-    else if (awaiting && ((base->revision != awaitRevision && ! base->pending)
-                          || juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout))
-    {
-        // the commit arrived (a newer revision), or the model did not take it: show the model's view
-        awaiting = false;
+    // the composed result of the newest preview of this drag replaces the local preview (DESIGN_edit 8.3)
+    if (isDragging() && lastPreviewSerial != 0 && base->previewSerial == lastPreviewSerial)
         preview.reset();
-    }
-    if (selectedArea >= (int) base->protectedAreas.size())
-        selectedArea = -1;
+    if (shownBefore != nullptr && shownBefore->eventId == base->eventId)
+        selectedArea = areaIn (*shownBefore, selectedArea, *shownEdit());
+    if (selectionMoved && onSelectionChanged)
+        onSelectionChanged();
     checkAsked();
     updateScrollBars();
     playhead.viewMoved();
     changed (false);
     repaint();
+}
+
+bool NoteEditorView::modelCaughtUp()
+{
+    if (! awaiting && ! dropping)
+        return false;
+    // the commit arrived (a newer revision), or the model did not take it; the dropped preview is out of the model's view
+    const bool late = juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout;
+    if (late || (base->revision != awaitRevision && ! base->pending))
+        awaiting = false;
+    if (late || base->previewSerial == 0)
+        dropping = false;
+    if (awaiting || dropping || (isDragging() && drag.moved))
+        return false;                       // (a drag that runs has a preview of its own)
+    if (isDragging() && preview != nullptr)
+        drag.base = base;                   // (pressed on that preview, not moved yet)
+    preview.reset();
+    return true;
 }
 
 const EditScale& NoteEditorView::gridScale() const noexcept
@@ -1190,28 +1488,218 @@ void NoteEditorView::selectAll()
     setSelection (std::move (all));
 }
 
-void NoteEditorView::keepSelection (const EditView& previous, const EditView& now)
+std::vector<int> NoteEditorView::notesNow (const EditView& was, const std::vector<int>& notes) const
 {
-    // notes are identified by their input span's start (DESIGN_edit 5.3): it survives moves and edits
-    std::vector<int> kept;
-    for (int i : selection)
+    std::vector<int> found;
+    if (base == nullptr || was.eventId != base->eventId)
+        return found;
+    const auto at = notesIn (was, *base);
+    for (int i : notes)
+        if (i >= 0 && i < (int) at.size() && at[(size_t) i] >= 0)
+            found.push_back (at[(size_t) i]);
+    std::sort (found.begin(), found.end());
+    return found;
+}
+
+bool NoteEditorView::followNotes (const EditView& was)
+{
+    const auto at = notesIn (was, *base);
+    bool same = was.notes.size() == base->notes.size() && was.eventStarts == base->eventStarts;
+    for (int i = 0; same && i < (int) at.size(); ++i)
+        same = at[(size_t) i] == i;
+    if (! same)
     {
-        if (i < 0 || i >= (int) previous.notes.size())
+        auto now = [&at] (int i) { return i >= 0 && i < (int) at.size() ? at[(size_t) i] : -1; };
+        // the track view's time 0 is its first event's start: with another one the notes stay where they are on screen
+        const double origin = was.eventId == kTrackViewId ? was.songStart - base->songStart : 0.0;
+        if (origin != 0.0)
+        {
+            viewU0 += origin;
+            drag.startU += origin;
+            clampView();
+            followView();
+            askedFrom.reset();              // (its times are the old ones)
+        }
+        std::vector<std::pair<int, double>> asked;
+        for (const auto& a : askedTimes)
+            if (const int i = now (a.first); i >= 0)
+                asked.push_back ({ i, base->notes[(size_t) i].t0 });
+        askedTimes = std::move (asked);
+        anchorNote = now (anchorNote);
+        hoverNote = now (hoverNote);
+        const auto before = std::exchange (selection, notesNow (was, selection));
+        if (isDragging())
+        {
+            if (! followDrag (at))
+                endLostDrag();
+        }
+        else
+        {
+            if (preview != nullptr)
+                preview = withValuesOf (*preview, at);      // (a finished drag's: modelCaughtUp)
+            if (origin != 0.0 && autoFit)
+                fitEvent();
+        }
+        return selection != before;
+    }
+    // an edge of a protected area is dragged: the areas can be others too (in a state with neither the drag's preview in it nor a
+    // commit still to come)
+    if ((drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd) && isSettled (*base) && ! followDrag (at))
+        endLostDrag();
+    if (! isDragging() || drag.base == nullptr || ! isSettled (*base))
+        return false;
+    // an edit made outside the view (the inspector's, 음정 맞춤's) goes on from what an undo, or a commit that was on its way, made
+    if (drag.kind == DragKind::external && base->revision != drag.base->revision)
+    {
+        drag.base = base;
+        lastPreviewCommand = {};            // (the model dropped its preview with it)
+        ++externalChanges;
+        buildPreview();
+        sendPreview();
+    }
+    return false;
+}
+
+void NoteEditorView::endLostDrag()
+{
+    if (drag.kind == DragKind::external)
+        ++externalChanges;
+    cancelGesture();
+}
+
+bool NoteEditorView::followDrag (const std::vector<int>& at)
+{
+    const auto held = drag.base;
+    if (held == nullptr || held->notes.size() != at.size())
+        return false;
+    // the same note, as long as it was
+    auto now = [&] (int i)
+    {
+        if (i < 0 || i >= (int) at.size() || at[(size_t) i] < 0)
+            return -1;
+        const auto& a = held->notes[(size_t) i];
+        const auto& b = base->notes[(size_t) at[(size_t) i]];
+        return std::abs ((b.t1 - b.t0) - (a.t1 - a.t0)) < kSameTime ? at[(size_t) i] : -1;
+    };
+    auto d = drag;
+    for (int& i : d.notes)
+        if ((i = now (i)) < 0)
+            return false;
+    if (d.note >= 0 && (d.note = now (d.note)) < 0)
+        return false;
+    for (auto& ch : d.command.changes)
+    {
+        const int i = now (ch.index);
+        if (i < 0)
+            return false;
+        const double off = base->notes[(size_t) i].t0 - held->notes[(size_t) ch.index].t0;
+        for (double* v : { &ch.t0, &ch.t1, &ch.onsetOut, &ch.endOut })
+            *v += off;
+        for (auto& h : ch.timeHandles)
+        {
+            h.first += off;
+            h.second += off;
+        }
+        ch.index = i;
+    }
+    if ((d.kind == DragKind::areaStart || d.kind == DragKind::areaEnd) && isSettled (*base)
+        && (d.area = areaIn (*held, d.area, *base)) < 0)
+        return false;
+    std::vector<int> band;
+    for (int i : d.bandBase)
+        if (i >= 0 && i < (int) at.size() && at[(size_t) i] >= 0)
+            band.push_back (at[(size_t) i]);
+    d.bandBase = std::move (band);
+    d.base = withValuesOf (*held, at);
+    d.roomsAsked = false;                   // (asked again where the new state does not carry it)
+    drag = std::move (d);
+    if (drag.kind == DragKind::external)
+    {
+        ++externalChanges;
+        buildPreview();
+        sendPreview();
+    }
+    else if (drag.moved)
+        dragTo (drag.now, drag.mods, false);
+    else if (preview != nullptr)
+        preview = withValuesOf (*preview, at);
+    return true;
+}
+
+std::shared_ptr<EditView> NoteEditorView::withValuesOf (const EditView& was, const std::vector<int>& at) const
+{
+    auto out = std::make_shared<EditView> (*base);
+    struct Moved { int from, to; double off; };
+    std::vector<Moved> moved;               // the notes whose curve is another one now
+    auto next = [&at] (int i, int by) { return i + by >= 0 && i + by < (int) at.size() ? at[(size_t) (i + by)] : -1; };
+    for (int i = 0; i < (int) at.size() && i < (int) was.notes.size(); ++i)
+    {
+        const int j = at[(size_t) i];
+        if (j < 0)
             continue;
-        const double t0 = previous.notes[(size_t) i].t0;
-        auto it = std::lower_bound (now.notes.begin(), now.notes.end(), t0 - 1.0e-6,
-                                    [] (const EditNote& n, double t) { return n.t0 < t; });
-        if (it != now.notes.end() && std::abs (it->t0 - t0) < 1.0e-6)
-            kept.push_back ((int) (it - now.notes.begin()));
+        const auto& o = was.notes[(size_t) i];
+        const auto& n = base->notes[(size_t) j];
+        const double off = n.t0 - o.t0;
+        if (std::abs (n.t1 - o.t1 - off) >= kSameTime)
+            continue;                       // (another note begins there now)
+        auto& to = out->notes[(size_t) j];
+        to = o;
+        shiftNote (to, off);
+        // what it has with the notes beside it is as they are now
+        to.softBefore = n.softBefore;
+        to.softAfter = n.softAfter;
+        to.transitionWorks = n.transitionWorks;
+        if (next (i, -1) != j - 1 || (next (i, 1) != j + 1 && j + 1 < (int) base->notes.size()))
+            copyRoom (to, n);
+        if (to.u0 != n.u0 || to.u1 != n.u1 || to.centre != n.centre || to.driftPct != n.driftPct || to.vibratoPct != n.vibratoPct)
+            moved.push_back ({ i, j, off });
     }
-    if (kept != selection)
+    if (! isSettled (*base))
     {
-        selection = kept;
-        if (onSelectionChanged)
-            onSelectionChanged();
+        // (the new state shows the protected areas as dragged, or as they were before a commit)
+        out->protectedAreas = was.protectedAreas;
+        out->areaEvents = was.areaEvents;
+        for (int i = 0; i < (int) out->protectedAreas.size(); ++i)
+        {
+            const auto event = eventOf (out->areaEvents, i);
+            const double off = eventStart (*base, event) - eventStart (was, event);
+            auto& a = out->protectedAreas[(size_t) i];
+            for (double* v : { &a.t0, &a.t1, &a.u0, &a.u1 })
+                *v += off;
+        }
+        for (int i = 0; i < (int) base->areaEvents.size(); ++i)
+            if (std::none_of (was.eventStarts.begin(), was.eventStarts.end(), [&] (const auto& s) { return s.first == base->areaEvents[(size_t) i]; }))
+            {
+                out->protectedAreas.push_back (base->protectedAreas[(size_t) i]);
+                out->areaEvents.push_back (base->areaEvents[(size_t) i]);
+            }
     }
-    if (anchorNote >= (int) now.notes.size())
-        anchorNote = -1;
+    auto& cv = out->curves;
+    const auto& old = was.curves;
+    if (! (cv.step > 0.0 && old.step > 0.0))
+        return out;
+    auto points = [&cv] (double u0, double u1, const std::function<void (size_t)>& f)
+    {
+        const auto k0 = (size_t) juce::jmax (0.0, std::ceil ((u0 - cv.start) / cv.step));
+        const auto k1 = (size_t) juce::jmax (0.0, std::floor ((u1 - cv.start) / cv.step));
+        for (size_t k = k0; k <= k1 && k < cv.size(); ++k)
+            f (k);
+    };
+    auto put = [] (std::vector<float>& v, size_t k, float x) { if (k < v.size()) v[k] = x; };
+    for (const auto& m : moved)
+        points (base->notes[(size_t) m.to].u0, base->notes[(size_t) m.to].u1, [&] (size_t k)
+        {
+            put (cv.corrected, k, std::numeric_limits<float>::quiet_NaN());
+            put (cv.original, k, std::numeric_limits<float>::quiet_NaN());
+        });
+    for (const auto& m : moved)
+        points (was.notes[(size_t) m.from].u0 + m.off, was.notes[(size_t) m.from].u1 + m.off, [&] (size_t k)
+        {
+            const double x = (cv.start + (double) k * cv.step - m.off - old.start) / old.step;
+            put (cv.corrected, k, sampleAt (old.corrected, x));
+            put (cv.original, k, sampleAt (old.original, x));
+        });
+    return out;
 }
 
 void NoteEditorView::selectFromClick (int note, juce::ModifierKeys mods)
@@ -1393,24 +1881,7 @@ std::shared_ptr<const EditView> NoteEditorView::withRooms (std::shared_ptr<const
         if (copy == nullptr)
             copy = std::make_shared<EditView> (*e);
         auto& c = copy->notes[(size_t) i];
-        c.onsetMin = n.onsetMin;
-        c.onsetFree = n.onsetFree;
-        c.onsetMax = n.onsetMax;
-        c.endMin = n.endMin;
-        c.endFree = n.endFree;
-        c.endMax = n.endMax;
-        c.onsetMinWhy = n.onsetMinWhy;
-        c.onsetMaxWhy = n.onsetMaxWhy;
-        c.endMinWhy = n.endMinWhy;
-        c.endMaxWhy = n.endMaxWhy;
-        c.frontMin = n.frontMin;
-        c.frontMax = n.frontMax;
-        c.backMin = n.backMin;
-        c.backMax = n.backMax;
-        c.frontMinWhy = n.frontMinWhy;
-        c.frontMaxWhy = n.frontMaxWhy;
-        c.backMinWhy = n.backMinWhy;
-        c.backMaxWhy = n.backMaxWhy;
+        copyRoom (c, n);
     }
     return copy != nullptr ? std::shared_ptr<const EditView> (copy) : e;
 }
@@ -1845,7 +2316,7 @@ void NoteEditorView::beginGesture (juce::Point<float> pos, juce::ModifierKeys mo
     drag.startU = timeForX (pos.x);
     drag.startC = centsForY (pos.y);
     drag.mods = mods;
-    drag.base = (awaiting && preview != nullptr) ? std::shared_ptr<const EditView> (preview) : roomBase();
+    drag.base = preview != nullptr ? std::shared_ptr<const EditView> (preview) : roomBase();   // (a finished drag's: modelCaughtUp)
     drag.note = hit.note;
     drag.area = hit.area;
     const bool editing = canEdit();
@@ -2089,10 +2560,11 @@ void NoteEditorView::dragTo (juce::Point<float> pos, juce::ModifierKeys mods, bo
     {
         // back where it started: no change (DESIGN_edit 5.5: such a drag makes no undo step); the preview goes
         drag.command = {};
-        preview.reset();
+        showDragBase();
         neighbourPreview.clear();
         clamped = false;
         sendPreview();
+        lastPreviewSerial = 0;
         setFeedback ({}, false);
         repaint();
         return;
@@ -2246,7 +2718,8 @@ void NoteEditorView::dragTo (juce::Point<float> pos, juce::ModifierKeys mods, bo
             const double u0 = juce::jlimit (0.0, juce::jmax (0.0, e.length), juce::jmin (a, b));
             const double u1 = juce::jlimit (0.0, juce::jmax (0.0, e.length), juce::jmax (a, b));
             c.kind = drag.kind == DragKind::newArea ? EditCommand::Kind::protect : EditCommand::Kind::resizeArea;
-            c.area = drag.kind == DragKind::newArea ? -1 : drag.area;
+            if (drag.kind != DragKind::newArea)
+                nameArea (c, e, drag.area);
             c.u0 = u0;
             c.u1 = u1;
             // input time: through the notes' spans where the area touches them (the model maps it exactly)
@@ -2401,6 +2874,7 @@ void NoteEditorView::endGesture (juce::Point<float> pos, juce::ModifierKeys mods
         return;                             // (an external edit ends with endExternal only)
     dragTo (pos, mods, false);              // the release: the value under the pointer, no further scroll
     finishDrag();
+    saidOver = placeAt (pos);
 }
 
 void NoteEditorView::finishDrag()
@@ -2435,12 +2909,7 @@ void NoteEditorView::finishDrag()
     if (kind == DragKind::band || kind == DragKind::pending || ! drag.moved || drag.base == nullptr
         || drag.command.isEmpty() || changesNothing (drag.command, *drag.base))
     {
-        if (drag.previews > 0 && ! lastPreviewCommand.isEmpty())
-            dropPreview();
-        lastPreviewCommand = {};
-        preview.reset();
-        drag = {};
-        lastPreviewSerial = 0;
+        leaveDrag();
         changed();
         repaint();
         return;
@@ -2451,10 +2920,11 @@ void NoteEditorView::finishDrag()
     const uint32_t serial = drag.previews > 0 && ! lastPreviewCommand.isEmpty() && sameEdit (c, lastPreviewCommand)
                                 ? lastPreviewSerial : 0;
     lastPreviewCommand = {};                // the commit replaces the model's preview
-    awaitRevision = drag.base->revision;
+    awaitRevision = base->revision;
     awaitSince = juce::Time::getMillisecondCounter();
     awaitTimeout = 1500;
     awaiting = true;
+    dropping = false;                       // (the commit ends the model's preview)
     drag = {};
     lastPreviewSerial = 0;
     applyWithSerial (c, serial);
@@ -2467,14 +2937,56 @@ void NoteEditorView::cancelGesture()
     seeking = false;
     if (drag.kind == DragKind::none)
         return;
+    leaveDrag();
+    setFeedback ({}, false);
+    repaint();
+}
+
+void NoteEditorView::showDragBase()
+{
+    if (drag.base == nullptr)
+        return;
+    if (drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd)
+        selectedArea = drag.area;
+    preview = std::make_shared<EditView> (*drag.base);
+}
+
+void NoteEditorView::leaveDrag()
+{
     if (drag.previews > 0 && ! lastPreviewCommand.isEmpty())
         dropPreview();
     lastPreviewCommand = {};
-    drag = {};
-    preview.reset();
     lastPreviewSerial = 0;
-    setFeedback ({}, false);
-    repaint();
+    if (drag.moved && drag.base != nullptr && base != nullptr)
+    {
+        if (base->previewSerial != 0 && drag.base->previewSerial == 0 && ! dropping)
+        {
+            dropping = true;
+            if (! awaiting)
+            {
+                awaitSince = juce::Time::getMillisecondCounter();
+                awaitTimeout = 1500;
+            }
+        }
+        if (awaiting || dropping)
+            showDragBase();
+        else
+        {
+            if (drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd)
+                selectedArea = areaIn (*drag.base, drag.area, *base);
+            preview.reset();
+        }
+    }
+    drag = {};
+}
+
+void NoteEditorView::beginExternal()
+{
+    if (isDragging())
+        cancelGesture();
+    drag = {};
+    drag.kind = DragKind::external;
+    drag.base = preview != nullptr ? std::shared_ptr<const EditView> (preview) : roomBase();
 }
 
 void NoteEditorView::previewExternal (const EditCommand& c)
@@ -2482,13 +2994,7 @@ void NoteEditorView::previewExternal (const EditCommand& c)
     if (! canEdit())
         return;
     if (drag.kind != DragKind::external)
-    {
-        if (isDragging())
-            cancelGesture();
-        drag = {};
-        drag.kind = DragKind::external;
-        drag.base = roomBase();
-    }
+        beginExternal();
     drag.moved = true;
     drag.command = c;
     buildPreview();
@@ -2523,9 +3029,10 @@ void NoteEditorView::doubleClick (juce::Point<float> pos, juce::ModifierKeys mod
     {
         if (hit.area >= 0)
         {
+            e = shownEdit();                // (a commit on its way: its areas are shown and are the model's, not those of 'base')
             EditCommand c;
             c.kind = EditCommand::Kind::unprotect;
-            c.area = hit.area;
+            nameArea (c, *e, hit.area);
             const auto& a = e->protectedAreas[(size_t) hit.area];
             c.t0 = a.t0;
             c.t1 = a.t1;
@@ -2772,6 +3279,22 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
                || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey
                || code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey;
     }
+    if (isDragging())
+    {
+        // the mouse button is down: an undo or redo ends the drag first (its notes can be gone with it); a press that has not moved
+        // is a click and over; what edits or selects does not run on the notes under a drag
+        const bool history = mods.isCommandDown() && (code == 'Z' || code == 'Y');
+        const bool edits = code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey || code == juce::KeyPress::upKey
+                           || code == juce::KeyPress::downKey || code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey
+                           || (mods.isCommandDown() && code == 'A');
+        if (history || (edits && ! drag.moved && drag.kind != DragKind::external))
+            cancelGesture();
+        else if (edits)
+            return true;
+        // (nor does the view move away under it: see mouseWheelMove)
+        if (drag.kind != DragKind::none && drag.kind != DragKind::external && ! mods.isCommandDown() && (code == 'H' || code == 'Z'))
+            return true;
+    }
     if (mods.isCommandDown())
     {
         if (code == 'Z')
@@ -2825,7 +3348,7 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
         const auto* e = base.get();
         if (e == nullptr)
             return false;
-        if (tool == EditTool::protect && selectedArea >= 0 && selectedArea < (int) e->protectedAreas.size())
+        if (const auto* shown = shownEdit(); tool == EditTool::protect && selectedArea >= 0 && selectedArea < (int) shown->protectedAreas.size())
         {
             if (! canEdit())
             {
@@ -2834,8 +3357,8 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
             }
             EditCommand c;
             c.kind = EditCommand::Kind::unprotect;
-            c.area = selectedArea;
-            const auto& a = e->protectedAreas[(size_t) selectedArea];
+            nameArea (c, *shown, selectedArea);         // (as it is shown: 'base' can be the state before the last commit)
+            const auto& a = shown->protectedAreas[(size_t) selectedArea];
             c.t0 = a.t0;
             c.t1 = a.t1;
             c.u0 = a.u0;
@@ -3174,11 +3697,16 @@ void NoteEditorView::buildPreview()
     else if (cmd.kind == EditCommand::Kind::protect)
     {
         p->protectedAreas.push_back ({ cmd.t0, cmd.t1, cmd.u0, cmd.u1 });
-        std::sort (p->protectedAreas.begin(), p->protectedAreas.end(),
-                   [] (const EditArea& x, const EditArea& y) { return x.u0 < y.u0; });
+        if (! p->eventStarts.empty())
+            p->areaEvents.push_back (eventAt (*p, 0.5 * (cmd.u0 + cmd.u1)));
+        joinAreas (*p);
     }
-    else if (cmd.kind == EditCommand::Kind::resizeArea && cmd.area >= 0 && cmd.area < (int) p->protectedAreas.size())
-        p->protectedAreas[(size_t) cmd.area] = { cmd.t0, cmd.t1, cmd.u0, cmd.u1 };
+    else if (cmd.kind == EditCommand::Kind::resizeArea && drag.area >= 0 && drag.area < (int) p->protectedAreas.size())
+    {
+        p->protectedAreas[(size_t) drag.area] = { cmd.t0, cmd.t1, cmd.u0, cmd.u1 };
+        joinAreas (*p);
+        selectedArea = areaWith (*p, cmd.eventId, cmd.t0, cmd.t1);
+    }
     preview = std::move (p);
 }
 
@@ -3232,6 +3760,7 @@ void NoteEditorView::setFeedback (const juce::String& text, bool limit)
 {
     feedback = text;
     feedbackIsLimit = limit;
+    saidOver.reset();
     setHint (*this, getFeedback());
     if (onFeedbackChanged)
         onFeedbackChanged();
@@ -3279,7 +3808,7 @@ void NoteEditorView::changed (bool fb)
 
 void NoteEditorView::mouseDown (const juce::MouseEvent& e)
 {
-    if (e.mods.isPopupMenu())
+    if (e.mods.isPopupMenu() || mouse::isOther (e))
         return;
     beginGesture (e.position, e.mods, e.getNumberOfClicks());
     // while the button is held, drag events keep coming without a mouse move: the auto-scroll at an edge goes on
@@ -3305,6 +3834,20 @@ void NoteEditorView::mouseMove (const juce::MouseEvent& e)
         hover = text;
         changed (false);
     }
+    // what a drag or a key said was about the thing under the mouse then: over the next one it is over (a notice: once it was read)
+    if (feedback.isEmpty() || isDragging())
+        return;
+    const auto now = placeAt (e.position);
+    if (! saidOver.has_value())
+        saidOver = now;
+    else if (*saidOver != now && getNotice().isEmpty())
+        setFeedback ({}, false);
+}
+
+NoteEditorView::MousePlace NoteEditorView::placeAt (juce::Point<float> p) const
+{
+    const auto h = hitAt (p);
+    return { h.note, h.area, plotArea().contains (p) ? 1 : stripArea().contains (p) ? 2 : rulerArea().contains (p) ? 3 : 0 };
 }
 
 void NoteEditorView::mouseExit (const juce::MouseEvent&)
@@ -3442,6 +3985,17 @@ juce::MouseCursor NoteEditorView::cursorAt (juce::Point<float> pos) const
 
 void NoteEditorView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
+    // while a button is held on something here the view stays under it (the release would apply another value than the one shown);
+    // past an edge it scrolls by itself
+    if (seeking || (isDragging() && drag.kind != DragKind::external))
+        return;
+    // sideways (a tilting wheel, two fingers): along the time. With a key for it either direction does the same (a Mac makes the wheel
+    // go sideways while Shift is held)
+    if (std::abs (w.deltaX) > std::abs (w.deltaY) && ! e.mods.isCommandDown() && ! e.mods.isAltDown())
+    {
+        scrollTime (-(double) w.deltaX * 4.0 * 0.15 * (double) plotArea().getWidth() / pxPerSec);
+        return;
+    }
     const float dy = w.deltaY != 0.0f ? w.deltaY : w.deltaX;
     if (dy == 0.0f)
         return;
@@ -3484,29 +4038,45 @@ bool NoteEditorView::keyStateChanged (bool isKeyDown)
 // painting
 
 void NoteEditorView::drawText (juce::Graphics& g, const juce::String& text, juce::Rectangle<float> box,
-                               juce::Justification j, juce::Colour colour, bool bold)
+                               juce::Justification j, juce::Colour colour, bool bold, float em)
 {
-    const auto f = uiFont (15.0f, bold);
+    const auto f = frameFont (em, bold);
     g.setFont (f);
     g.setColour (colour);
     g.drawText (text, box, j, false);
     stats.texts.push_back ({ text, box, textWidth (text, f) });
 }
 
-void NoteEditorView::drawPill (juce::Graphics& g, const juce::String& text, juce::Point<float> anchor,
+void NoteEditorView::setLarge (bool b)
+{
+    large = b;
+    repaint();
+}
+
+void NoteEditorView::drawPill (juce::Graphics& g, const juce::String& text, juce::Rectangle<float> note,
                                juce::Colour textColour, juce::Colour fill)
 {
-    const auto f = uiFont (15.0f, true);
-    const float w = textWidth (text, f) + 14.0f, h = 22.0f;
-    const auto plot = plotArea();
-    auto r = juce::Rectangle<float> (anchor.x - w * 0.5f, anchor.y - h, w, h);
-    r.setX (juce::jlimit (plot.getX() + 2.0f, juce::jmax (plot.getX() + 2.0f, plot.getRight() - w - 2.0f), r.getX()));
-    r.setY (juce::jlimit (plot.getY() + 2.0f, juce::jmax (plot.getY() + 2.0f, plot.getBottom() - h - 2.0f), r.getY()));
+    const float em = large ? kNoteEm : kEm, gap = 14.0f;            // (the gap: the badges are above the note)
+    const float w = textWidth (text, frameFont (em, true)) + 14.0f, h = (float) lineOf (em) + 4.0f;
+    const auto plot = plotArea().reduced (2.0f);
+    // above the note; below it where the lanes' top leaves no room; beside it where neither does (a low view)
+    auto r = juce::Rectangle<float> (note.getCentreX() - w * 0.5f, note.getY() - gap - h, w, h);
+    if (r.getY() < plot.getY())
+    {
+        r.setY (note.getBottom() + gap);
+        if (r.getBottom() > plot.getBottom())
+        {
+            r.setY (note.getCentreY() - h * 0.5f);
+            r.setX (note.getRight() + 8.0f + w <= plot.getRight() ? note.getRight() + 8.0f : note.getX() - 8.0f - w);
+        }
+    }
+    r.setX (juce::jlimit (plot.getX(), juce::jmax (plot.getX(), plot.getRight() - w), r.getX()));
+    r.setY (juce::jlimit (plot.getY(), juce::jmax (plot.getY(), plot.getBottom() - h), r.getY()));
     g.setColour (fill);
     g.fillRoundedRectangle (r, 6.0f);
     g.setColour (textColour.withAlpha (0.35f));
     g.drawRoundedRectangle (r, 6.0f, 1.0f);
-    drawText (g, text, r, juce::Justification::centred, textColour, true);
+    drawText (g, text, r, juce::Justification::centred, textColour, true, em);
 }
 
 void NoteEditorView::paint (juce::Graphics& g)
@@ -3564,13 +4134,13 @@ void NoteEditorView::paint (juce::Graphics& g)
         empty = ko (u8"이 이벤트에서 찾은 음이 없습니다");
     if (empty.isNotEmpty())
     {
-        const auto f = uiFont (15.0f);
-        const float w = juce::jmin (textWidth (empty, f) + 24.0f, plot.getWidth());
+        const float em = large ? kMessageEm : kEm;
+        const float w = juce::jmin (textWidth (empty, frameFont (em)) + 24.0f, plot.getWidth());
         const float h = juce::jlimit (20.0f, 30.0f, plot.getHeight() - 2.0f);
         auto r = juce::Rectangle<float> (w, h).withCentre (plot.getCentre()).constrainedWithin (plot);
         g.setColour (p.panel.withAlpha (0.92f));
         g.fillRoundedRectangle (r, 6.0f);
-        drawText (g, empty, r, juce::Justification::centred, p.textDim);
+        drawText (g, empty, r, juce::Justification::centred, p.textDim, false, em);
         stats.emptyText = true;
     }
     stats.ms = juce::Time::getMillisecondCounterHiRes() - started;
@@ -3632,7 +4202,11 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
                 if (sp.first > from)
                     shade (from, sp.first);
                 from = juce::jmax (from, sp.second);
-                g.setColour (p.panelLine);
+            }
+            shade (from, 1.0e9);
+            g.setColour (p.textDim.withAlpha (0.8f));       // (over the shade, which starts at the same pixel)
+            for (const auto& sp : e->eventSpans)
+            {
                 for (const double u : { sp.first, sp.second })
                 {
                     const float x = xForTime (u);
@@ -3641,13 +4215,13 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
                 }
                 ++stats.eventBorders;
             }
-            shade (from, 1.0e9);
         }
     }
     if (! paintGutter)
         return;
-    // note names in the gutter: every lane when there is room for the text, else the C of each octave
-    const bool every = laneH >= 16.0f;
+    // note names in the gutter: every lane when there is room for the letters, else the C of each octave
+    const bool every = laneH >= 15.0f;
+    const float labelH = every ? juce::jmin (18.0f, laneH - 0.1f) : 18.0f;
     juce::Graphics::ScopedSaveState save (g);
     g.reduceClipRegion (juce::Rectangle<float> (0.0f, plot.getY(), kGutterW + 1.0f, plot.getHeight()).getSmallestIntegerContainer());
     float lastBottom = -1.0e9f;
@@ -3657,7 +4231,7 @@ void NoteEditorView::paintLanes (juce::Graphics& g, juce::Rectangle<float> plot,
         if (! every && ! isC)
             continue;
         const float yc = yForCents (100.0 * m);
-        auto box = juce::Rectangle<float> (2.0f, yc - 9.0f, kGutterW - 6.0f, 18.0f);
+        auto box = juce::Rectangle<float> (2.0f, yc - labelH * 0.5f, kGutterW - 6.0f, labelH);
         // whole labels only, inside the lanes, never on top of the previous one
         if (box.getY() < plot.getY() || box.getBottom() > plot.getBottom() || box.getY() < lastBottom)
             continue;
@@ -3681,8 +4255,9 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
         g.setColour (p.textDim.withAlpha (0.08f));
         g.fillRect (r);
         hatch (g, r, p.textDim.withAlpha (0.22f), 9.0f);
-        g.setColour (i == selectedArea ? p.text : p.textDim.withAlpha (0.6f));
-        g.drawRect (r, i == selectedArea ? 2.0f : 1.0f);
+        g.setColour (i == selectedArea ? p.text : p.textDim);
+        const float x0 = std::floor (r.getX()), x1 = std::ceil (r.getRight());          // (its edges on whole pixels)
+        g.drawRect (r.withX (x0).withRight (x1), i == selectedArea ? 2.0f : 1.0f);
         ++stats.areas;
     }
 
@@ -3705,7 +4280,8 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
     g.fillPath (ghostShapes);
 
     // blobs
-    const auto colour = context.noteColour;
+    const auto colour = noteBodyColour (context.noteColour);
+    const auto line = withContrast (context.noteColour, p.panel, 4.5f);     // (thin lines between the pixels lose a third)
     const int first = firstVisibleNote (e, uLeft);
     juce::Path fills, hoverFill, connectors;
     for (int i = juce::jmax (0, first - 1); i < (int) e.notes.size(); ++i)
@@ -3718,9 +4294,9 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
         const auto box = noteBox (i);
         // lead-in and tail: hatched (moved with the note, never pitch-shifted)
         if (n.leadIn > 0.0)
-            hatch (g, box.withLeft (xForTime (n.u0 - n.leadIn)).withRight (box.getX()), colour.withAlpha (0.55f), 4.0f);
+            hatch (g, box.withLeft (xForTime (n.u0 - n.leadIn)).withRight (box.getX()), line, 4.0f, 1.2f);
         if (n.tail > 0.0)
-            hatch (g, box.withLeft (box.getRight()).withRight (xForTime (n.u1 + n.tail)), colour.withAlpha (0.55f), 4.0f);
+            hatch (g, box.withLeft (box.getRight()).withRight (xForTime (n.u1 + n.tail)), line, 4.0f, 1.2f);
         if (! n.muted)
             (i == hoverNote ? hoverFill : fills).addRoundedRectangle (box, juce::jmin (5.0f, box.getHeight() * 0.4f));
         else
@@ -3740,7 +4316,7 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
     g.fillPath (fills);
     g.setColour (colour.withAlpha (0.45f));
     g.fillPath (hoverFill);
-    g.setColour (colour.withAlpha (0.8f));
+    g.setColour (line);
     strokePieces (g, connectors, juce::PathStrokeType (2.0f));
     // the ghosts' dashed outlines over the blobs: a ghost under a corrected note stays visible
     // (dashed one by one: each ghost's dashes start at its own corner, whatever else is painted with it, a strip or all)
@@ -3965,7 +4541,7 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
             const float x = xForTime (h.second);
             if (x < box.getX() || x > box.getRight())
                 continue;
-            g.setColour (tool == EditTool::time ? p.text : p.text.withAlpha (0.6f));
+            g.setColour (tool == EditTool::time ? p.text : p.text.withAlpha (0.75f));
             g.drawLine (x, box.getY() - 1.0f, x, box.getBottom() + 3.0f, tool == EditTool::time ? 1.6f : 1.1f);
             juce::Path head;
             head.addTriangle (x - 3.0f, box.getBottom() + 6.0f, x + 3.0f, box.getBottom() + 6.0f, x, box.getBottom() + 2.0f);
@@ -3976,7 +4552,7 @@ void NoteEditorView::paintCurves (juce::Graphics& g, const EditView& e)
         if ((n.pinned & prop::formant) != 0 && std::abs (n.formantCents) >= 1.0 && box.getWidth() > 8.0f)
         {
             const float off = (float) juce::jlimit (-1.0, 1.0, n.formantCents / range::formantMaxCents) * (box.getHeight() * 0.5f - 1.5f);
-            g.setColour (p.text.withAlpha (0.75f));
+            g.setColour (p.text.withAlpha (0.85f));
             g.drawLine (box.getX() + 3.0f, box.getCentreY() - off, box.getRight() - 3.0f, box.getCentreY() - off, 1.3f);
             ++stats.formantMarks;
         }
@@ -4063,8 +4639,9 @@ void NoteEditorView::paintDragOverlay (juce::Graphics& g, juce::Rectangle<float>
         {
             if (u < -1.0e8 || u > 1.0e8)
                 return;
-            g.setColour (hitNow ? p.error : limit ? p.text.withAlpha (0.55f) : p.textDim.withAlpha (0.5f));
+            g.setColour (hitNow ? p.error : limit ? p.text.withAlpha (0.85f) : p.textDim.withAlpha (0.8f));
             dashedVertical (g, xForTime (u), y0, y1, hitNow ? 2.0f : 1.0f);
+            stats.guides.push_back (xForTime (u));
         };
         const auto& cmd = drag.command;
         bool hitLo = false, hitHi = false;
@@ -4100,10 +4677,7 @@ void NoteEditorView::paintDragOverlay (juce::Graphics& g, juce::Rectangle<float>
         auto text = feedback.upToFirstOccurrenceOf (ko (u8" ("), false, false).upToFirstOccurrenceOf (ko (u8" — "), false, false);
         if (feedbackIsLimit)
             text = limitShort (feedback);
-        // above the note, or below it where the lanes' top leaves no room (the pill would cover the note)
-        const bool above = box.getY() - 14.0f - 22.0f >= plot.getY() + 2.0f;
-        drawPill (g, text, { box.getCentreX(), above ? box.getY() - 14.0f : box.getBottom() + 14.0f + 22.0f },
-                  feedbackIsLimit ? p.error : p.text, p.panel.withAlpha (0.95f));
+        drawPill (g, text, box, feedbackIsLimit ? p.error : p.text, p.panel.withAlpha (0.95f));
     }
 }
 
@@ -4152,7 +4726,7 @@ void NoteEditorView::paintStrip (juce::Graphics& g, juce::Rectangle<float> strip
             c0 = c1;
         }
     }
-    g.setColour (p.panelLine);
+    g.setColour (p.textDim.withAlpha (0.8f));
     g.drawHorizontalLine (juce::roundToInt (strip.getCentreY()), strip.getX(), strip.getRight());
     if (! cv.offset.empty() && cv.step > 0.0)
     {
@@ -4230,7 +4804,7 @@ void NoteEditorView::paintRuler (juce::Graphics& g, juce::Rectangle<float> ruler
     const auto& p = pal();
     if (e == nullptr || ruler.getWidth() < 20.0f)
         return;
-    // the smallest step whose labels are at least 80 px apart
+    // the smallest step whose labels are at least 80 px apart ("12:34.25" is 60 px wide)
     const double steps[] = { 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0 };
     double step = steps[std::size (steps) - 1];
     for (double s : steps)
@@ -4241,20 +4815,22 @@ void NoteEditorView::paintRuler (juce::Graphics& g, juce::Rectangle<float> ruler
         }
     const double uLeft = timeForX (ruler.getX()), uRight = timeForX (ruler.getRight());
     // labels in song time (the event starts at songStart)
-    const double first = std::ceil ((e->songStart + uLeft) / step) * step;
     juce::Graphics::ScopedSaveState save (g);
     g.reduceClipRegion (ruler.getSmallestIntegerContainer());
     g.setColour (p.panelLine);
     g.drawHorizontalLine (juce::roundToInt (ruler.getY()), ruler.getX(), ruler.getRight());
-    for (double s = first; s - e->songStart <= uRight; s += step)
+    for (auto k = (juce::int64) std::ceil ((e->songStart + uLeft) / step - 1.0e-6);; ++k)
     {
+        const double s = (double) k * step;     // (not one step after the other: the rounding would add up)
+        if (s - e->songStart > uRight)
+            break;
         const float x = xForTime (s - e->songStart);
         if (x > paintTo || x + 100.0f < paintFrom)
             continue;                       // (a label is at most 80 px wide)
-        g.setColour (p.panelLine);
+        g.setColour (p.textDim.withAlpha (0.8f));
         g.drawVerticalLine (juce::roundToInt (x), ruler.getY(), ruler.getY() + 5.0f);
         const auto label = secondsLabel (s, step);
-        const float w = textWidth (label, uFont15()) + 4.0f;
+        const float w = textWidth (label, frameFont (kSmallEm)) + 4.0f;
         if (x + 3.0f + w > ruler.getRight())
             continue;
         drawText (g, label, juce::Rectangle<float> (x + 3.0f, ruler.getY() + 1.0f, w, ruler.getHeight() - 1.0f),
@@ -4262,12 +4838,10 @@ void NoteEditorView::paintRuler (juce::Graphics& g, juce::Rectangle<float> ruler
     }
 }
 
-juce::Font NoteEditorView::uFont15() { return uiFont (15.0f); }
-
 //==============================================================================
 ValueField::ValueField()
 {
-    setFont (uiFont (15.0f));
+    setFont (frameFont (kEm));
     setMinimumHorizontalScale (1.0f);
     setJustificationType (juce::Justification::centredRight);
     setBorderSize ({ 0, 4, 0, 6 });
@@ -4277,24 +4851,37 @@ ValueField::ValueField()
 
 void ValueField::mouseDown (const juce::MouseEvent& e)
 {
-    startY = e.position.y;
+    held = ! mouse::isOther (e);
+    lastY = e.position.y;
+    moved = 0.0f;
     dragging = false;
 }
 
 void ValueField::mouseDrag (const juce::MouseEvent& e)
 {
-    if (! isEnabled() || isBeingEdited())
+    if (! held || ! isEnabled() || isBeingEdited())
         return;
-    const float dy = startY - e.position.y;
+    const float dy = lastY - e.position.y;
     if (! dragging && std::abs (dy) < 3.0f)
         return;
     dragging = true;
+    // each movement counts by the keys held during it: one pressed or let go of in the middle of a drag makes no jump
+    lastY = e.position.y;
+    moved += dy * (mouse::isFine (e) ? kFine : 1.0f);
     if (onDrag)
-        onDrag (dy, e.mods.isShiftDown());
+        onDrag (moved, false);
+}
+
+void ValueField::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (! mouse::isOther (e))
+        juce::Label::mouseDoubleClick (e);
 }
 
 void ValueField::mouseUp (const juce::MouseEvent& e)
 {
+    if (! std::exchange (held, false))
+        return;
     if (dragging)
     {
         dragging = false;
@@ -4308,7 +4895,7 @@ void ValueField::mouseUp (const juce::MouseEvent& e)
 void ValueField::paint (juce::Graphics& g)
 {
     const auto& p = pal();
-    auto r = getLocalBounds().toFloat().reduced (0.5f, 1.5f);
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
     g.setColour (p.button.withAlpha (isEnabled() ? 1.0f : 0.5f));
     g.fillRoundedRectangle (r, 4.0f);
     g.setColour (isMouseOverOrDragging() && isEnabled() ? p.accent : p.panelLine);
@@ -4328,6 +4915,13 @@ juce::TextEditor* ValueField::createEditorComponent()
     endKeys.ended = false;
     ed->addKeyListener (&endKeys);
     return ed;
+}
+
+void ValueField::editorShown (juce::TextEditor* ed)
+{
+    juce::Label::editorShown (ed);
+    if (onOpened)
+        onOpened();
 }
 
 void ValueField::editorAboutToBeHidden (juce::TextEditor* ed)
@@ -4352,9 +4946,11 @@ void ValueField::textWasEdited()
 //==============================================================================
 namespace
 {
+    juce::String eventChangedText() { return ko (u8"메뉴를 연 사이에 다른 이벤트로 바뀌어 아무것도 바꾸지 않았습니다"); }
+
     enum Row { rowPitch = 0, rowTiming, rowLength, rowDrift, rowVibrato, rowPitchStrength, rowTimingStrength,
                rowGain, rowFormant, rowTransition, rowAttack, rowDetail, kNumRows, rowCents /* 음높이's second field */ };
-    constexpr int kInspRowH = 22, kDenseRowH = 20, kLabelW = 74, kResetW = 22;
+    constexpr int kInspRowH = 24, kDenseRowH = 20, kLabelW = 74, kResetW = 22, kLinkW = 42;
 
     /** The text of a field, unless the user is typing in it: setText closes an open editor, and the window's state comes
         every 66 ms. */
@@ -4373,8 +4969,8 @@ NoteInspector::NoteInspector (NoteEditorView& c)
       gainReset (IconButton::Icon::reset), formantReset (IconButton::Icon::reset), transitionReset (IconButton::Icon::reset),
       attackReset (IconButton::Icon::reset), detailReset (IconButton::Icon::reset), canvas (c)
 {
-    styleText (title, 15.0f, true);
-    styleText (emptyLabel, 15.0f);
+    styleText (title, kEm, true);
+    styleText (emptyLabel, kEm);
     emptyLabel.setText (ko (u8"음을 누르면 값이 나옵니다"), juce::dontSendNotification);
     struct L { juce::Label* l; const char* text; };
     for (const auto& x : { L { &pitchLabel, u8"음높이" }, L { &centLabel, u8"센트" }, L { &timingLabel, u8"박자" }, L { &lengthLabel, u8"길이" },
@@ -4383,14 +4979,13 @@ NoteInspector::NoteInspector (NoteEditorView& c)
                            L { &gainLabel, u8"볼륨" }, L { &formantLabel, u8"포먼트" }, L { &transitionLabel, u8"전환 속도" },
                            L { &attackLabel, u8"어택" }, L { &detailLabel, u8"디테일" } })
     {
-        styleText (*x.l, 15.0f);
+        styleText (*x.l, kEm);
         x.l->setText (ko (x.text), juce::dontSendNotification);
     }
-    styleText (originalLabel, 15.0f);
-    styleText (autoLabel, 15.0f);
-    styleText (gatedNote, 15.0f);
-    styleText (transitionReach, 15.0f);
-    styleText (attackReach, 15.0f);
+    for (auto* l : { &originalLabel, &autoLabel, &gatedNote, &transitionReach, &attackReach })
+        styleText (*l, kSmallEm);
+    for (auto* b : { &linkButton, &resetButton, &matchButton, &offButton, &muteButton })
+        setTextEm (*b, kEm);
     transitionReach.setInterceptsMouseClicks (true, false);     // (their hints)
     attackReach.setInterceptsMouseClicks (true, false);
     gatedNote.setText (ko (u8"자동 보정 꺼짐: 강도 효과 없음"), juce::dontSendNotification);
@@ -4414,6 +5009,7 @@ NoteInspector::NoteInspector (NoteEditorView& c)
         auto* f = fields[r];
         f->onDrag = [this, r] (float px, bool fine) { dragValue (r, px, fine); };
         f->onDragEnd = [this] { endDrag(); };
+        f->onOpened = [this, f] { boxOpened (*f); };
         f->onKeyEnd = [this] { canvas.takeKeyboard(); };
         f->onTyped = [this, r] (const juce::String& s) { typed (r, s); };
         if (r == rowTiming || r == rowLength)
@@ -4424,6 +5020,7 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     }
     centValue.onDrag = [this] (float px, bool fine) { dragValue (rowCents, px, fine); };
     centValue.onDragEnd = [this] { endDrag(); };
+    centValue.onOpened = [this] { boxOpened (centValue); };
     centValue.onKeyEnd = [this] { canvas.takeKeyboard(); };
     centValue.onTyped = [this] (const juce::String& s) { typed (rowCents, s); };
     centDown.onClick = [this] { canvas.nudgePitch (juce::ModifierKeys::currentModifiers.isShiftDown() ? -10.0 : -1.0); };
@@ -4451,6 +5048,17 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     setHint (attackReach, ko (u8"이 음에서 낼 수 있는 어택 빠르기 (음 시작의 자음·숨은 그대로 두고 0.5 ~ 2배까지). 범위 없음: 그대로 낼 수 있는 빠르기가 없음"));
     setHint (detailValue, ko (u8"디테일 — 이 음만 기준의 비브라토·잔떨림을 옮겨오는 정도 (0 ~ 100 %, 자동 = 디테일 노브)"));
     setHint (muteButton, ko (u8"음소거 — 이 음을 재생하지 않습니다 (볼륨 도구로 음을 두 번 클릭해도 됩니다)"));
+    for (auto [caption, value] : std::initializer_list<std::pair<juce::Label*, juce::Component*>> {
+             { &pitchLabel, &pitchValue }, { &centLabel, &centValue }, { &timingLabel, &timingValue }, { &lengthLabel, &lengthValue },
+             { &driftLabel, &driftValue }, { &vibratoLabel, &vibratoValue }, { &pitchStrengthLabel, &pitchStrengthValue },
+             { &timingStrengthLabel, &timingStrengthValue }, { &gainLabel, &gainValue }, { &formantLabel, &formantValue },
+             { &transitionLabel, &transitionValue }, { &attackLabel, &attackValue }, { &detailLabel, &detailValue } })
+        captionOf (*caption, *value);
+    for (auto* l : { &originalLabel, &autoLabel, &emptyLabel, &gatedNote })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (originalLabel, ko (u8"원래 — 녹음된 음높이 (음 이름 + 센트)"));
+    setHint (autoLabel, ko (u8"자동 — 자동 보정이 맞춘 음높이, 손으로 고치기 전 (음 이름 + 센트)"));
+    setHint (emptyLabel, ko (u8"속성 — 고른 음의 값이 나오는 곳입니다. 음을 누르면 고르고, Shift+클릭은 거기까지, Ctrl+클릭은 하나씩 더합니다"));
     muteButton.setButtonText (ko (u8"음소거"));
     muteButton.setClickingTogglesState (true);
     muteButton.onClick = [this]
@@ -4504,11 +5112,18 @@ NoteInspector::NoteInspector (NoteEditorView& c)
              &transitionValue, &transitionReset, &attackLabel, &attackValue, &attackReset, &detailLabel, &detailValue,
              &detailReset, &muteButton, &transitionReach, &attackReach })
         addChildComponent (comp);           // the 고급 page
-    setSize (196, idealHeight (196));
+    setSize (NoteEditorPanel::kInspectorW - 10, idealHeight (NoteEditorPanel::kInspectorW - 10));
     refresh();
 }
 
-std::vector<int> NoteInspector::targets() const { return canvas.getSelection(); }
+std::vector<int> NoteInspector::targets() const { return typedFor != nullptr ? *typedFor : canvas.getSelection(); }
+
+void NoteInspector::boxOpened (ValueField& f)
+{
+    box = &f;
+    boxView = canvas.getEditPtr();
+    boxNotes = canvas.getSelection();
+}
 
 void NoteInspector::setLink (bool b)
 {
@@ -4525,17 +5140,15 @@ void NoteInspector::setOwnLink (int b)
 
 bool NoteInspector::presetsSideBySide (int w) const
 {
-    // [기준에 맞추기] [보정 끄기] in one row when both texts fit their halves
-    const auto f = uiFont (15.0f, true);
-    const int half = (w - 16) / 2;
-    return textWidth (matchButton.getButtonText(), f) <= (float) (half - 10)
-           && textWidth (offButton.getButtonText(), f) <= (float) (w - 16 - half - 10);
+    // [기준에 맞추기] [보정 끄기] in one row when there is room for both texts
+    const auto f = frameFont (kEm, true);
+    return textWidth (matchButton.getButtonText(), f) + textWidth (offButton.getButtonText(), f) + 20.0f <= (float) (w - 16);
 }
 
 bool NoteInspector::originalAndAutoOnOneLine (int w) const
 {
-    const auto f = uiFont (15.0f);
-    return textWidth (originalLabel.getText(), f) + 12.0f + textWidth (autoLabel.getText(), f) <= (float) (w - 12);
+    const auto f = frameFont (kSmallEm);
+    return textWidth (originalLabel.getText(), f) + 14.0f + textWidth (autoLabel.getText(), f) <= (float) (w - 12);
 }
 
 void NoteInspector::setPage (int pg)
@@ -4588,9 +5201,11 @@ void NoteInspector::refresh()
 void NoteInspector::refreshValues()
 {
     const auto* e = canvas.shownEdit();
-    const auto sel = targets();
+    const auto sel = canvas.getSelection();
     const bool have = e != nullptr && ! sel.empty();
     const bool editable = canvas.canEdit();
+    if (box == nullptr || ! box->isBeingEdited())
+        boxView.reset();                    // (closed with nothing typed)
     if (! linkSet)
         setLink (canvas.getContext().link);
     // values: the same for every selected note, else "—" (a drag then changes each by the same amount)
@@ -4656,7 +5271,7 @@ void NoteInspector::refreshValues()
     if (doubtful > 0)
     {
         gatedNote.setText (doubtful == 1 ? ko (u8"기준 소리 적음: 보정 안 함")
-                                         : ko (u8"기준 소리 적은 음 ") + juce::String (doubtful) + ko (u8"개: 보정 안 함"),
+                                         : ko (u8"기준 소리 적은 ") + juce::String (doubtful) + ko (u8"음: 보정 안 함"),
                            juce::dontSendNotification);
         setHint (gatedNote, ko (u8"기준 소리 적음 — 이 구절에는 기준 트랙의 소리가 적어 음정을 그대로 두었습니다. 기준 음이 맞으면 [기준에 맞추기]를 누르세요"));
     }
@@ -4737,6 +5352,7 @@ void NoteInspector::refreshValues()
                                   : transitionRefusal());
     transitionReach.setVisible (page == 1 && transitionReach.getText().isNotEmpty() && canvas.hasFeature (feature::transition));
     setHint (transitionValue, legato > 0 && transitions == 0 ? transitionRefusal() : transitionHint());
+    captionOf (transitionLabel, transitionValue);
     // (the model's reach of each selected note: EditView's, else asked now, on this page only). A note that takes no
     // attack anchor ([1, 1]) or whose range is empty (computed, nothing reachable) does not narrow the others'
     double reachLo = range::attackMin, reachHi = range::attackMax;
@@ -4810,7 +5426,7 @@ void NoteInspector::refreshValues()
 juce::String NoteInspector::summary() const
 {
     const auto* e = canvas.shownEdit();
-    const auto sel = targets();
+    const auto sel = canvas.getSelection();
     if (e == nullptr || sel.empty())
         return {};
     juce::String s = (sel.size() == 1 ? ko (u8"1음") : juce::String ((int) sel.size()) + ko (u8"음")) + ": "
@@ -4843,7 +5459,7 @@ void NoteInspector::resized()
         {
             if (! l.isVisible())
                 return;
-            l.setBounds (valueX - 40, y, w - (valueX - 40) - 6, rowH);
+            l.setBounds (valueX - 50, y, w - (valueX - 50) - 4, rowH);
             y += rowH;
         };
         row (gainLabel, gainValue, gainReset);
@@ -4868,7 +5484,7 @@ void NoteInspector::resized()
     y += rowH;
     if (dense && originalAndAutoOnOneLine (w))
     {
-        const auto f = uiFont (15.0f);
+        const auto f = frameFont (kSmallEm);
         const int wo = (int) std::ceil (textWidth (originalLabel.getText(), f)) + 2;
         const int x0 = juce::jmax (6, w - 6 - (wo + 10 + (int) std::ceil (textWidth (autoLabel.getText(), f)) + 2));
         originalLabel.setBounds (x0, y, wo, rowH);
@@ -4899,17 +5515,19 @@ void NoteInspector::resized()
         y += rowH;
     }
     y += dense ? 2 : 4;
-    const int left = dense ? 6 + 48 + 4 : 6;        // (the dense form: one row less, 연동 beside the reset button)
+    const int left = dense ? 6 + kLinkW + 4 : 6;    // (the dense form: one row less, 연동 beside the reset button)
     if (dense)
-        linkButton.setBounds (6, y, 48, buttonH);
+        linkButton.setBounds (6, y, kLinkW, buttonH);
     resetButton.setBounds (left, y, w - 6 - left - 30, buttonH);
     resetMenuButton.setBounds (w - 6 - 26, y + (buttonH - 26) / 2, 26, 26);
     y += buttonH + 2;
     if (presetsSideBySide (w))
     {
-        const int half = (w - 16) / 2;
-        matchButton.setBounds (6, y, half, buttonH);
-        offButton.setBounds (6 + half + 4, y, w - 16 - half, buttonH);
+        // (as much room around the one text as around the other)
+        const auto f = frameFont (kEm, true);
+        const int first = (w - 16) / 2 + juce::roundToInt (0.5f * (textWidth (matchButton.getButtonText(), f) - textWidth (offButton.getButtonText(), f)));
+        matchButton.setBounds (6, y, first, buttonH);
+        offButton.setBounds (6 + first + 4, y, w - 16 - first, buttonH);
     }
     else
     {
@@ -4926,7 +5544,7 @@ void NoteInspector::paint (juce::Graphics& g)
 void NoteInspector::sendChange (const std::function<void (NoteChange&, const EditNote&)>& fill, uint32_t bits,
                                 const juce::String& label, bool preview)
 {
-    const auto* e = preview && dragBase != nullptr ? dragBase.get() : canvas.shownEdit();
+    const auto* e = preview ? canvas.externalBase() : canvas.shownEdit();
     if (e == nullptr || ! canvas.canEdit())
         return;
     EditCommand c;
@@ -4959,10 +5577,7 @@ void NoteInspector::sendChange (const std::function<void (NoteChange&, const Edi
     canvas.showNotice (numLimited == 0 ? juce::String()                         // (what was said before is over)
                        : numLimited == (int) c.changes.size() ? limitReason : ko (u8"일부 음 — ") + limitReason);
     if (preview)
-    {
-        dragCommand = c;
         canvas.previewExternal (c);
-    }
     else
         canvas.apply (c);
 }
@@ -4988,13 +5603,16 @@ void NoteInspector::dragValue (int row, float pixels, bool fine)
 {
     if (! canvas.canEdit())
         return;
-    if (dragBase == nullptr)
+    if (! dragHeld)
     {
-        dragBase = canvas.getEditPtr();
+        dragHeld = true;
         if (row == rowTiming || row == rowLength)
             prepareOwnRooms();
+        canvas.beginExternal();
     }
-    const double scale = fine ? 0.25 : 1.0;
+    else if (canvas.externalBase() == nullptr)
+        return;                             // Esc, an undo or another event ended it: the held button moves nothing any more
+    const double scale = fine ? (double) ValueField::kFine : 1.0;
     const double steps = (double) juce::roundToInt ((double) pixels * scale);
     const bool linked = link;
     switch (row)
@@ -5124,25 +5742,40 @@ void NoteInspector::dragValue (int row, float pixels, bool fine)
 
 void NoteInspector::endDrag()
 {
+    dragHeld = false;
     canvas.endExternal (true);
-    dragBase.reset();
-    dragCommand = {};
 }
 
 void NoteInspector::typed (int row, const juce::String& rawText)
 {
-    const auto text = rawText.trim().replace (ko (u8"−"), "-");
+    // a value typed is for the notes its box was opened on, wherever they are in the list by now
+    std::vector<int> notes = canvas.getSelection();
+    if (const auto openedOn = std::exchange (boxView, nullptr))
+    {
+        notes = canvas.notesNow (*openedOn, boxNotes);
+        if (notes.empty() && ! boxNotes.empty())
+        {
+            canvas.showNotice (ko (u8"입력하는 동안 그 음이 없어져 아무것도 바꾸지 않았습니다"));
+            refresh();
+            return;
+        }
+    }
+    const auto text = plainText (rawText).trim();
     const auto* e = canvas.shownEdit();
-    if (e == nullptr || targets().empty())
+    if (e == nullptr || notes.empty())
         return;
+    const juce::ScopedValueSetter<const std::vector<int>*> scope (typedFor, &notes, nullptr);
     const bool autoWord = text.isEmpty() || text == ko (u8"자동");
-    const double number = text.retainCharacters ("0123456789.-+").getDoubleValue();
+    // (how far the values go: +-1200 cents, +-1000 ms, else some hundreds)
+    const double most = row == rowPitch || row == rowCents ? kMaxPitchCents : row == rowTiming ? kMaxMoveSeconds * 1000.0 : 0.0;
+    double number = 0.0;
+    const bool read = readNumber (text, most, number);
     const auto unread = [this, row]
     {
         canvas.showNotice (row == rowPitch ? ko (u8"음 이름을 읽지 못해 바꾸지 않았습니다 — 예: A4, A4 +20, +1 (반음), -30c")
                                            : ko (u8"숫자를 읽지 못해 바꾸지 않았습니다"));
     };
-    if (! autoWord && ! text.containsAnyOf ("0123456789"))
+    if (! autoWord && ! read)
     {
         unread();
         refresh();
@@ -5160,7 +5793,7 @@ void NoteInspector::typed (int row, const juce::String& rawText)
             // "A4 +3" / "a#3 -20": absolute; "+2" / "-1": semitones added; "+30c" / "-5¢": cents added
             // (the 센트 field below: cents from the note's name)
             const auto lower = text.toLowerCase();
-            const bool cents = lower.endsWithChar ('c') || text.endsWith (ko (u8"¢")) || lower.endsWith ("cent");
+            const bool cents = lower.endsWithChar ('c') || text.endsWith (ko (u8"¢")) || lower.endsWith ("cent") || text.endsWith (ko (u8"센트"));
             if (text.startsWithChar ('+') || text.startsWithChar ('-'))
             {
                 const double add = cents ? number : 100.0 * number;
@@ -5200,7 +5833,8 @@ void NoteInspector::typed (int row, const juce::String& rawText)
                 break;
             }
             const int octave = octaveText.getIntValue();
-            const double off = rest.substring (octaveText.length()).retainCharacters ("0123456789.-+").getDoubleValue();
+            double off = 0.0;
+            readNumber (rest.substring (octaveText.length()), most, off);
             const double centre = 100.0 * (double) ((octave + 1) * 12 + pc) + off;
             sendChange ([this, centre] (NoteChange& ch, const EditNote& n)
             {
@@ -5391,6 +6025,7 @@ void NoteInspector::setStrengths (double value, const juce::String& label)
 
 juce::PopupMenu NoteInspector::createResetMenu() const
 {
+    menuEvent = shownEvent();
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     const bool sel = ! targets().empty() && canvas.canEdit();
@@ -5459,8 +6094,10 @@ std::vector<NoteInspector::Run> NoteInspector::selectedRuns() const
         return runs;
     for (int i : targets())
     {
+        if (i < 0 || i >= (int) e->notes.size())
+            continue;
         const auto& n = e->notes[(size_t) i];
-        const uint64_t event = (size_t) i < e->noteEvents.size() ? e->noteEvents[(size_t) i] : 0;
+        const uint64_t event = eventOf (e->noteEvents, i);
         if (runs.empty() || runs.back().eventId != event)
             runs.push_back ({ event, n.t0, n.t1 });
         runs.back().t1 = n.t1;
@@ -5468,8 +6105,20 @@ std::vector<NoteInspector::Run> NoteInspector::selectedRuns() const
     return runs;
 }
 
+std::pair<uint64_t, uint64_t> NoteInspector::shownEvent() const
+{
+    const auto* e = canvas.shownEdit();
+    return e != nullptr ? std::make_pair (e->eventId, e->shownEvent) : std::make_pair ((uint64_t) 0, (uint64_t) 0);
+}
+
 void NoteInspector::resetMenuChosen (int r)
 {
+    const auto openedOn = std::exchange (menuEvent, {});
+    if (r > 0 && openedOn.first != 0 && openedOn != shownEvent())
+    {
+        canvas.showNotice (eventChangedText());
+        return;
+    }
     switch (r)
     {
         case 1: resetProps (prop::centre, ko (u8"음높이 되돌리기")); break;
@@ -5529,11 +6178,13 @@ void NoteInspector::resetMenuChosen (int r)
 //==============================================================================
 PitchBox::PitchBox (NoteInspector& i) : down (IconButton::Icon::minus), up (IconButton::Icon::plus), inspector (i)
 {
-    styleText (name, 15.0f, true, juce::Justification::centredRight);
+    styleText (name, kEm, true, juce::Justification::centredRight);
+    cents.setFont (frameFont (kEm, true));
     for (auto* c : std::initializer_list<juce::Component*> { &name, &cents, &down, &up })
         addAndMakeVisible (c);
     cents.onDrag = [this] (float px, bool fine) { inspector.centValue.onDrag (px, fine); };
     cents.onDragEnd = [this] { inspector.centValue.onDragEnd(); };
+    cents.onOpened = [this] { inspector.boxOpened (cents); };
     cents.onKeyEnd = [this] { inspector.centValue.onKeyEnd(); };
     cents.onTyped = [this] (const juce::String& s) { inspector.centValue.onTyped (s); };
     down.onClick = [this] { inspector.centDown.onClick(); };
@@ -5541,6 +6192,8 @@ PitchBox::PitchBox (NoteInspector& i) : down (IconButton::Icon::minus), up (Icon
     setHint (cents, ko (u8"센트 — 고른 음이 음 이름에서 벗어난 정도 (100센트 = 반음). 위아래로 끌면 1센트씩, 두 번 클릭해 입력: 0, -12, +30"));
     setHint (down, ko (u8"고른 음 1센트 내리기 (Shift+클릭: 10센트) — 키는 Alt+↓ 1센트, Shift+↓ 10센트"));
     setHint (up, ko (u8"고른 음 1센트 올리기 (Shift+클릭: 10센트) — 키는 Alt+↑ 1센트, Shift+↑ 10센트"));
+    name.setInterceptsMouseClicks (true, false);
+    setHint (name, ko (u8"고른 음의 이름 — 오른쪽 칸은 거기서 벗어난 정도입니다 (100센트 = 반음)"));
     refresh();
 }
 
@@ -5562,45 +6215,36 @@ void PitchBox::refresh()
         cents.setColour (id, p.text);           // (the field draws it weaker while it is off)
 }
 
+void PitchBox::setLarge (bool b)
+{
+    large = b;
+    name.setFont (frameFont (large ? kNoteEm : kEm, true));
+    cents.setFont (frameFont (large ? kNoteEm : kEm, true));
+    resized();
+}
+
+int PitchBox::centsWidth() const { return (int) std::ceil (textWidth (centsText (-50.0), cents.getFont())) + 14; }
+
 int PitchBox::getIdealWidth() const
 {
-    const auto f = uiFont (15.0f, true);
-    return (int) std::ceil (juce::jmax (textWidth ("A#4", f), textWidth ("G#5", f), textWidth (ko (u8"센트"), f))) + 6 + 4 + 62 + 4 + 26 + 3 + 26;
+    const auto f = name.getFont();
+    return (int) std::ceil (juce::jmax (textWidth ("A#4", f), textWidth ("G#5", f), textWidth (ko (u8"센트"), f))) + 6 + 4 + centsWidth() + 4 + 2 * buttonSize() + 3;
 }
 
 void PitchBox::resized()
 {
     auto r = getLocalBounds();
-    up.setBounds (r.removeFromRight (26).reduced (0, 1));
+    up.setBounds (r.removeFromRight (buttonSize()).reduced (0, 1));
     r.removeFromRight (3);
-    down.setBounds (r.removeFromRight (26).reduced (0, 1));
+    down.setBounds (r.removeFromRight (buttonSize()).reduced (0, 1));
     r.removeFromRight (4);
-    cents.setBounds (r.removeFromRight (62).reduced (0, 3));
+    cents.setBounds (r.removeFromRight (centsWidth()).reduced (0, 2));
     r.removeFromRight (4);
     name.setBounds (r);
 }
 
 //==============================================================================
 // the track view (F8)
-
-namespace
-{
-    /** A merged note: its input and output times shifted by the event's start against the first event's, so that the
-        notes of the whole track stay sorted on both axes (the editor finds a note again by its input start); the
-        sentinels and infinities of an unknown or unlimited room stay. */
-    void shiftNote (EditNote& n, double off)
-    {
-        auto sh = [off] (double& v) { if (std::isfinite (v) && std::abs (v) < 1.0e8) v += off; };
-        for (double* v : { &n.t0, &n.t1, &n.u0, &n.u1, &n.autoU0, &n.autoU1, &n.onsetMin, &n.onsetFree, &n.onsetMax, &n.endMin,
-                           &n.endFree, &n.endMax, &n.frontMin, &n.frontMax, &n.backMin, &n.backMax })
-            sh (*v);
-        for (auto& h : n.timeHandles)
-        {
-            h.first += off;
-            h.second += off;
-        }
-    }
-}
 
 bool TrackViewAdapter::currentSpan (double& u0, double& u1) const
 {
@@ -5627,7 +6271,6 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             events.push_back (e);
     currentEvent = current;
     notes.clear();
-    areas.clear();
     offsets.clear();
     view = nullptr;
     if (events.empty())
@@ -5644,6 +6287,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
         anyEditable = anyEditable || e->editable();
     }
     v->eventId = kTrackViewId;
+    v->shownEvent = current;
     v->songStart = origin;
     v->length = end;
     v->mode = anyEditable ? EditMode::editable : events.front()->mode;
@@ -5694,7 +6338,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             a.u0 += off;
             a.u1 += off;
             v->protectedAreas.push_back (a);
-            areas.push_back ({ e->eventId, i, off, e->editable() });
+            v->areaEvents.push_back (e->eventId);
         }
         if (e->eventId == current)
             for (auto o : e->orphans)          // (the shown event's: the banner and [목록] are about it)
@@ -5731,6 +6375,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             v->eventCount = e->eventCount;
         }
     }
+    v->eventStarts = offsets;
     view = v;
 }
 
@@ -5756,22 +6401,6 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
                 return o.second;
         return 0.0;
     };
-    auto eventAt = [this] (double u) -> uint64_t      // the event whose span holds u (else the nearest)
-    {
-        uint64_t best = offsets.empty() ? 0 : offsets.front().first;
-        double bestDist = 1.0e18;
-        for (size_t i = 0; i < offsets.size() && i < view->eventSpans.size(); ++i)
-        {
-            const auto& sp = view->eventSpans[i];
-            const double dist = u < sp.first ? sp.first - u : u > sp.second ? u - sp.second : 0.0;
-            if (dist < bestDist)
-            {
-                bestDist = dist;
-                best = offsets[i].first;
-            }
-        }
-        return best;
-    };
     switch (c.kind)
     {
         case K::notes:
@@ -5786,8 +6415,9 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
             bool one = true;
             for (auto ch : c.changes)
             {
-                if (ch.index < 0 || ch.index >= (int) notes.size())
-                    continue;
+                if (ch.index < 0 || ch.index >= (int) notes.size()
+                    || std::abs (view->notes[(size_t) ch.index].t0 - ch.t0) > kSameTime)
+                    continue;                       // (not that note any more: never another one's edit)
                 const auto& src = notes[(size_t) ch.index];
                 if (! src.editable)
                     continue;                       // a note of an event that cannot be edited stays as it is
@@ -5824,7 +6454,7 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
         case K::protect:
         case K::resetBoundaries:            // (of the selected notes: their event is known)
         {
-            const uint64_t ev = c.eventId != 0 ? c.eventId : eventAt (0.5 * (c.u0 + c.u1));
+            const uint64_t ev = c.eventId != 0 ? c.eventId : eventAt (*view, 0.5 * (c.u0 + c.u1));
             const double off = offsetOf (ev);
             m.t0 -= off;
             m.t1 -= off;
@@ -5836,15 +6466,15 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
         case K::resizeArea:
         case K::unprotect:
         {
-            if (c.area < 0 || c.area >= (int) areas.size() || ! areas[(size_t) c.area].editable)
+            // (its event and its index there: a preview can show fewer areas than there are, one joined with the next)
+            const auto of = std::find_if (events.begin(), events.end(), [&c] (const auto& e) { return e->eventId == c.eventId; });
+            if (of == events.end() || ! (*of)->editable())
                 return {};
-            const auto& src = areas[(size_t) c.area];
-            m.area = src.index;
-            m.t0 -= src.offset;
-            m.t1 -= src.offset;
-            m.u0 -= src.offset;
-            m.u1 -= src.offset;
-            m.eventId = src.eventId;
+            const double off = offsetOf (c.eventId);
+            m.t0 -= off;
+            m.t1 -= off;
+            m.u0 -= off;
+            m.u1 -= off;
             break;
         }
         case K::resetEvent:             // the selected notes' event (NoteInspector::selectedRuns), else the shown one
@@ -5933,6 +6563,13 @@ namespace
     }
 }
 
+namespace
+{
+    int labelWidth (const juce::Label& l) { return (int) std::ceil (textWidth (l.getText(), l.getFont())) + 8; }
+    /** [적용] and [취소]. */
+    int answerWidth (const juce::TextButton& b, float em) { return juce::jmax (64, buttonWidth (b.getButtonText(), em) + 8); }
+}
+
 PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
     : targetChoice ({ ko (u8"반음"), ko (u8"스케일"), ko (u8"기준 음") }), scopeChoice ({ ko (u8"선택한 음"), ko (u8"모든 음") }),
       canvas (c)
@@ -5942,12 +6579,12 @@ PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
                            L { &driftLabel, u8"흔들림 줄이기", false }, L { &targetLabel, u8"맞출 곳", false },
                            L { &scopeLabel, u8"범위", false } })
     {
-        styleText (*x.l, 15.0f, x.bold);
+        styleText (*x.l, kEm, x.bold);
         x.l->setText (ko (x.text), juce::dontSendNotification);
     }
-    styleText (centreValue, 15.0f, false, juce::Justification::centredRight);
-    styleText (driftValue, 15.0f, false, juce::Justification::centredRight);
-    styleText (countLabel, 15.0f);
+    styleText (centreValue, kEm, false, juce::Justification::centredRight);
+    styleText (driftValue, kEm, false, juce::Justification::centredRight);
+    styleText (countLabel, kEm);
     stylePanelSlider (centreSlider);
     stylePanelSlider (driftSlider);
     centreSlider.setValue (100.0, juce::dontSendNotification);
@@ -5970,19 +6607,70 @@ PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
     setHint (includeEdited, ko (u8"손으로 고친 음도 포함 — 끄면 음높이·흔들림을 손으로 바꾼 음은 그대로 둡니다"));
     setHint (applyButton, ko (u8"적용 — 미리 보이는 결과를 한 단계로 적용합니다 (Ctrl+Z로 되돌림)"));
     setHint (cancelButton, ko (u8"취소 — 아무것도 바꾸지 않고 닫습니다"));
+    for (auto [caption, control] : std::initializer_list<std::pair<juce::Label*, juce::Component*>> {
+             { &centreLabel, &centreSlider }, { &centreValue, &centreSlider }, { &driftLabel, &driftSlider }, { &driftValue, &driftSlider },
+             { &targetLabel, &targetChoice }, { &scopeLabel, &scopeChoice } })
+        captionOf (*caption, *control);
+    for (auto* l : { &title, &countLabel })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (title, ko (u8"음정 맞춤 — 음들의 음높이 가운데와 흔들림을 한 번에 맞춥니다. 결과가 미리 보이고, [적용]을 눌러야 남습니다"));
+    setHint (countLabel, ko (u8"[적용]을 누르면 바뀌는 음의 수"));
     for (auto* comp : std::initializer_list<juce::Component*> { &title, &centreLabel, &centreSlider, &centreValue, &driftLabel,
                                                                &driftSlider, &driftValue, &targetLabel, &targetChoice, &scopeLabel,
                                                                &scopeChoice, &includeEdited, &countLabel, &applyButton, &cancelButton })
         addAndMakeVisible (comp);
     noKeyboardFocus (*this);
     setMouseClickGrabsKeyboardFocus (false);
-    setSize (idealWidth(), kHeight);
+    setLetters();
+    setSize (idealWidth(), idealHeight());
+}
+
+void PitchMacroPanel::setLarge (bool b)
+{
+    large = b;
+    setLetters();
+    if (! isVisible())                          // (a hidden one keeps its own size: its parts always fit their texts)
+        setSize (wide ? wideWidth() : idealWidth(), wide ? kWideHeight : idealHeight());
+    resized();
+}
+
+void PitchMacroPanel::setLetters()
+{
+    // (the wide form is there for a low view: its three rows have the smaller letters)
+    const bool big = large && ! wide;
+    em = big ? kToolEm : kEm;
+    title.setFont (frameFont (em, true));
+    for (auto* l : { &centreLabel, &driftLabel, &targetLabel, &scopeLabel })
+        l->setFont (frameFont (em, big));
+    for (auto* l : { &centreValue, &driftValue })
+        l->setFont (frameFont (big ? kNoteEm : kEm, big));
+    countLabel.setFont (frameFont (big ? kMessageEm : kEm));
+    targetChoice.setChoiceEm (em);
+    scopeChoice.setChoiceEm (em);
+    for (auto* b : { &includeEdited, &applyButton, &cancelButton })
+        setTextEm (*b, em);
 }
 
 int PitchMacroPanel::idealWidth() const
 {
-    return juce::jmax (340, 14 + 110 + targetChoice.getIdealWidth() + 14);
+    const int choices = labelColumn() + juce::jmax (targetChoice.getIdealWidth(), scopeChoice.getIdealWidth());
+    const int count = (int) std::ceil (textWidth (ko (u8"바뀌는 음이 없습니다"), countLabel.getFont())) + 12 + 2 * answerWidth (applyButton, em) + 6;
+    return 28 + juce::jmax (312, juce::jmax (choices, count));
 }
+
+int PitchMacroPanel::idealHeight() const { return 20 + rowHeight() + 5 * (rowHeight() + 4) + 4 + rowHeight(); }
+
+int PitchMacroPanel::rowHeight() const { return lineOf (large && ! wide ? kNoteEm : kEm) + 7; }
+
+int PitchMacroPanel::labelColumn() const
+{
+    int w = 0;
+    for (auto* l : { &centreLabel, &driftLabel, &targetLabel, &scopeLabel })
+        w = juce::jmax (w, labelWidth (*l));
+    return w + 4;
+}
+
+int PitchMacroPanel::valueColumn() const { return (int) std::ceil (textWidth ("100 %", centreValue.getFont())) + 6; }
 
 PitchMacro PitchMacroPanel::getMacro() const
 {
@@ -6024,10 +6712,17 @@ void PitchMacroPanel::open()
     update();
 }
 
+void PitchMacroPanel::refreshFromModel()
+{
+    if (isVisible() && canvas.externalChangeCount() != changesSeen)
+        update();
+}
+
 void PitchMacroPanel::update()
 {
     if (updating || ! isVisible())
         return;
+    changesSeen = canvas.externalChangeCount();
     const auto m = getMacro();
     centreValue.setText (juce::String (juce::roundToInt (m.centrePct)) + " %", juce::dontSendNotification);
     driftValue.setText (juce::String (juce::roundToInt (m.driftReductionPct)) + " %", juce::dontSendNotification);
@@ -6057,33 +6752,27 @@ void PitchMacroPanel::close (bool apply)
         onClosed();
 }
 
-namespace
-{
-    int labelWidth (const juce::Label& l, bool bold = false)
-    {
-        return (int) std::ceil (textWidth (l.getText(), uiFont (15.0f, bold))) + 8;
-    }
-}
-
 void PitchMacroPanel::setWide (bool w)
 {
     if (w == wide)
         return;
     wide = w;
+    setLetters();
     resized();
 }
 
 int PitchMacroPanel::wideWidth() const
 {
-    const int sliders = 2 * (104 + 120 + 50) + 16;
+    const int sliders = 2 * (labelColumn() + 110 + valueColumn()) + 16;
     const int choices = labelWidth (targetLabel) + targetChoice.getIdealWidth() + 16 + labelWidth (scopeLabel)
-                        + scopeChoice.getIdealWidth() + 16 + buttonWidth (includeEdited.getButtonText());
+                        + scopeChoice.getIdealWidth() + 16 + buttonWidth (includeEdited.getButtonText(), em);
     return 28 + juce::jmax (sliders, choices);
 }
 
 void PitchMacroPanel::resized()
 {
     auto r = getLocalBounds().reduced (14, 10);
+    const int labelW = labelColumn(), valueW = valueColumn(), answerW = answerWidth (applyButton, em);
     if (wide)
     {
         // three rows: the title, the count, [적용] [취소] / the two amounts / the target, the scope, the toggle
@@ -6092,20 +6781,20 @@ void PitchMacroPanel::resized()
         auto row2 = r.removeFromTop (26);
         r.removeFromTop (4);
         auto row3 = r.removeFromTop (26);
-        cancelButton.setBounds (row1.removeFromRight (64));
+        cancelButton.setBounds (row1.removeFromRight (answerW));
         row1.removeFromRight (6);
-        applyButton.setBounds (row1.removeFromRight (64));
-        title.setBounds (row1.removeFromLeft (labelWidth (title, true) + 8));
+        applyButton.setBounds (row1.removeFromRight (answerW));
+        title.setBounds (row1.removeFromLeft (labelWidth (title) + 8));
         countLabel.setBounds (row1.withTrimmedRight (8));
         const int colW = (row2.getWidth() - 16) / 2;
         auto a = row2.removeFromLeft (colW);
         row2.removeFromLeft (16);
         auto b = row2;
-        centreLabel.setBounds (a.removeFromLeft (104));
-        centreValue.setBounds (a.removeFromRight (50));
+        centreLabel.setBounds (a.removeFromLeft (labelW));
+        centreValue.setBounds (a.removeFromRight (valueW));
         centreSlider.setBounds (a.reduced (4, 2));
-        driftLabel.setBounds (b.removeFromLeft (104));
-        driftValue.setBounds (b.removeFromRight (50));
+        driftLabel.setBounds (b.removeFromLeft (labelW));
+        driftValue.setBounds (b.removeFromRight (valueW));
         driftSlider.setBounds (b.reduced (4, 2));
         targetLabel.setBounds (row3.removeFromLeft (labelWidth (targetLabel)));
         targetChoice.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), targetChoice.getIdealWidth())));
@@ -6113,40 +6802,40 @@ void PitchMacroPanel::resized()
         scopeLabel.setBounds (row3.removeFromLeft (labelWidth (scopeLabel)));
         scopeChoice.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), scopeChoice.getIdealWidth())));
         row3.removeFromLeft (16);
-        includeEdited.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), buttonWidth (includeEdited.getButtonText()))));
+        includeEdited.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), buttonWidth (includeEdited.getButtonText(), em))));
         return;
     }
-    title.setBounds (r.removeFromTop (24));
-    r.removeFromTop (4);
-    auto line = [&r] { auto l = r.removeFromTop (26); r.removeFromTop (4); return l; };
+    const int rowH = rowHeight();
+    title.setBounds (r.removeFromTop (rowH));
+    auto line = [&r, rowH] { auto l = r.removeFromTop (rowH); r.removeFromTop (4); return l; };
     {
         auto l = line();
-        centreLabel.setBounds (l.removeFromLeft (104));
-        centreValue.setBounds (l.removeFromRight (50));
+        centreLabel.setBounds (l.removeFromLeft (labelW));
+        centreValue.setBounds (l.removeFromRight (valueW));
         centreSlider.setBounds (l.reduced (4, 2));
     }
     {
         auto l = line();
-        driftLabel.setBounds (l.removeFromLeft (104));
-        driftValue.setBounds (l.removeFromRight (50));
+        driftLabel.setBounds (l.removeFromLeft (labelW));
+        driftValue.setBounds (l.removeFromRight (valueW));
         driftSlider.setBounds (l.reduced (4, 2));
     }
     {
         auto l = line();
-        targetLabel.setBounds (l.removeFromLeft (104));
+        targetLabel.setBounds (l.removeFromLeft (labelW));
         targetChoice.setBounds (l.removeFromLeft (juce::jmin (l.getWidth(), targetChoice.getIdealWidth())));
     }
     {
         auto l = line();
-        scopeLabel.setBounds (l.removeFromLeft (104));
+        scopeLabel.setBounds (l.removeFromLeft (labelW));
         scopeChoice.setBounds (l.removeFromLeft (juce::jmin (l.getWidth(), scopeChoice.getIdealWidth())));
     }
-    auto bottom = r.removeFromBottom (28);
-    cancelButton.setBounds (bottom.removeFromRight (64));
+    auto l = line();
+    includeEdited.setBounds (l.removeFromLeft (buttonWidth (includeEdited.getButtonText(), em)));
+    auto bottom = r.removeFromBottom (rowH);
+    cancelButton.setBounds (bottom.removeFromRight (answerW));
     bottom.removeFromRight (6);
-    applyButton.setBounds (bottom.removeFromRight (64));
-    auto l = r.removeFromTop (26);
-    includeEdited.setBounds (l.removeFromLeft (buttonWidth (includeEdited.getButtonText())));
+    applyButton.setBounds (bottom.removeFromRight (answerW));
     countLabel.setBounds (bottom.withTrimmedRight (6));
 }
 
@@ -6164,13 +6853,13 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     for (const auto& x : { L { &title, u8"스케일", true }, L { &keyLabel, u8"으뜸음", false }, L { &typeLabel, u8"종류", false },
                            L { &degreesLabel, u8"음", false } })
     {
-        styleText (*x.l, 15.0f, x.bold);
+        styleText (*x.l, kEm, x.bold);
         x.l->setText (ko (x.text), juce::dontSendNotification);
     }
-    styleText (suggestionLabel, 15.0f);
+    styleText (suggestionLabel, kEm);
     for (int k = 0; k < 12; ++k)
     {
-        auto* b = keyButtons.add (new juce::TextButton (keyName (k)));
+        auto* b = keyButtons.add (new mouse::PushButton (keyName (k)));
         b->onClick = [this, k]
         {
             current.key = k;
@@ -6179,7 +6868,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
             refresh();
         };
         addAndMakeVisible (b);
-        auto* d = degreeButtons.add (new juce::TextButton (juce::String (k + 1)));
+        auto* d = degreeButtons.add (new mouse::PushButton (juce::String (k + 1)));
         d->onClick = [this, k]
         {
             if (k == 0)
@@ -6191,7 +6880,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     }
     for (int i = 0; i < 3; ++i)
     {
-        auto* b = suggestionButtons.add (new juce::TextButton());
+        auto* b = suggestionButtons.add (new mouse::PushButton());
         b->onClick = [this, i]
         {
             if (i < (int) seen.size())
@@ -6230,13 +6919,64 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     setHint (noneButton, ko (u8"스케일 없음 — 음 칸을 반음으로만 보여 주고, 맞춤 '스케일'은 반음처럼 됩니다"));
     setHint (applyButton, ko (u8"적용 — 고른 스케일을 정합니다 (음 칸의 음영, 맞춤 '스케일', 음정 맞춤에 쓰임; Ctrl+Z로 되돌림)"));
     setHint (cancelButton, ko (u8"취소 — 스케일을 바꾸지 않고 닫습니다"));
+    const auto keyHint = ko (u8"으뜸음 — 음계가 시작하는 음을 고릅니다 (C = 도)"),
+               degreeHint = ko (u8"음 — 사용자 지정 스케일에 넣을 음을 눌러 켜고 끕니다 (첫 음은 으뜸음이라 늘 켜져 있음)");
+    for (auto* b : keyButtons)
+        setHint (*b, keyHint);
+    for (auto* b : degreeButtons)
+        setHint (*b, degreeHint);
+    captionOf (typeLabel, typeButton);
+    captionOf (suggestionLabel, suggestButton);
+    for (auto* l : { &title, &keyLabel, &degreesLabel })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (title, ko (u8"스케일 — 지금 고른 조와 음계. 괄호 안의 센트는 기준 트랙의 조율이 어긋난 정도입니다"));
+    setHint (keyLabel, keyHint);
+    setHint (degreesLabel, degreeHint);
     for (auto* comp : std::initializer_list<juce::Component*> { &title, &keyLabel, &typeLabel, &typeButton, &suggestButton,
                                                                &suggestionLabel, &noneButton, &applyButton, &cancelButton })
         addAndMakeVisible (comp);
     addChildComponent (degreesLabel);
     noKeyboardFocus (*this);
     setMouseClickGrabsKeyboardFocus (false);
-    setSize (idealWidth(), kHeight);
+    setLetters();
+    setSize (idealWidth(), idealHeight());
+}
+
+void ScaleChooser::setLarge (bool b)
+{
+    large = b;
+    setLetters();
+    if (! isVisible())                          // (as the 음정 맞춤 panel)
+        setSize (wide ? wideWidth() : idealWidth(), wide ? kWideHeight : idealHeight());
+    resized();
+}
+
+void ScaleChooser::setLetters()
+{
+    // (the wide form is there for a low view: its three rows have the smaller letters)
+    const bool big = large && ! wide;
+    em = big ? kToolEm : kEm;
+    title.setFont (frameFont (em, true));
+    for (auto* l : { &keyLabel, &typeLabel, &degreesLabel })
+        l->setFont (frameFont (em, big));
+    suggestionLabel.setFont (frameFont (big ? kMessageEm : kEm));
+    for (auto* set : { &keyButtons, &degreeButtons, &suggestionButtons })
+        for (auto* b : *set)
+            setTextEm (*b, em);
+    for (auto* b : { &typeButton, &suggestButton, &noneButton, &applyButton, &cancelButton })
+        setTextEm (*b, em);
+}
+
+int ScaleChooser::rowHeight() const { return lineOf (em) + 7; }
+int ScaleChooser::keyWidth() const { return juce::jmax (30, (int) std::ceil (textWidth ("A#", frameFont (em, true))) + 12); }
+int ScaleChooser::labelColumn() const { return juce::jmax (labelWidth (keyLabel), juce::jmax (labelWidth (typeLabel), labelWidth (degreesLabel))) + 6; }
+
+int ScaleChooser::typeWidth() const
+{
+    int w = 0;
+    for (int t = 1; t < EditScale::kNumTypes; ++t)
+        w = juce::jmax (w, buttonWidth (scaleTypeName ((EditScale::Type) t), em));
+    return w;
 }
 
 namespace
@@ -6244,7 +6984,7 @@ namespace
     juce::String suggestionText (const KeySuggestion& s) { return scaleName (s.scale) + " " + juce::String (s.score, 2); }
 }
 
-int ScaleChooser::suggestionWidth()
+int ScaleChooser::suggestionWidth() const
 {
     int w = 0;
     for (int k = 0; k < 12; ++k)
@@ -6253,20 +6993,23 @@ int ScaleChooser::suggestionWidth()
             EditScale s;
             s.type = t;
             s.key = k;
-            w = juce::jmax (w, buttonWidth (scaleName (s) + " -0.00"));
+            w = juce::jmax (w, buttonWidth (scaleName (s) + " -0.00", em));
         }
     return w;
 }
 
-int ScaleChooser::idealHeight() const noexcept
+int ScaleChooser::heightWith (bool degreesRow) const
 {
-    return current.type == EditScale::Type::custom ? kHeight : kHeight - 30;
+    // the title, the keys, the type, (the custom degrees), 기준에서 찾기, the answers
+    return 20 + rowHeight() + (degreesRow ? 4 : 3) * (rowHeight() + 4) + 8 + rowHeight();
 }
+
+int ScaleChooser::idealHeight() const { return heightWith (current.type == EditScale::Type::custom); }
 
 int ScaleChooser::idealWidth() const
 {
-    const int keys = 64 + 12 * 32 - 2;
-    const int suggest = buttonWidth (suggestButton.getButtonText()) + 8 + 3 * suggestionWidth() + 2 * 4;
+    const int keys = labelColumn() + 12 * (keyWidth() + 2) - 2;
+    const int suggest = buttonWidth (suggestButton.getButtonText(), em) + 8 + 3 * suggestionWidth() + 2 * 4;
     return 28 + juce::jmax (keys, suggest);
 }
 
@@ -6281,8 +7024,8 @@ juce::PopupMenu ScaleChooser::createTypeMenu() const
 
 void ScaleChooser::typeMenuChosen (int t)
 {
-    if (t <= 0 || t >= EditScale::kNumTypes)
-        return;
+    if (t <= 0 || t >= EditScale::kNumTypes || ! isVisible())
+        return;                                     // (the panel closed while its menu was open)
     const auto before = current.degrees();
     current.type = (EditScale::Type) t;
     if (current.type == EditScale::Type::custom && before != 0)
@@ -6403,6 +7146,7 @@ void ScaleChooser::setWide (bool w)
     if (w == wide)
         return;
     wide = w;
+    setLetters();
     updateVisibility();
     resized();
 }
@@ -6423,12 +7167,9 @@ void ScaleChooser::updateVisibility()
 
 int ScaleChooser::wideWidth() const
 {
-    int typeW = 0;
-    for (int t = 1; t < EditScale::kNumTypes; ++t)
-        typeW = juce::jmax (typeW, buttonWidth (scaleTypeName ((EditScale::Type) t)));
-    const int keys = labelWidth (keyLabel) + 12 * 32 + 16 + labelWidth (typeLabel) + typeW;
-    const int head = 240 + 6 + buttonWidth (noneButton.getButtonText()) + 6 + 64 + 6 + 64;
-    const int suggest = buttonWidth (suggestButton.getButtonText()) + 8 + 3 * suggestionWidth() + 2 * 4;
+    const int keys = labelWidth (keyLabel) + 12 * (keyWidth() + 2) + 16 + labelWidth (typeLabel) + typeWidth();
+    const int head = 260 + 6 + buttonWidth (noneButton.getButtonText(), em) + 2 * (6 + answerWidth (applyButton, em));
+    const int suggest = buttonWidth (suggestButton.getButtonText(), em) + 8 + 3 * suggestionWidth() + 2 * 4;
     return 28 + juce::jmax (keys, juce::jmax (head, suggest));
 }
 
@@ -6437,7 +7178,7 @@ void ScaleChooser::resized()
     auto r = getLocalBounds().reduced (14, 10);
     auto placeSuggestions = [this] (juce::Rectangle<int> l)
     {
-        suggestButton.setBounds (l.removeFromLeft (buttonWidth (suggestButton.getButtonText())));
+        suggestButton.setBounds (l.removeFromLeft (buttonWidth (suggestButton.getButtonText(), em)));
         l.removeFromLeft (8);
         suggestionLabel.setBounds (l.withTrimmedRight (6));
         const int w = suggestionWidth();
@@ -6447,75 +7188,70 @@ void ScaleChooser::resized()
             l.removeFromLeft (4);
         }
     };
+    const int answerW = answerWidth (applyButton, em), noneW = buttonWidth (noneButton.getButtonText(), em), keyW = keyWidth();
     if (wide)
     {
         // the title, [스케일 없음] [적용] [취소] / the keys, the type / 기준에서 찾기 and its answers, or the custom degrees
         auto row = [&r] { auto l = r.removeFromTop (26); r.removeFromTop (4); return l; };
         auto row1 = row(), row2 = row(), row3 = row();
         auto row4 = row3;
-        cancelButton.setBounds (row1.removeFromRight (64));
+        cancelButton.setBounds (row1.removeFromRight (answerW));
         row1.removeFromRight (6);
-        applyButton.setBounds (row1.removeFromRight (64));
+        applyButton.setBounds (row1.removeFromRight (answerW));
         row1.removeFromRight (6);
-        noneButton.setBounds (row1.removeFromRight (buttonWidth (noneButton.getButtonText())));
+        noneButton.setBounds (row1.removeFromRight (noneW));
         title.setBounds (row1.withTrimmedRight (8));
         keyLabel.setBounds (row2.removeFromLeft (labelWidth (keyLabel)));
         for (int k = 0; k < 12; ++k)
         {
-            keyButtons[k]->setBounds (row2.removeFromLeft (30));
+            keyButtons[k]->setBounds (row2.removeFromLeft (keyW));
             row2.removeFromLeft (2);
         }
         row2.removeFromLeft (14);
         typeLabel.setBounds (row2.removeFromLeft (labelWidth (typeLabel)));
-        int typeW = 0;
-        for (int t = 1; t < EditScale::kNumTypes; ++t)
-            typeW = juce::jmax (typeW, buttonWidth (scaleTypeName ((EditScale::Type) t)));
-        typeButton.setBounds (row2.removeFromLeft (juce::jmin (row2.getWidth(), typeW)));
+        typeButton.setBounds (row2.removeFromLeft (juce::jmin (row2.getWidth(), typeWidth())));
         placeSuggestions (row3);
         degreesLabel.setBounds (row4.removeFromLeft (labelWidth (keyLabel)));
         for (int k = 0; k < 12; ++k)
         {
-            degreeButtons[k]->setBounds (row4.removeFromLeft (30));
+            degreeButtons[k]->setBounds (row4.removeFromLeft (keyW));
             row4.removeFromLeft (2);
         }
         return;
     }
-    title.setBounds (r.removeFromTop (24));
-    r.removeFromTop (4);
-    auto line = [&r] { auto l = r.removeFromTop (26); r.removeFromTop (4); return l; };
+    const int rowH = rowHeight(), labelW = labelColumn();
+    title.setBounds (r.removeFromTop (rowH));
+    auto line = [&r, rowH] { auto l = r.removeFromTop (rowH); r.removeFromTop (4); return l; };
     {
         auto l = line();
-        keyLabel.setBounds (l.removeFromLeft (64));
+        keyLabel.setBounds (l.removeFromLeft (labelW));
         for (int k = 0; k < 12; ++k)
         {
-            keyButtons[k]->setBounds (l.removeFromLeft (30));
+            keyButtons[k]->setBounds (l.removeFromLeft (keyW));
             l.removeFromLeft (2);
         }
     }
     {
         auto l = line();
-        typeLabel.setBounds (l.removeFromLeft (64));
-        int typeW = 0;
-        for (int t = 1; t < EditScale::kNumTypes; ++t)
-            typeW = juce::jmax (typeW, buttonWidth (scaleTypeName ((EditScale::Type) t)));
-        typeButton.setBounds (l.removeFromLeft (typeW));
+        typeLabel.setBounds (l.removeFromLeft (labelW));
+        typeButton.setBounds (l.removeFromLeft (typeWidth()));
     }
     if (current.type == EditScale::Type::custom)
     {
         auto l = line();
-        degreesLabel.setBounds (l.removeFromLeft (64));
+        degreesLabel.setBounds (l.removeFromLeft (labelW));
         for (int k = 0; k < 12; ++k)
         {
-            degreeButtons[k]->setBounds (l.removeFromLeft (30));
+            degreeButtons[k]->setBounds (l.removeFromLeft (keyW));
             l.removeFromLeft (2);
         }
     }
     placeSuggestions (line());
-    auto bottom = r.removeFromBottom (28);
-    noneButton.setBounds (bottom.removeFromLeft (buttonWidth (noneButton.getButtonText())));
-    cancelButton.setBounds (bottom.removeFromRight (64));
+    auto bottom = r.removeFromBottom (rowH);
+    noneButton.setBounds (bottom.removeFromLeft (noneW));
+    cancelButton.setBounds (bottom.removeFromRight (answerW));
     bottom.removeFromRight (6);
-    applyButton.setBounds (bottom.removeFromRight (64));
+    applyButton.setBounds (bottom.removeFromRight (answerW));
 }
 
 void ScaleChooser::paint (juce::Graphics& g)
@@ -6553,8 +7289,7 @@ namespace
         return w;
     }
 
-    // the Simple view: the tools on the row, their text's height and the row's
-    constexpr float kSimpleToolText = 18.0f;
+    // the Simple view: the tools on the row and the row's height
     constexpr int kSimpleRowH = 34;
     bool isSimpleTool (int i) noexcept
     {
@@ -6562,11 +7297,42 @@ namespace
     }
     int simpleMoreWidth()
     {
-        int w = buttonWidth (ko (u8"더 보기"), kSimpleToolText);
+        int w = buttonWidth (ko (u8"더 보기"), kToolEm);
         for (int i = 0; i < kNumEditTools; ++i)
             if (! isSimpleTool (i))
-                w = juce::jmax (w, buttonWidth (toolName ((EditTool) i), kSimpleToolText));
-        return w + 6;
+                w = juce::jmax (w, buttonWidth (toolName ((EditTool) i), kToolEm));
+        return w;
+    }
+
+    /** The least width of a choice: its buttons share the width by their texts, and every text keeps a little room. */
+    int tightWidth (const ChoiceButtons& c)
+    {
+        const auto f = buttonFont (c);
+        float sum = 0.0f, share = 0.0f;
+        int shown = 0;
+        for (const auto* b : c.buttons)
+            if (b->isVisible())
+            {
+                const float w = textWidth (b->getButtonText(), f);
+                sum += w + 20.0f;
+                share = juce::jmax (share, (w + 7.0f) / (w + 20.0f));
+                ++shown;
+            }
+        return (int) std::ceil (sum * share) + 4 * juce::jmax (0, shown - 1) + 2;
+    }
+
+    /** The event's place in the track ("2/5"): room for as many digits as the track's events need, for two at least. */
+    int eventDigits (const EditView* e) { return juce::jmax (2, juce::String (e != nullptr ? e->eventCount : 0).length()); }
+    int eventWidth (const juce::Label& l, const EditView* e)
+    {
+        const auto n = juce::String::repeatedString ("8", eventDigits (e));
+        return (int) std::ceil (textWidth (n + "/" + n, l.getFont())) + 8;
+    }
+    /** The number of events changed so that the row is another one: other digits, or the arrows of the Simple view come or go. */
+    bool otherEventRow (const EditView* a, const EditView* b)
+    {
+        const auto several = [] (const EditView* e) { return e != nullptr && e->eventCount > 1; };
+        return several (a) != several (b) || eventDigits (a) != eventDigits (b);
     }
 }
 
@@ -6583,7 +7349,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
 {
     for (int i = 0; i < kNumEditTools; ++i)
     {
-        auto* b = toolButtons.add (new juce::TextButton (toolName ((EditTool) i)));
+        auto* b = toolButtons.add (new mouse::PushButton (toolName ((EditTool) i)));
         b->setClickingTogglesState (false);
         b->onClick = [this, i] { canvas.setTool ((EditTool) i); };
         setHint (*b, toolHint ((EditTool) i));
@@ -6592,10 +7358,10 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
         else
             addAndMakeVisible (b);
     }
-    styleText (snapLabel, 15.0f, true);
+    styleText (snapLabel, kEm, true);
     snapLabel.setText (ko (u8"맞춤"), juce::dontSendNotification);
-    styleText (eventLabel, 15.0f, false, juce::Justification::centred);
-    styleText (bannerLabel, 15.0f, true);
+    styleText (eventLabel, kEm, false, juce::Justification::centred);
+    styleText (bannerLabel, kEm, true);
     bannerLabel.setInterceptsMouseClicks (true, false);
     fitButton.setButtonText (ko (u8"전체"));
     originalButton.setButtonText (ko (u8"원래 곡선"));
@@ -6713,7 +7479,9 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     setHint (trackViewButton, ko (u8"트랙 보기 — 이 트랙의 이벤트를 곡의 시간 위에 모두 보여 줍니다 (끄면 고른 이벤트만). 어느 쪽에서도 편집할 수 있습니다"));
     setHint (macroButton, ko (u8"음정 맞춤 — 선택한 음(없으면 모든 음)의 음높이 가운데와 흔들림을 한 번에 맞춥니다 (미리 보고 적용)"));
     setHint (inspectorPage, ko (u8"속성 — 기본: 음높이·박자·흔들림·비브라토·강도 / 고급: 볼륨·포먼트·전환 속도·어택·디테일"));
-    styleText (inspectorTitle, 15.0f, true);
+    styleText (inspectorTitle, kEm, true);
+    inspectorTitle.setInterceptsMouseClicks (true, false);
+    setHint (inspectorTitle, ko (u8"고른 음의 수 — 속성의 값을 바꾸면 고른 음이 모두 바뀝니다 (Ctrl+A: 모든 음 고르기)"));
 
     for (auto* c : std::initializer_list<juce::Component*> {
              &snapLabel, &snapChoice, &prevButton, &eventLabel, &nextButton, &zoomOutButton, &zoomInButton, &fitButton,
@@ -6723,6 +7491,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
                                                              &scaleButton, &trackViewButton, &macroButton, &inspectorPage,
                                                              &pitchBox })
         addChildComponent (c);
+    setLetters();
     // (hidden choices laid out at their own width all the same: their buttons always fit their text)
     inspectorPage.setSize (inspectorPage.getIdealWidth(), 26);
     pitchBox.setSize (pitchBox.getIdealWidth(), 26);
@@ -6756,6 +7525,7 @@ void ModalShade::paint (juce::Graphics& g)
 void NoteEditorPanel::setState (const ViewState& s)
 {
     const uint32_t featuresBefore = state.features;
+    const bool otherRow = otherEventRow (state.edit.get(), s.edit.get());
     state = s;
     hasState = true;
     if (trackAdapter.isActive() && (s.features & feature::trackView) == 0)
@@ -6778,7 +7548,7 @@ void NoteEditorPanel::setState (const ViewState& s)
     refreshInspectorTitle();
     scaleChooser.refreshFromModel();
     if (bannerBefore != bannerLabel.isVisible() || listBefore != bannerButton.isVisible() || featuresBefore != s.features
-        || scaleTextBefore != scaleButton.getButtonText())
+        || scaleTextBefore != scaleButton.getButtonText() || otherRow)
         resized();
     else
         fitInspector();
@@ -6812,8 +7582,9 @@ void NoteEditorPanel::showEdit()
                                    && trackAdapter.current() != currentBefore && trackAdapter.currentSpan (u0, u1))
         canvas.reveal (u0, u1);
     // the panels over the view belong to the event they were opened on
-    if (shown == nullptr || before == nullptr || shown->eventId != before->eventId)
+    if (shown == nullptr || before == nullptr || shown->eventId != before->eventId || shown->shownEvent != before->shownEvent)
         closeOverlays();
+    macroPanel.refreshFromModel();
 }
 
 bool NoteEditorPanel::hasInspectorPages() const noexcept
@@ -6846,13 +7617,28 @@ void NoteEditorPanel::setSimple (bool b)
     if (b == simple)
         return;
     simple = b;
-    for (auto* t : toolButtons)
-        setTextHeight (*t, simple ? kSimpleToolText : 15.0f);
-    for (auto* t : { &toolMoreButton, &fitButton })
-        setTextHeight (*t, simple ? kSimpleToolText : 15.0f);
+    setLetters();
     setHint (toolMoreButton, simple ? ko (u8"더 보기 — 다른 도구(흔들림, 비브라토, 보호, 볼륨, 포먼트)와 맞춤, 스케일, 음정 맞춤, 트랙 보기, 원래 곡선")
                                     : ko (u8"더 보기 — 자리가 모자라 줄에 넣지 못한 도구와 기능 (볼륨·포먼트 도구, 스케일, 음정 맞춤, 트랙 보기)"));
     resized();
+}
+
+void NoteEditorPanel::setLetters()
+{
+    for (auto* t : toolButtons)
+        setTextEm (*t, simple ? kToolEm : kEm);
+    for (auto* t : { &toolMoreButton, &fitButton, &bannerButton })
+        setTextEm (*t, simple ? kToolEm : kEm);
+    for (auto* t : { &snapMenuButton, &scaleButton, &trackViewButton, &macroButton, &originalButton })
+        setTextEm (*t, kEm);                                            // (in the Full view only)
+    snapChoice.setChoiceEm (kEm);
+    inspectorPage.setChoiceEm (kEm);
+    eventLabel.setFont (frameFont (simple ? kToolEm : kEm));
+    bannerLabel.setFont (frameFont (simple ? kMessageEm : kEm, true));
+    pitchBox.setLarge (simple);
+    canvas.setLarge (simple);
+    macroPanel.setLarge (simple);
+    scaleChooser.setLarge (simple);
 }
 
 void NoteEditorPanel::setInspectorShown (bool b)
@@ -6959,14 +7745,16 @@ void NoteEditorPanel::placeOverlays()
     };
     if (macroPanel.isVisible())
     {
-        const bool tall = over.getHeight() >= PitchMacroPanel::kHeight;
+        macroPanel.setWide (false);
+        const bool tall = over.getHeight() >= macroPanel.idealHeight() && over.getWidth() >= macroPanel.idealWidth();
         macroPanel.setWide (! tall);
         place (macroPanel, tall, tall ? macroPanel.idealWidth() : macroPanel.wideWidth(),
-               tall ? PitchMacroPanel::kHeight : PitchMacroPanel::kWideHeight);
+               tall ? macroPanel.idealHeight() : PitchMacroPanel::kWideHeight);
     }
     if (scaleChooser.isVisible())
     {
-        const bool tall = over.getHeight() >= ScaleChooser::kHeight;
+        scaleChooser.setWide (false);
+        const bool tall = over.getHeight() >= scaleChooser.heightWith (true) && over.getWidth() >= scaleChooser.idealWidth();
         scaleChooser.setWide (! tall);
         place (scaleChooser, tall, tall ? scaleChooser.idealWidth() : scaleChooser.wideWidth(),
                tall ? scaleChooser.idealHeight() : ScaleChooser::kWideHeight);
@@ -7122,22 +7910,21 @@ int NoteEditorPanel::toolbarMinWidth() const
     {
         for (int i = 0; i < toolButtons.size(); ++i)
             if (isSimpleTool (i))
-                tools += buttonWidth (toolButtons[i]->getButtonText(), kSimpleToolText) + (shown++ == 0 ? 0 : 4);
-        return tools + 8 + simpleMoreWidth() + 8 + kSimpleRowH;
+                tools += buttonWidth (toolButtons[i]->getButtonText(), kToolEm) - kSqueeze + (shown++ == 0 ? 0 : 4);
+        return tools + 8 + simpleMoreWidth() - kSqueeze + 8 + kSimpleRowH;
     }
     for (int i = 0; i < toolButtons.size(); ++i)
         if (! isP2Tool (i))
-            tools += buttonWidth (toolButtons[i]->getButtonText()) + (shown++ == 0 ? 0 : 3);
+            tools += buttonWidth (toolButtons[i]->getButtonText()) - kSqueeze + (shown++ == 0 ? 0 : 3);
     // the P2 parts can all go into the 더 보기 menu: its button is the only one they need
     const bool anyP2 = canvas.hasFeature (feature::gain | feature::formant | feature::scale | feature::correctPitch | feature::trackView);
-    const int more = anyP2 ? moreButtonWidth() + 6 : 0;
+    const int more = anyP2 ? moreButtonWidth() - kSqueeze + 6 : 0;
     if (! compact)
         return tools + more + 6 + 26;
     int snapMenuW = 0;
     for (const char* s : kSnapNames)
-        snapMenuW = juce::jmax (snapMenuW, buttonWidth (ko (s)));
-    const int eventW = (int) std::ceil (textWidth ("88/88", uiFont (15.0f))) + 8;
-    return tools + more + 10 + snapMenuW + 10 + 26 + 2 + eventW + 2 + 26 + 6 + 26;
+        snapMenuW = juce::jmax (snapMenuW, buttonWidth (ko (s)) - kSqueeze);
+    return tools + more + 10 + snapMenuW + 10 + 26 + 2 + eventWidth (eventLabel, state.edit.get()) + 2 + 26 + 6 + 26;
 }
 
 void NoteEditorPanel::resized()
@@ -7185,7 +7972,9 @@ void NoteEditorPanel::resized()
     }
 
     // toolbar: tools; snap; event; zoom; the original curve; close (optional parts dropped where there is no room)
-    struct Item { juce::Component* c; int w; int gap; bool optional; };
+    // (more: how much wider it gets where the row has room; group: those that go together)
+    struct Item { juce::Component* c; int w; int gap; bool optional; int more = 0; int group = 0; };
+    auto button = [] (juce::Component& c, int w, int gap, bool optional) { return Item { &c, w - kSqueeze, gap, optional, kSqueeze }; };
     const int rowH = simple ? kSimpleRowH : 28;
     auto total = [] (const std::vector<Item>& v, bool requiredOnly)
     {
@@ -7207,14 +7996,31 @@ void NoteEditorPanel::resized()
                 for (int k = (int) v.size() - 1; k >= 0; --k)
                     if (v[(size_t) k].optional)
                     {
-                        v[(size_t) k].c->setVisible (false);
-                        v.erase (v.begin() + k);
+                        const int group = v[(size_t) k].group;
+                        for (int i = k; i >= 0; --i)
+                            if (i == k || (group != 0 && v[(size_t) i].group == group))
+                            {
+                                v[(size_t) i].c->setVisible (false);
+                                v.erase (v.begin() + i);
+                            }
                         return true;
                     }
                 return false;
             };
             if (! drop (right) && ! drop (left))
                 break;
+        }
+        // what is left over: wider buttons
+        int growing = 0;
+        for (const auto* v : { &left, &right })
+            for (const auto& it : *v)
+                growing += it.more > 0 ? 1 : 0;
+        if (growing > 0)
+        {
+            const int each = juce::jmax (0, (row.getWidth() - total (left, false) - total (right, false)) / growing);
+            for (auto* v : { &left, &right })
+                for (auto& it : *v)
+                    it.w += juce::jmin (each, it.more);
         }
         int x = row.getX();
         for (const auto& it : left)
@@ -7238,14 +8044,14 @@ void NoteEditorPanel::resized()
     {
         toolButtons[i]->setVisible (! isP2Tool (i));
         if (! isP2Tool (i))
-            tools.push_back ({ toolButtons[i], buttonWidth (toolButtons[i]->getButtonText()), i == 0 ? 0 : 3, false });
+            tools.push_back (button (*toolButtons[i], buttonWidth (toolButtons[i]->getButtonText()), i == 0 ? 0 : 3, false));
         else if (canvas.hasFeature (toolFeature (i)))
-            p2tools.push_back ({ toolButtons[i], buttonWidth (toolButtons[i]->getButtonText()), p2tools.empty() ? 8 : 3, false });
+            p2tools.push_back (button (*toolButtons[i], buttonWidth (toolButtons[i]->getButtonText()), p2tools.empty() ? 8 : 3, false));
     }
     const bool fScale = canvas.hasFeature (feature::scale), fMacro = canvas.hasFeature (feature::correctPitch),
                fTrack = canvas.hasFeature (feature::trackView);
     const int snapW = snapChoice.getIdealWidth();
-    const int eventW = (int) std::ceil (textWidth ("88/88", uiFont (15.0f))) + 8;
+    const int eventW = eventWidth (eventLabel, state.edit.get());
     const int originalW = buttonWidth (originalButton.getButtonText()), fitW = buttonWidth (fitButton.getButtonText());
     const int moreW = moreButtonWidth(), scaleW = buttonWidth (scaleButton.getButtonText());
     const int viewW = buttonWidth (trackViewButton.getButtonText()), macroW = buttonWidth (macroButton.getButtonText());
@@ -7265,30 +8071,33 @@ void NoteEditorPanel::resized()
         {
             toolButtons[i]->setVisible (isSimpleTool (i));
             if (isSimpleTool (i))
-                left.push_back ({ toolButtons[i], buttonWidth (toolButtons[i]->getButtonText(), kSimpleToolText), left.empty() ? 0 : 4, false });
+                left.push_back (button (*toolButtons[i], buttonWidth (toolButtons[i]->getButtonText(), kToolEm), left.empty() ? 0 : 4, false));
         }
         menuTools = ! p2tools.empty();
         menuScale = fScale;
         menuMacro = fMacro;
         menuTrack = fTrack;
-        left.push_back ({ &toolMoreButton, simpleMoreWidth(), 8, false });
-        // (which event of the track, the zoom, and the chosen note's name and cents: where the row has room for them)
+        left.push_back (button (toolMoreButton, simpleMoreWidth(), 8, false));
+        // which event of the track, the chosen note's name and cents, the zoom: in this order, where the row has room for them
         const auto* e = state.edit.get();
         const bool several = e != nullptr && e->eventCount > 1;
         for (auto* c : std::initializer_list<juce::Component*> { &prevButton, &eventLabel, &nextButton })
             c->setVisible (false);
-        std::vector<Item> right { { &closeButton, rowH, 8, false }, { &fitButton, buttonWidth (fitButton.getButtonText(), kSimpleToolText), 14, true },
-                                  { &zoomInButton, rowH, 4, true }, { &zoomOutButton, rowH, 4, true } };
-        if (several && total (left, false) + total (right, false) + 2 * rowH + eventW + 40 <= r.getWidth())
+        std::vector<Item> right { { &closeButton, rowH, 8, false }, button (fitButton, buttonWidth (fitButton.getButtonText(), kToolEm), 14, true),
+                                  { &zoomInButton, rowH, 4, true, 0, 1 }, { &zoomOutButton, rowH, 4, true, 0, 1 } };
+        const int required = total (left, false) + total (right, true), boxW = pitchBox.getIdealWidth();
+        // (closer together, with narrower arrows, before one of them has to go)
+        const bool tight = required + (several ? 14 + 2 * (rowH + 2) + eventW : 0) + 14 + boxW > r.getWidth();
+        const int apart = tight ? 6 : 14, arrowW = tight ? 28 : rowH;
+        if (several && required + apart + 2 * (arrowW + 2) + eventW <= r.getWidth())
         {
-            left.push_back ({ &prevButton, rowH, 20, false });
+            left.push_back ({ &prevButton, arrowW, apart, false });
             left.push_back ({ &eventLabel, eventW, 2, false });
-            left.push_back ({ &nextButton, rowH, 2, false });
+            left.push_back ({ &nextButton, arrowW, 2, false });
         }
-        const int boxW = pitchBox.getIdealWidth();
-        pitchBoxFits = total (left, false) + total (right, false) + boxW + 40 <= r.getWidth();
+        pitchBoxFits = total (left, false) + total (right, true) + apart + boxW <= r.getWidth();
         if (pitchBoxFits)
-            left.push_back ({ &pitchBox, boxW, 20, false });
+            left.push_back ({ &pitchBox, boxW, apart, false });
         placeRow (r.removeFromTop (rowH), left, right);
         pitchBox.setVisible (pitchBoxFits && inspector.hasSelection());         // (nothing to say without a chosen note)
     }
@@ -7302,15 +8111,15 @@ void NoteEditorPanel::resized()
         auto row = r.removeFromTop (rowH);
         auto left = tools;
         if (menuTools || menuScale || menuMacro || menuTrack)
-            left.push_back ({ &toolMoreButton, moreW, 6, false });
-        left.push_back ({ &snapMenuButton, snapMenuW, 10, false });
+            left.push_back (button (toolMoreButton, moreW, 6, false));
+        left.push_back (button (snapMenuButton, snapMenuW, 10, false));
         left.push_back ({ &prevButton, 26, 10, false });
         left.push_back ({ &eventLabel, eventW, 2, false });
         left.push_back ({ &nextButton, 26, 2, false });
-        left.push_back ({ &zoomOutButton, 26, 10, true });
-        left.push_back ({ &zoomInButton, 26, 3, true });
-        left.push_back ({ &fitButton, fitW, 3, true });
-        left.push_back ({ &originalButton, originalW, 10, true });
+        left.push_back ({ &zoomOutButton, 26, 10, true, 0, 1 });
+        left.push_back ({ &zoomInButton, 26, 3, true, 0, 1 });
+        left.push_back (button (fitButton, fitW, 3, true));
+        left.push_back (button (originalButton, originalW, 10, true));
         left.push_back ({ &pitchBox, pitchBox.getIdealWidth(), 14, true });
         placeRow (row, left, { { &closeButton, 26, 6, false } });
     }
@@ -7320,31 +8129,37 @@ void NoteEditorPanel::resized()
         r.removeFromTop (4);
         auto row2 = r.removeFromTop (rowH);
         // row 2: 맞춤 [snap] [scale]  [이벤트 | 트랙]  ◀ n/m ▶  [음정 맞춤] ... [전체] [+] [-]. Where it is short, in turn:
-        // the label goes (the choices explain themselves with the hint), the snap choice becomes a menu, then 음정 맞춤,
-        // the view switch and the scale move into the 더 보기 menu (row 1)
-        const int labelW = (int) std::ceil (textWidth (snapLabel.getText(), uiFont (15.0f, true))) + 6;
+        // the label goes (the choices explain themselves with the hint) and the choices close up, the snap choice becomes a menu (with
+        // the label again where there is room), then 음정 맞춤, the view switch and the scale move into the 더 보기 menu (row 1)
+        const int labelW = (int) std::ceil (textWidth (snapLabel.getText(), snapLabel.getFont())) + 6;
         std::vector<Item> left2, right2;
         auto row2Items = [&] (int stage, bool originalOnRow1)
         {
             left2.clear();
+            const int apart = stage == 1 ? 8 : 16;
             if (stage == 0)
-                left2.push_back ({ &snapLabel, labelW, 0, true });
-            if (stage < 2)
-                left2.push_back ({ &snapChoice, snapW, left2.empty() ? 0 : 4, false });
+                left2.push_back ({ &snapChoice, snapW, 0, false });
+            else if (stage == 1)
+                left2.push_back ({ &snapChoice, tightWidth (snapChoice), 0, false, snapW - tightWidth (snapChoice) });
             else
-                left2.push_back ({ &snapMenuButton, snapMenuW, 0, false });
+                left2.push_back (button (snapMenuButton, snapMenuW, 0, false));
             if (fScale && stage < 5)
-                left2.push_back ({ &scaleButton, scaleW, 4, false });
+                left2.push_back (button (scaleButton, scaleW, 4, false));
             if (fTrack && stage < 4)
-                left2.push_back ({ &trackViewButton, viewW, 16, false });
-            left2.push_back ({ &prevButton, 26, (fTrack && stage < 4) ? 8 : 16, false });
+                left2.push_back (button (trackViewButton, viewW, apart, false));
+            left2.push_back ({ &prevButton, 26, (fTrack && stage < 4) ? 8 : apart, false });
             left2.push_back ({ &eventLabel, eventW, 2, false });
             left2.push_back ({ &nextButton, 26, 2, false });
             if (fMacro && stage < 3)
-                left2.push_back ({ &macroButton, macroW, 16, false });
-            right2 = { { &fitButton, fitW, 3, true }, { &zoomInButton, 26, 3, true }, { &zoomOutButton, 26, 10, true } };
+                left2.push_back (button (macroButton, macroW, apart, false));
+            right2 = { button (fitButton, fitW, 3, true), { &zoomInButton, 26, 3, true, 0, 1 }, { &zoomOutButton, 26, 10, true, 0, 1 } };
             if (! originalOnRow1)
-                right2.insert (right2.begin(), { &originalButton, originalW, 10, true });
+                right2.insert (right2.begin(), button (originalButton, originalW, 10, true));
+            if (stage != 1 && labelW + 4 + total (left2, false) + total (right2, false) <= row2.getWidth())
+            {
+                left2.front().gap = 4;
+                left2.insert (left2.begin(), { &snapLabel, labelW, 0, true });
+            }
         };
         auto chooseStage = [&] (bool originalOnRow1)
         {
@@ -7352,9 +8167,9 @@ void NoteEditorPanel::resized()
             for (;; ++stage)
             {
                 row2Items (stage, originalOnRow1);
-                // the label only while everything else fits too; later stages while the required parts fit
-                const int need = stage == 0 ? total (left2, false) + total (right2, false) : total (left2, true) + total (right2, true);
-                if (need <= row2.getWidth() || stage == 5)
+                // the choices with their label while everything else fits too; the later stages while the required parts fit
+                const bool fits = stage == 0 ? left2.front().c == &snapLabel : total (left2, true) + total (right2, true) <= row2.getWidth();
+                if (fits || stage == 5)
                     return stage;
             }
         };
@@ -7368,15 +8183,15 @@ void NoteEditorPanel::resized()
         menuTools = false;
         if (! p2tools.empty())
         {
-            const int need = total (tools, true) + total (p2tools, true) + (more ? moreW + 6 : 0) + 26 + 6;
+            const int need = total (tools, true) + total (p2tools, true) + (more ? moreW - kSqueeze + 6 : 0) + 26 + 6;
             if (need <= row1.getWidth())
                 left1.insert (left1.end(), p2tools.begin(), p2tools.end());
             else
                 menuTools = more = true;
         }
         if (more)
-            left1.push_back ({ &toolMoreButton, moreW, 6, false });
-        placeRow (row1, left1, { { &closeButton, 26, 6, false }, { &originalButton, originalW, 10, true } });
+            left1.push_back (button (toolMoreButton, moreW, 6, false));
+        placeRow (row1, left1, { { &closeButton, 26, 6, false }, button (originalButton, originalW, 10, true) });
         const bool originalShown = originalButton.isVisible();
         if (! originalShown)
         {
@@ -7389,7 +8204,7 @@ void NoteEditorPanel::resized()
     r.removeFromTop (4);
     if (bannerLabel.isVisible())
     {
-        auto row = r.removeFromTop (22);
+        auto row = r.removeFromTop (simple ? 26 : 22);
         bannerArea = row;
         if (bannerButton.isVisible())
             bannerButton.setBounds (row.removeFromRight (60));
@@ -7417,6 +8232,7 @@ juce::PopupMenu NoteEditorPanel::createOrphanMenu() const
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     const auto* e = state.edit.get();
+    listedEvent = e != nullptr ? e->eventId : 0;
     if (e == nullptr)
         return m;
     m.addSectionHeader (ko (u8"다시 붙이지 못한 편집 (적용되지 않음)"));
@@ -7443,8 +8259,14 @@ juce::PopupMenu NoteEditorPanel::createOrphanMenu() const
 
 void NoteEditorPanel::orphanMenuChosen (int r)
 {
+    const auto openedOn = std::exchange (listedEvent, 0);
     if (r != 1)
         return;
+    if (openedOn != 0 && (state.edit == nullptr || state.edit->eventId != openedOn))
+    {
+        canvas.showNotice (eventChangedText());
+        return;
+    }
     EditCommand c;
     c.kind = EditCommand::Kind::clearOrphans;
     c.label = ko (u8"붙지 못한 편집 지우기");

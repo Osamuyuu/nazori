@@ -1401,8 +1401,9 @@ void PlayheadLine::paint (juce::Graphics& g)
     if (! isInView())
         return;
     g.setColour (pal().text.withAlpha (playing ? 0.95f : 0.6f));
-    const float w = playing ? 2.0f : 1.5f;
-    g.fillRect (juce::Rectangle<float> (x - 0.5f * w, 0.0f, w, (float) getHeight()));
+    const float w = playing ? 2.0f : 1.5f, left = x - 0.5f * w;
+    // (at rest on whole pixels: between two of them the line would be fainter)
+    g.fillRect (juce::Rectangle<float> (playing ? left : std::round (left), 0.0f, w, (float) getHeight()));
     if (rulerTop >= 0.0f)
     {
         juce::Path head;
