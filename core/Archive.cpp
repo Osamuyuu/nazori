@@ -210,6 +210,11 @@ namespace
         w.u32 ((uint32_t) mixSize);
         if (mixSize > 0)
             w.raw (e.state.mixBlob.data(), mixSize);
+        // what the track is taken for (a double, a harmony), and the song's keys
+        const size_t harmonySize = e.state.harmonyBlob.size() > kMaxHarmonyBytes ? 0 : e.state.harmonyBlob.size();
+        w.u32 ((uint32_t) harmonySize);
+        if (harmonySize > 0)
+            w.raw (e.state.harmonyBlob.data(), harmonySize);
         return std::move (w.bytes);
     }
 
@@ -259,6 +264,11 @@ namespace
             if (r.remaining() >= 4 && ! r.blob (e.state.mixBlob, kMaxIdBytes))
             {
                 error = "record: track mix";
+                return false;
+            }
+            if (r.remaining() >= 4 && ! r.blob (e.state.harmonyBlob, kMaxHarmonyBytes))
+            {
+                error = "record: harmony";
                 return false;
             }
         }
@@ -429,7 +439,8 @@ bool readNoteGridScale (const uint8_t* data, size_t size, NoteGridScale& out) no
 TrackMix TrackMix::clamped() const noexcept
 {
     auto share = [] (double x) { return std::isfinite (x) ? std::min (1.0, std::max (0.0, x)) : 1.0; };
-    return { share (pitch), share (timing), share (level), epoch };
+    return { share (pitch), share (timing), share (level), epoch,
+             harmony == harmony::Mode::off || harmony == harmony::Mode::on ? harmony : harmony::Mode::automatic };
 }
 
 Params TrackMix::applyTo (Params p) const noexcept
@@ -503,6 +514,111 @@ bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out, std::vector<
     out = m;
     if (tracks != nullptr)
         *tracks = std::move (named);
+    return true;
+}
+
+std::vector<uint8_t> writeTrackHarmony (const TrackMix& m, bool singsHarmony, const std::vector<NamedTrackMix>& tracks, const SongKeys& keys)
+{
+    Writer w;
+    w.raw ("NZHM", 4);
+    w.u32 (1);
+    w.u8 ((uint8_t) m.clamped().harmony);
+    w.u8 (singsHarmony ? 1 : 0);
+    const size_t n = std::min<size_t> (tracks.size(), 200);
+    w.u32 ((uint32_t) n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        w.u32 (tracks[i].order);
+        w.str (tracks[i].track.substr (0, kMaxTrackName));
+        w.u8 ((uint8_t) tracks[i].mix.clamped().harmony);
+    }
+    w.u8 (keys.byHand ? 1 : 0);
+    w.u64 (keys.epoch);
+    w.f64 (keys.map.tuningCents);
+    w.f64 (keys.map.evidence);
+    const size_t spans = std::min<size_t> (keys.map.spans.size(), kMaxKeySpans);
+    w.u32 ((uint32_t) spans);
+    for (size_t i = 0; i < spans; ++i)
+    {
+        const auto& s = keys.map.spans[i];
+        w.f64 (s.t0);
+        w.u8 ((uint8_t) s.scale);
+        w.u8 (s.minor ? 1 : 0);
+        w.u8 (s.other < 0 ? 255 : (uint8_t) s.other);
+        w.f64 (s.margin);
+    }
+    return std::move (w.bytes);
+}
+
+bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& singsHarmony, std::vector<NamedTrackMix>& tracks,
+                       SongKeys& keys)
+{
+    singsHarmony = false;
+    keys = SongKeys();
+    if (size == 0)
+    {
+        mix.harmony = harmony::Mode::off;
+        for (auto& t : tracks)
+            t.mix.harmony = harmony::Mode::off;
+        return true;
+    }
+    if (data == nullptr || size < 8 || std::memcmp (data, "NZHM", 4) != 0)
+        return false;
+    Reader r (data + 4, size - 4);
+    auto mode = [&r] (harmony::Mode& m)
+    {
+        uint8_t v = 0;
+        if (! r.u8 (v) || v > (uint8_t) harmony::Mode::on)
+            return false;
+        m = (harmony::Mode) v;
+        return true;
+    };
+    uint32_t version = 0, count = 0, spans = 0;
+    uint8_t sings = 0;
+    harmony::Mode own = harmony::Mode::automatic;
+    if (! r.u32 (version) || version != 1 || ! mode (own) || ! r.u8 (sings) || ! r.u32 (count))
+        return false;
+    std::vector<NamedTrackMix> named = tracks;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        NamedTrackMix t;
+        if (! r.u32 (t.order) || ! r.str (t.track, kMaxTrackName) || ! mode (t.mix.harmony))
+            return false;
+        const auto it = std::find_if (named.begin(), named.end(), [&] (const auto& x) { return x.order == t.order && x.track == t.track; });
+        if (it != named.end())
+            it->mix.harmony = t.mix.harmony;
+        else
+            named.push_back (std::move (t));
+    }
+    SongKeys k;
+    uint8_t byHand = 0;
+    if (! r.u8 (byHand) || ! r.u64 (k.epoch) || ! r.f64 (k.map.tuningCents) || ! r.f64 (k.map.evidence) || ! r.u32 (spans)
+        || spans > kMaxKeySpans || ! std::isfinite (k.map.tuningCents) || std::fabs (k.map.tuningCents) > 100.0
+        || ! std::isfinite (k.map.evidence))
+        return false;
+    k.byHand = byHand != 0;
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    for (uint32_t i = 0; i < spans; ++i)
+    {
+        harmony::KeySpan s;
+        uint8_t scale = 0, minor = 0, other = 0;
+        if (! r.f64 (s.t0) || ! r.u8 (scale) || ! r.u8 (minor) || ! r.u8 (other) || ! r.f64 (s.margin) || scale > 11
+            || (other > 11 && other != 255) || ! (s.margin >= 0.0) || (i > 0 && ! (std::isfinite (s.t0) && s.t0 > k.map.spans.back().t0)))
+            return false;
+        if (i == 0)
+            s.t0 = -kInf;
+        else
+            k.map.spans.back().t1 = s.t0;
+        s.t1 = kInf;
+        s.scale = scale;
+        s.minor = minor != 0;
+        s.other = other == 255 ? -1 : (int) other;
+        k.map.spans.push_back (s);
+    }
+    singsHarmony = sings != 0;
+    mix.harmony = own;
+    tracks = std::move (named);
+    keys = std::move (k);
     return true;
 }
 

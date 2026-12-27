@@ -259,6 +259,88 @@ KeyMap KeyMap::from (double dt) const
     return m;
 }
 
+KeyMap KeyMap::window (double t0, double t1, double pad) const
+{
+    KeyMap m;
+    m.tuningCents = tuningCents;
+    m.evidence = evidence;
+    for (const auto& s : spans)
+    {
+        if ((s.t1 <= t0 - pad && &s != &spans.back()) || (s.t0 >= t1 + pad && ! m.spans.empty()))
+            continue;
+        KeySpan x = s;
+        x.t0 = m.spans.empty() ? -kInf : std::round ((s.t0 - t0) * 1000.0) / 1000.0;
+        x.t1 = kInf;
+        if (! m.spans.empty())
+            m.spans.back().t1 = x.t0;
+        m.spans.push_back (x);
+    }
+    return m;
+}
+
+KeyMap KeyMap::rounded() const
+{
+    KeyMap m = *this;
+    m.tuningCents = std::round (tuningCents);
+    m.evidence = std::min (24.0, 4.0 * std::floor (evidence / 4.0));
+    for (size_t i = 0; i < m.spans.size(); ++i)
+    {
+        auto& s = m.spans[i];
+        s.margin = std::isfinite (s.margin) ? std::min (8.0, 0.5 * std::round (2.0 * s.margin)) : s.margin;
+        if (i > 0)
+            m.spans[i - 1].t1 = s.t0 = std::round (s.t0 * 1000.0) / 1000.0;
+    }
+    return m;
+}
+
+std::vector<KeyNote> oneVoice (const std::vector<std::vector<KeyNote>>& takes)
+{
+    std::vector<KeyNote> out;
+    std::vector<std::pair<double, double>> sung;                         // where one sings already: sorted, apart from each other
+    for (const auto& take : takes)
+    {
+        std::vector<std::pair<double, double>> add;
+        for (const auto& n : take)
+        {
+            if (! (n.t1 > n.t0))
+                continue;
+            double covered = 0.0;
+            auto it = std::lower_bound (sung.begin(), sung.end(), n.t0, [] (const auto& s, double t) { return s.second <= t; });
+            for (; it != sung.end() && it->first < n.t1; ++it)
+                covered += std::min (n.t1, it->second) - std::max (n.t0, it->first);
+            if (covered > 0.3 * (n.t1 - n.t0))
+                continue;
+            out.push_back (n);
+            add.push_back ({ n.t0, n.t1 });
+        }
+        sung.insert (sung.end(), add.begin(), add.end());
+        std::sort (sung.begin(), sung.end());
+        size_t k = 0;
+        for (const auto& s : sung)
+            if (k > 0 && s.first <= sung[k - 1].second)
+                sung[k - 1].second = std::max (sung[k - 1].second, s.second);
+            else
+                sung[k++] = s;
+        sung.resize (k);
+    }
+    return out;
+}
+
+bool sameKeys (const KeyMap& before, const KeyMap& now) noexcept
+{
+    if (before.spans.size() != now.spans.size() || std::fabs (before.tuningCents - now.tuningCents) > 4.0
+        || before.evidence != now.evidence)
+        return false;
+    for (size_t i = 0; i < now.spans.size(); ++i)
+    {
+        const auto &a = before.spans[i], &b = now.spans[i];
+        if (a.scale != b.scale || a.minor != b.minor || (i > 0 && std::fabs (a.t0 - b.t0) > 0.5) || a.other != b.other
+            || (a.margin != b.margin && std::fabs (a.margin - b.margin) > 1.0))
+            return false;
+    }
+    return true;
+}
+
 bool inScale (int scale, int pitchClass) noexcept
 {
     constexpr uint32_t kMajor = 0xAB5;                                   // 0 2 4 5 7 9 11

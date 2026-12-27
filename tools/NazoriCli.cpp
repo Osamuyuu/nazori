@@ -215,6 +215,8 @@ namespace
         std::string editsPath, refsPath, refsOutPath, regionOut, publishedOut, dumpPath, reportPath, rooms;
         std::string refMovesPath, refEditsPath, refOutPath;
         bool noFrozenRefs = false, brute = false;
+        std::shared_ptr<harmony::KeyMap> keys;                  // --keys, --key-tuning, --key-evidence
+        double keyTuning = 0.0, keyEvidence = 0.0;
         int repeat = 1;
         // (P2) notes: the key suggestion, attack ranges, the 음정 맞춤 macro, a time handle
         bool key = false;
@@ -312,8 +314,12 @@ namespace
                     double t = 0.0;
                     if (std::sscanf (one.c_str(), "%lf:%d", &t, &k.scale) == 2)
                     {
-                        k.minor = one.back() == 'm';
+                        // T:SCALE[m][/OTHER/MARGIN]
+                        const size_t rest = one.find ('/');
+                        k.minor = one.substr (0, rest).back() == 'm';
                         k.margin = 1.0e9;
+                        if (rest != std::string::npos)
+                            std::sscanf (one.c_str() + rest, "/%d/%lf", &k.other, &k.margin);
                         k.t0 = m->spans.empty() ? -std::numeric_limits<double>::infinity() : t;
                         k.t1 = std::numeric_limits<double>::infinity();
                         if (! m->spans.empty())
@@ -322,7 +328,19 @@ namespace
                     }
                     at = end + 1;
                 }
+                m->tuningCents = a.keyTuning;
+                m->evidence = a.keyEvidence;
+                a.keys = m;
                 a.job.harmony.keys = m;
+            }
+            else if ((s == "--key-tuning" || s == "--key-evidence") && hasValue)
+            {
+                (s == "--key-tuning" ? a.keyTuning : a.keyEvidence) = num();
+                if (a.keys != nullptr)
+                {
+                    a.keys->tuningCents = a.keyTuning;
+                    a.keys->evidence = a.keyEvidence;
+                }
             }
             else if (s == "--no-frozen-refs")           a.noFrozenRefs = true;
             else if (s == "--region-out" && hasValue)   a.regionOut = str();

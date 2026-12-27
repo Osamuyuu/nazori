@@ -38,6 +38,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -391,7 +392,16 @@ struct CorrectedRender
     uint64_t revision = 0;              // the modification's edits revision it shows
     uint32_t previewSerial = 0;         // the preview command it shows composed (0: the committed edits)
     bool automaticOnly = false;         // the 자동 compare render (TakeEdits::automaticPart, DESIGN_edit 8.6)
-    bool manualOnly = false;            // a target without a reference, analysed alone (Job::noReference)
+    bool manualOnly = false;            // a target without a reference, analysed alone (Job::noReference), corrected by hand only
+
+    // ---- the harmony (docs/harmony.md)
+    std::shared_ptr<const harmony::Harmony> harmony;        // Plan::harmony (null: the track is a double)
+    bool pitchOnly = false;             // Plan::pitchOnly
+    bool alone = false;                 // a harmony voice with no reference under it, corrected in the song's keys
+    double referenceSongStart = 0.0;    // song time of the reference window's start
+    /** The notes of the two takes, each in its own take's time, from which the song's keys are found (null: none). Shared with the
+        next render of the same takes. */
+    std::shared_ptr<const std::vector<harmony::KeyNote>> targetNotes, referenceNotes;
     std::shared_ptr<const RenderEditState> edit;    // plan with layers, notes, ghosts, report, edits; null: none kept
     std::shared_ptr<const EditBase> base;           // what region jobs need; null when no layers were kept
     /** What the next correction needs of this one when only the edits of the reference (or its own) differ from it
@@ -800,6 +810,27 @@ struct DocShared
     // analyses the jobs obtained: from scratch, and completed from a restored one (F0 / marks not computed again)
     std::atomic<uint64_t> analysesFull { 0 }, analysesFromArchive { 0 };
     std::atomic<bool> rebuildRequested { false };     // workers: "something finished, run scheduleWork again"
+
+    /** The takes (CorrectSpec::keyedId) whose correction depends on the song's keys, as the jobs found: their hashes count the
+        keys, so another key map makes these again and leaves every double alone. */
+    class KeyedTakes
+    {
+    public:
+        bool contains (uint64_t id) const
+        {
+            const std::lock_guard<std::mutex> l (mutex);
+            return ids.count (id) != 0;
+        }
+        void add (uint64_t id)
+        {
+            const std::lock_guard<std::mutex> l (mutex);
+            ids.insert (id);
+        }
+    private:
+        mutable std::mutex mutex;
+        std::set<uint64_t> ids;
+    };
+    KeyedTakes keyed;
     std::atomic<bool> reclaimPending { false };
     /** The earliest time (juce::Time::getMillisecondCounterHiRes) a correction that ran out of memory is tried again;
         0 = none waiting. The timer runs scheduleWork then. */
@@ -919,7 +950,7 @@ struct RegionShared
     std::atomic<int> maxEventMinutes { 0 };
     std::atomic<int> refusedReason { 0 };
     std::atomic<bool> correctionWanted { false };     // target with a reference: the corrected render is what plays
-    std::atomic<bool> playsOriginal { false };        // its last correction was gated or failed (noteOutcome)
+    std::atomic<bool> playsOriginal { false };        // its last correction was gated or failed, or left the timing (noteOutcome)
     std::atomic<bool> outcomeKnown { false };         // ... for the inputs wanted now
     std::atomic<int> wantedHold { 0 };                // the edges held in wantedCorrected (1 the start, 2 the end; with it, under jobMutex)
     std::atomic<uint64_t> edgesSettled { 0 };         // a bounce knows for this hash whether the events beside it are corrected

@@ -67,6 +67,7 @@ public:
     // the mix of the track it is on, as the song stores it (a track's mix lives on each of its modifications; the track's,
     // NazoriDocumentController::trackMixes, decides). Message thread
     TrackMix mix;
+    bool singsHarmony = false;                             // (with it) that track was found to sing a harmony
     bool mixRestored = false;                              // it came from an archive just now ...
     std::vector<NamedTrackMix> restoredMixes;              // ... with these of each track it was on (a shared copy)
     /** The edits the jobs render: the preview while a drag runs, else the committed ones. */
@@ -124,7 +125,14 @@ struct TrackInfo
     // events are corrected by hand only (state noReference: the row says "기준 없음 · 수동 편집만")
     int editedNotes = 0;
     bool manualOnly = false;
-    TrackMix mix;                       // the track's own share of the strengths
+    TrackMix mix;                       // the track's own share of the strengths, and what it is taken for (a double, a harmony)
+    // what the harmony search found in the finished events: the time sung as a harmony and as a double, the interval most of the
+    // harmony is sung in (steps of the scale: 2 = a third above; 0 = none) and its share, and the events of which only the pitch was
+    // corrected (the reference sings other words, or nothing, there)
+    float harmonySeconds = 0.0f, doubleSeconds = 0.0f;
+    int harmonySteps = 0;
+    float harmonyShare = 0.0f;
+    int pitchOnlyRegions = 0;
     float levelDb = 0.0f;               // the level match's gain of the finished events (sound-weighted mean, dB)
     // Plan::octaveBelowShare / octaveAboveShare of the finished events (weighted by their sound; NaN: not known)
     float octaveBelowShare = std::numeric_limits<float>::quiet_NaN(), octaveAboveShare = std::numeric_limits<float>::quiet_NaN();
@@ -233,6 +241,14 @@ public:
         step per change; the steps of one drag (the same gesture, not 0) are one. */
     TrackMix getTrackMix (const juce::ARARegionSequence*) const;
     void setTrackMix (juce::ARARegionSequence*, const TrackMix&, const juce::String& label = {}, int gesture = 0);
+    /** The keys of the song (null: not known yet). They are found from the notes of the reference and of the harmony voices once every
+        correction is finished; the harmony voices are then corrected in them. */
+    std::shared_ptr<const SongKeys> getSongKeys() const { return songKeys; }
+    /** Sets them by hand: where each key starts (song time; the first one counts from the song's beginning), its scale (0..11, the
+        major key's tonic) and its name. An undo step. */
+    void setSongKeys (const std::vector<harmony::KeySpan>&, const juce::String& label = {});
+    /** Gives them back to the search. An undo step. */
+    void findSongKeys();
 
     std::shared_ptr<const CorrectedRender> getDisplayRender (juce::ARARegionSequence*,
                                                              const juce::ARAPlaybackRegion* preferred = nullptr);
@@ -413,7 +429,9 @@ private:
     Built buildCorrectSpec (NazoriPlaybackRegion&, const RoleTable&, CorrectSpec&, bool attachCaches);
     /** A target with no reference under it, or an event of the reference track: the take alone (Job::noReference) when
         its edits need rendering or the note editor shows it, else Built::noReference (nothing to do: the original plays). */
-    Built buildManualSpec (NazoriPlaybackRegion&, CorrectSpec&, bool attachCaches);
+    Built buildManualSpec (NazoriPlaybackRegion&, const RoleTable&, CorrectSpec&, bool attachCaches);
+    /** The correction as a harmony voice (its mode, the song's keys around it) and the hashes: 'inputs' is everything else. */
+    void addHarmony (const NazoriPlaybackRegion&, const RoleTable&, CorrectSpec&, const Hash64& inputs) const;
     /** The note editor shows this event, alone or in the track view. */
     bool shownInEditor (const NazoriPlaybackRegion&) const noexcept;
     bool buildPassSpec (NazoriPlaybackRegion&, double playbackRate, PassSpec&);
@@ -440,6 +458,10 @@ private:
     uint64_t maxRoleEpoch() const;
     void propagateMixes (RoleTable&);
     uint64_t maxMixEpoch() const;
+    /** Once nothing is being corrected any more: the song's keys from the notes of the takes that play, and which tracks are harmony
+        voices (trackVoices). What depends on them is then made again. */
+    void settleKeys (const RoleTable&, bool busy);
+    void takeSongKeys (std::shared_ptr<const SongKeys>);
 
     std::shared_ptr<DocShared> doc = std::make_shared<DocShared>();
     EditGate editGate;
@@ -493,6 +515,11 @@ private:
         its modifications store it). The id names the track in the edit history. Message thread. */
     struct TrackMixEntry { uint64_t id = 0; TrackMix mix; };
     std::map<const juce::ARARegionSequence*, TrackMixEntry> trackMixes;
+    /** The song's keys (message thread; the role table brings them to the bounce threads), the takes they were found from last, and
+        the tracks that sing a harmony wherever the reference sings with them. */
+    std::shared_ptr<const SongKeys> songKeys;
+    uint64_t keysFrom = 0;
+    std::set<const juce::ARARegionSequence*> harmonyTracks;
     uint64_t lastTrackId = 0;
 
     std::atomic<double> lastNonRealtimeMs { -1.0e12 };       // bounce tracking (noteRenderBlockStart / End)
@@ -519,6 +546,8 @@ private:
         // or a track's mix (setTrackMix; TrackMixEntry::id)
         uint64_t mixTrack = 0;
         TrackMix mixBefore, mixAfter;
+        // or the song's keys, set by hand or given back to the search
+        std::shared_ptr<const SongKeys> keysBefore, keysAfter;
         int gesture = 0;
         size_t bytes = 0;
     };

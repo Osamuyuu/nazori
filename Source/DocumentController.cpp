@@ -56,6 +56,10 @@ namespace
     // the note editor (DESIGN_edit.md 9.1): region patches are consolidated by a full correction this long after the
     // last edit of an event (step 7); a drag re-renders its preview at most every kPreviewIntervalMs (step 1)
     constexpr double kConsolidateMs = 1500.0;
+    /** harmony::KeyMap::evidence from which on the notes of a song are music (speech stays around 0 however long it is). */
+    constexpr double kLeastMusic = 8.0;
+    /** harmony::Input::prior on a track that sings a harmony wherever the reference sings with it (nats). */
+    constexpr double kHarmonyPrior = 6.0;
     // an onset or a length this far from the one set by hand was not reached (EditNote::placeMissed, lengthMissed)
     constexpr double kMissedSeconds = 0.010;
     constexpr double kHeardCents = 5.0;             // a smaller difference in pitch is nothing to speak of
@@ -268,7 +272,7 @@ namespace
         if (wanted != 0 && sh.failedCorrected.load() == wanted)
             sh.playsOriginal.store (true);
         else if (wanted != 0 && cur != nullptr && cur->hash == wanted)
-            sh.playsOriginal.store (cur->state != TakeState::ok);
+            sh.playsOriginal.store (cur->state != TakeState::ok || cur->pitchOnly);
         else
             known = wanted == 0;
         sh.outcomeKnown.store (known && (wanted != 0 || ! sh.correctionWanted.load()));     // (0: not decided what it needs)
@@ -689,11 +693,20 @@ struct NazoriDocumentController::RoleTable
         uint64_t overruledEpoch = 0;            // the track's memory decided against the roles stored on its events: their age
         bool sharedEvents = false;              // shares a modification with a track of the other role
         TrackMix mix;                           // the track's own share of the correction (propagateMixes)
+        bool harmony = false;                   // it sings a harmony wherever the reference sings with it (harmonyTracks)
+
+        /** What it sings where the reference rests is corrected too: it is a harmony voice, set so or found to be one. */
+        bool correctedAlone() const noexcept
+        {
+            return resolved == Role::target
+                && (mix.harmony == harmony::Mode::on || (mix.harmony == harmony::Mode::automatic && harmony));
+        }
     };
     std::vector<Seq> seqs;                              // sequences with active regions, by order index
     std::map<const void*, int> modTracks;               // modification -> number of tracks it plays on
     const juce::ARARegionSequence* reference = nullptr;
     bool anyExplicit = false;
+    std::shared_ptr<const SongKeys> keys;               // the song's keys (null: not known)
 
     Role roleOf (const juce::ARARegionSequence* s) const noexcept
     {
@@ -797,6 +810,15 @@ struct NazoriDocumentController::CorrectSpec
     bool consolidate = false;              // the full correction of region patches (DESIGN_edit 9.1 step 7)
     /** The inputs but the edits: the target's own and the reference's (0: no reference). */
     uint64_t followKey = 0;
+
+    // ---- the target as a harmony voice (docs/harmony.md)
+    HarmonyJob harmony;                    // Job::harmony
+    bool alone = false;                    // no reference under it (noReference), but a harmony voice: corrected in the song's keys
+    /** The takes in this mode (DocShared::keyed), and the hashes that count the song's keys: hash, baseHash and followKey are these
+        once the takes are known to depend on the keys. A job that finds that out publishes under them. */
+    struct Hashes { uint64_t hash = 0, baseHash = 0, followKey = 0; };
+    uint64_t keyedId = 0;
+    Hashes withKeys;
     /** The render that plays while only edits differ from its inputs (the reference was edited, and the target follows): what
         is the same in both plans stays, the rest is rendered (Job::published); and that render's copies at the playback rates.
         null: the whole take. */
@@ -808,7 +830,7 @@ struct NazoriDocumentController::CorrectSpec
     /** The region's state once this correction is published. */
     JobState doneState() const noexcept
     {
-        return ofReference ? JobState::idle : noReference ? JobState::noReference : JobState::done;
+        return ofReference ? JobState::idle : noReference && ! alone ? JobState::noReference : JobState::done;
     }
 };
 
@@ -1132,6 +1154,7 @@ void NazoriDocumentController::willDestroyRegionSequence (juce::ARARegionSequenc
         lastReference = nullptr;
     windowMemory.lastEventOfTrack.erase (seq);
     trackMixes.erase (seq);
+    harmonyTracks.erase (seq);
     if (const auto it = trackRoles.find (seq); it != trackRoles.end())
     {
         if (it->second.role == Role::reference)
@@ -1375,7 +1398,7 @@ void NazoriDocumentController::applyRoleTable (const RoleTable& t)
                 // a target without a reference under it is analysed alone when its edits need rendering or the note
                 // editor shows it (DESIGN_edit.md 3.5: manual edits only); otherwise its original plays, as before
                 if (! wanted)
-                    manual = shownInEditor (*r) || regionHasEdits (*r);
+                    manual = shownInEditor (*r) || regionHasEdits (*r) || s.correctedAlone();
             }
             else
                 manual = regionHasEdits (*r);   // the reference plays its own edits, and its recording without any
@@ -2267,7 +2290,7 @@ const NazoriDocumentController::EditStep* NazoriDocumentController::nextStep (co
 {
     for (auto s = steps.rbegin(); s != steps.rend(); ++s)
     {
-        if (s->params != nullptr)
+        if (s->params != nullptr || s->keysAfter != nullptr)
             return &*s;
         if (s->mixTrack != 0)
             for (const auto& [seq, known] : trackMixes)
@@ -2373,6 +2396,16 @@ bool NazoriDocumentController::stepHistory (bool undoing)
             any = true;
         }
         step.gesture = 0;
+    }
+    if (step.keysAfter != nullptr)
+    {
+        const auto& was = undoing ? step.keysBefore : step.keysAfter;
+        auto keys = std::make_shared<SongKeys> (was != nullptr ? *was : SongKeys());
+        keys->epoch = (songKeys != nullptr ? songKeys->epoch : 0) + 1;
+        if (! keys->byHand)
+            keysFrom = 0;                       // (what was found then may be out of date)
+        takeSongKeys (std::move (keys));
+        any = true;
     }
     to.push_back (std::move (step));
     scheduleWork();
@@ -2892,7 +2925,7 @@ void NazoriDocumentController::propagateMixes (RoleTable& t)
             for (const auto* list : { &mods, &shared })
                 for (const auto* m : *list)
                     if (best == nullptr || m->mix.epoch > best->mix.epoch)
-                        if (! restoredOnly || (m->mixRestored && m->mix.epoch > 0))
+                        if (! restoredOnly || (m->mixRestored && (m->mix.epoch > 0 || ! m->mix.sameMix (TrackMix()))))
                             if (list == &mods || mods.empty())
                                 best = m;
             return best;
@@ -2920,6 +2953,10 @@ void NazoriDocumentController::propagateMixes (RoleTable& t)
                 it->second.mix = m->mix;
         }
         s.mix = it->second.mix;
+        for (const auto* list : { &mods, &shared })
+            for (const auto* m : *list)
+                if (m->mixRestored && m->singsHarmony)      // (until its events are compared again: settleKeys)
+                    harmonyTracks.insert (s.seq);
         for (auto* m : mods)
             if (m->mix != s.mix)
             {
@@ -2984,6 +3021,165 @@ void NazoriDocumentController::setTrackMix (juce::ARARegionSequence* seq, const 
         pushHistory (std::move (step));
     }
     scheduleWork();
+}
+
+void NazoriDocumentController::takeSongKeys (std::shared_ptr<const SongKeys> keys)
+{
+    songKeys = std::move (keys);
+    // (they lie on every modification, as the settings do: the song that is saved differs from the one the host has)
+    if (auto* d = getDocument())
+        for (auto* s : d->getAudioSources<NazoriAudioSource>())
+            for (auto* m : s->getAudioModifications<NazoriAudioModification>())
+                modsToNotifyData.insert (m);
+    requestRebuild();
+}
+
+void NazoriDocumentController::setSongKeys (const std::vector<harmony::KeySpan>& wanted, const juce::String& label)
+{
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    auto keys = std::make_shared<SongKeys> (songKeys != nullptr ? *songKeys : SongKeys());
+    keys->map.spans.clear();
+    for (auto s : wanted)
+    {
+        if (s.scale < 0 || s.scale > 11 || keys->map.spans.size() >= kMaxKeySpans)
+            continue;
+        auto& spans = keys->map.spans;
+        s.t0 = spans.empty() ? -inf : s.t0;
+        s.t1 = inf;
+        s.other = -1;
+        s.margin = inf;
+        if (! spans.empty())
+        {
+            if (! (s.t0 > spans.back().t0) || ! std::isfinite (s.t0))
+                continue;                       // (not after the one before it)
+            if (spans.back().scale == s.scale && spans.back().minor == s.minor)
+                continue;                       // the same key goes on
+            spans.back().t1 = s.t0;
+        }
+        spans.push_back (s);
+    }
+    if (keys->map.spans.empty())
+        return;
+    keys->map.evidence = std::numeric_limits<double>::max();
+    keys->map = keys->map.rounded();            // known for certain
+    keys->byHand = true;
+    if (songKeys != nullptr && songKeys->byHand && songKeys->map == keys->map)
+        return;
+    keys->epoch = (songKeys != nullptr ? songKeys->epoch : 0) + 1;
+    EditStep step;
+    step.label = label.isNotEmpty() ? label : juce::String::fromUTF8 ("곡의 조");
+    step.keysBefore = songKeys;
+    step.keysAfter = keys;
+    pushHistory (std::move (step));
+    takeSongKeys (std::move (keys));
+    scheduleWork();
+}
+
+void NazoriDocumentController::findSongKeys()
+{
+    if (songKeys == nullptr || ! songKeys->byHand)
+        return;
+    auto keys = std::make_shared<SongKeys> (*songKeys);
+    keys->byHand = false;
+    keys->epoch = songKeys->epoch + 1;
+    EditStep step;
+    step.label = juce::String::fromUTF8 ("곡의 조 자동으로");
+    step.keysBefore = songKeys;
+    step.keysAfter = keys;
+    pushHistory (std::move (step));
+    keysFrom = 0;
+    takeSongKeys (std::move (keys));
+    scheduleWork();
+}
+
+void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
+{
+    if (busy)
+        return;
+    struct Placed
+    {
+        double start = 0.0;
+        uint64_t key = 0;
+        std::shared_ptr<const std::vector<harmony::KeyNote>> notes;
+        bool operator< (const Placed& o) const noexcept { return start != o.start ? start < o.start : key < o.key; }
+    };
+    std::vector<Placed> lead, voices;
+    std::set<const juce::ARARegionSequence*> harmonies;
+    for (const auto& s : t.seqs)
+    {
+        if (s.resolved != Role::target)
+            continue;
+        double harmony = 0.0, twice = 0.0;
+        for (auto* r : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
+        {
+            if (! isActive (*r))
+                continue;
+            const auto c = r->shared->corrected.get();
+            if (c == nullptr || c->hash != r->shared->wantedCorrected.load())
+                continue;                       // (no correction can be made of it)
+            if (c->referenceNotes != nullptr)
+                lead.push_back ({ c->referenceSongStart, c->referenceKey, c->referenceNotes });
+            if (c->harmony == nullptr)
+                continue;
+            if (c->targetNotes != nullptr)
+                voices.push_back ({ c->songStart, c->targetKey, c->targetNotes });
+            if (c->referenceKey != 0)
+            {
+                harmony += c->harmony->harmonySeconds;
+                twice += c->harmony->doubleSeconds;
+            }
+        }
+        // one that sings a harmony wherever it is known; it stays one until it is a double for the most part
+        const bool was = harmonyTracks.count (s.seq) != 0;
+        if (was ? harmony >= 2.0 && harmony >= twice : harmony >= 4.0 && harmony >= 3.0 * twice)
+            harmonies.insert (s.seq);
+    }
+    if (harmonies != harmonyTracks)
+    {
+        harmonyTracks = std::move (harmonies);
+        requestRebuild();
+    }
+    if (lead.empty() && voices.empty())
+        return;
+    Hash64 from;
+    for (auto* list : { &lead, &voices })
+    {
+        std::sort (list->begin(), list->end());
+        list->erase (std::unique (list->begin(), list->end(), [] (const Placed& a, const Placed& b)
+                                  { return a.start == b.start && a.key == b.key; }), list->end());
+        from.add ((uint64_t) list->size());
+        for (const auto& p : *list)
+            from.add ((int64_t) std::llround (p.start * 1000.0)).add (p.key);
+    }
+    if (from.get() == keysFrom)
+        return;
+    keysFrom = from.get();
+    std::vector<std::vector<harmony::KeyNote>> takes;
+    for (const auto* list : { &lead, &voices })
+        for (const auto& p : *list)
+        {
+            takes.push_back (*p.notes);
+            for (auto& n : takes.back())
+            {
+                n.t0 += p.start;
+                n.t1 += p.start;
+            }
+        }
+    harmony::KeyMap map;
+    harmony::findKeys (harmony::oneVoice (takes), map);
+    map = map.rounded();
+    if (map.evidence < kLeastMusic)
+        map = harmony::KeyMap();
+    auto keys = std::make_shared<SongKeys> (songKeys != nullptr ? *songKeys : SongKeys());
+    if (keys->byHand)                           // (the tuning is always found)
+    {
+        if (! map.empty() && std::fabs (keys->map.tuningCents - map.tuningCents) > 4.0)
+            keys->map.tuningCents = map.tuningCents;
+    }
+    else if (! harmony::sameKeys (keys->map, map))
+        keys->map = std::move (map);
+    if (songKeys == nullptr ? ! keys->map.empty() : *keys != *songKeys)
+        takeSongKeys (std::move (keys));
 }
 
 uint64_t NazoriDocumentController::maxScaleEpoch() const
@@ -3344,7 +3540,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
         spec.modification = mod->shared;
     }
     if (spec.ofReference || t.reference == nullptr)
-        return buildManualSpec (r, spec, attachCaches);
+        return buildManualSpec (r, t, spec, attachCaches);
     // the reference window: the take +- margin in song time, at the target's rate (zeros where no reference plays)
     spec.refSongA = spec.songA - margin;
     spec.refLen = (spec.b - spec.a) + 2 * margin;
@@ -3402,7 +3598,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
         return x.windowStart != y.windowStart ? x.windowStart < y.windowStart : x.key < y.key;
     });
     if (spec.refs.empty())
-        return buildManualSpec (r, spec, attachCaches);
+        return buildManualSpec (r, t, spec, attachCaches);
 
     spec.doc = doc;
     spec.region = r.shared;
@@ -3479,11 +3675,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     Hash64 h;
     h.add (std::string ("correct")).add (spec.targetKey).add (spec.referenceKey).add (spec.refSongA).add (spec.start)
      .add ((int64_t) ((spec.holdHead ? 1 : 0) + (spec.holdTail ? 2 : 0))).add (spec.params);
-    spec.followKey = h.get();
-    for (const auto& er : spec.editedRefs)
-        h.add (std::string (er.gain ? "edited" : "edited, its own gain")).add (er.key).add ((int64_t) std::llround (er.windowStart * 1.0e9));
-    spec.baseHash = h.get();
-    spec.hash = editedHash (spec.baseHash, spec.editsHash);
+    addHarmony (r, t, spec, h);
     Hash64 pl;
     pl.add (std::string ("placement")).add (contentT).add (startPB).add (durPB).add (ms).add (me).add (F);
     spec.placementKey = pl.get();
@@ -3512,16 +3704,65 @@ NazoriDocumentController::Built NazoriDocumentController::buildCorrectSpec (Nazo
     return spec.missing.empty() ? Built::ok : Built::waitingAudio;
 }
 
-NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (NazoriPlaybackRegion& r, CorrectSpec& spec,
-                                                                           bool attachCaches)
+void NazoriDocumentController::addHarmony (const NazoriPlaybackRegion& r, const RoleTable& t, CorrectSpec& spec,
+                                           const Hash64& inputs) const
+{
+    auto finish = [&spec] (Hash64 h, CorrectSpec::Hashes& out)
+    {
+        out.followKey = spec.noReference ? 0 : h.get();
+        for (const auto& er : spec.editedRefs)
+            h.add (std::string (er.gain ? "edited" : "edited, its own gain")).add (er.key).add ((int64_t) std::llround (er.windowStart * 1.0e9));
+        out.baseHash = h.get();
+        out.hash = editedHash (out.baseHash, spec.editsHash);
+    };
+    Hash64 h = inputs;
+    const auto* track = t.find (r.getRegionSequence());
+    if (track != nullptr && ! spec.ofReference && (! spec.noReference || spec.alone))
+        spec.harmony.mode = track->mix.harmony;
+    if (spec.harmony.mode != harmony::Mode::off)
+        h.add (std::string ("harmony")).add ((int64_t) spec.harmony.mode);
+    CorrectSpec::Hashes plain;
+    finish (h, plain);
+    spec.withKeys = plain;
+    if (spec.harmony.mode != harmony::Mode::off)
+    {
+        spec.keyedId = Hash64().add (spec.targetKey).add (spec.referenceKey).add ((int64_t) spec.harmony.mode).get();
+        Hash64 k = h;
+        if (t.keys != nullptr && ! t.keys->map.empty())
+        {
+            // the keys around it, in its own time: takes that lie the same in the same keys are corrected the same
+            const auto map = t.keys->map.window (spec.windowSongStart, spec.windowSongStart + (double) (spec.b - spec.a) / spec.F,
+                                                 kWindowMarginSeconds);
+            k.add (std::string ("keys")).add (map.tuningCents).add (map.evidence);
+            for (const auto& s : map.spans)
+                k.add (s.t0).add ((int64_t) (s.scale + (s.minor ? 100 : 0))).add ((int64_t) s.other).add (s.margin);
+            spec.harmony.keys = std::make_shared<const harmony::KeyMap> (map);
+        }
+        if (track->harmony)
+        {
+            spec.harmony.prior = kHarmonyPrior;
+            k.add (std::string ("a harmony track"));
+        }
+        finish (k, spec.withKeys);
+    }
+    const auto& now = spec.keyedId != 0 && doc->keyed.contains (spec.keyedId) ? spec.withKeys : plain;
+    spec.followKey = now.followKey;
+    spec.baseHash = now.baseHash;
+    spec.hash = now.hash;
+}
+
+NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (NazoriPlaybackRegion& r, const RoleTable& t,
+                                                                           CorrectSpec& spec, bool attachCaches)
 {
     // DESIGN_edit.md 3.5, 7.9: a target with no reference under it, and an event of the reference track, is analysed alone
     // when its edits need rendering or the note editor shows it; its automatic layer is the identity, every manual edit
-    // applies
-    if (spec.edits.empty() && ! spec.keepLayers)
+    // applies. A harmony voice is corrected there too, in the keys of the song
+    const auto* track = t.find (r.getRegionSequence());
+    spec.alone = track != nullptr && track->correctedAlone() && ! activeEngine().isStub;
+    if (spec.edits.empty() && ! spec.keepLayers && ! spec.alone)
         return Built::noReference;
     auto* src = r.getAudioModification()->getAudioSource<NazoriAudioSource>();
-    const Params p = manualParams (getParams());
+    const Params p = spec.alone ? track->mix.applyTo (getParams()) : manualParams (getParams());
     const double F = spec.F;
     int64_t ms = 0, me = 0;
     regionSamples (r, ms, me);
@@ -3542,8 +3783,7 @@ NazoriDocumentController::Built NazoriDocumentController::buildManualSpec (Nazor
     // (where the event lies in the song is in it, as for one with a reference: its render's copies for other playback rates and
     // its curves have their place there)
     h.add (std::string ("manual")).add (spec.targetKey).add (spec.start).add (spec.songA).add (spec.params);
-    spec.baseHash = h.get();
-    spec.hash = editedHash (spec.baseHash, spec.editsHash);
+    addHarmony (r, t, spec, h);
     Hash64 pl;
     pl.add (std::string ("placement")).add (contentT).add (r.getStartInPlaybackTime()).add (r.getDurationInPlaybackTime())
       .add (ms).add (me).add (F);
@@ -3737,6 +3977,17 @@ namespace
             // the job got (NZRR), so NazoriCli correct --edits / --refs reproduces it
             txt << "keep_layers " << (job.keepLayers ? 1 : 0) << "\n";
             txt << "no_reference " << (job.noReference ? 1 : 0) << "\n";
+            // the harmony (docs/harmony.md): NazoriCli correct --harmony --prior --keys --key-tuning --key-evidence
+            txt << "harmony " << (job.harmony.mode == harmony::Mode::on ? "on" : job.harmony.mode == harmony::Mode::automatic ? "auto" : "off")
+                << " " << juce::String::formatted ("%.17g", job.harmony.prior) << "\n";
+            if (const auto* m = job.harmony.keys.get(); m != nullptr)
+            {
+                txt << "keys " << juce::String::formatted ("%.17g %.17g", m->tuningCents, m->evidence);
+                for (const auto& k : m->spans)
+                    txt << " " << juce::String::formatted ("%.17g:%d%s/%d/%.17g", std::isfinite (k.t0) ? k.t0 : -1.0e6, k.scale,
+                                                            k.minor ? "m" : "", k.other, std::isfinite (k.margin) ? k.margin : 1.0e9);
+                txt << "\n";
+            }
             txt << "edits_hash " << juce::String::toHexString ((juce::int64) job.edits.hash()).paddedLeft ('0', 16) << "\n";
             txt << "refs_hash " << juce::String::toHexString ((juce::int64) job.refs.hash()).paddedLeft ('0', 16) << "\n";
             if (! job.edits.empty())
@@ -4513,6 +4764,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             job.edits = s.edits;
             job.keepLayers = s.keepLayers;
             job.noReference = s.noReference;
+            job.harmony = s.harmony;
             // the take's frozen references: those of its last full render for these non-edit inputs (DESIGN_edit
             // 9.1 step 7); none yet: this render makes them (stored below)
             const uint64_t refsKey = takeRefsKey (job, tgtAnalysis, refAnalysis);
@@ -4553,8 +4805,19 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             s.doc->analyses.put (s.referenceKey, result.referenceAnalysis, refSources);
             s.doc->analyses.put (s.targetKey, result.targetAnalysis, tgtSources);
 
+            // a harmony was made with the song's keys: it is what is wanted as long as they stay (a double always is)
+            CorrectSpec::Hashes made { s.hash, s.baseHash, s.followKey };
+            if (result.plan.harmony != nullptr && result.plan.harmony->dependsOnKeys && ! s.automaticOnly)
+            {
+                s.doc->keyed.add (s.keyedId);
+                made = s.withKeys;
+            }
             auto out = std::make_shared<CorrectedRender>();
-            out->hash = s.hash;
+            out->hash = made.hash;
+            out->harmony = result.plan.harmony;
+            out->pitchOnly = result.plan.pitchOnly;
+            out->alone = s.alone;
+            out->referenceSongStart = s.refWindowSongStart;
             out->placementKey = s.placementKey;
             out->numChannels = numCh;
             out->sourceRate = F;
@@ -4573,7 +4836,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             out->levelDb = result.plan.levelDb;
             out->headLostSeconds = std::isfinite (result.plan.headLostSeconds) ? std::max (0.0, result.plan.headLostSeconds) : 0.0;
             out->tailLostSeconds = std::isfinite (result.plan.tailLostSeconds) ? std::max (0.0, result.plan.tailLostSeconds) : 0.0;
-            out->offBySeconds = result.state == TakeState::ok ? beyondReach (out->curves, s.params) : 0.0;
+            out->offBySeconds = result.state == TakeState::ok && ! result.plan.pitchOnly ? beyondReach (out->curves, s.params) : 0.0;
             out->referenceKey = s.referenceKey;
             out->targetKey = s.targetKey;
             // the analyses the archive stores for this event (DESIGN.md 8): the previous render's when it was made
@@ -4590,6 +4853,27 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                     items->push_back ({ AnalysisItem::referenceWindow, h, result.referenceAnalysis.serialise() });
                 if (! items->empty())
                     out->archiveItems = std::move (items);
+            }
+            // the notes of both takes, from which the song's keys are found (settleKeys)
+            if (! s.ofReference)
+            {
+                const auto prev = region.corrected.get();
+                auto notesOf = [&] (bool same, const std::shared_ptr<const std::vector<harmony::KeyNote>>& had, const Analysis& a,
+                                    const std::vector<OctaveSpan>& spans) -> std::shared_ptr<const std::vector<harmony::KeyNote>>
+                {
+                    if (same && had != nullptr)
+                        return had;
+                    auto v = std::make_shared<std::vector<harmony::KeyNote>>();
+                    if (activeEngine().keyNotes (a, spans, *v) != Status::ok)
+                        return nullptr;
+                    return v;
+                };
+                out->targetNotes = notesOf (prev != nullptr && prev->targetKey == s.targetKey,
+                                            prev != nullptr ? prev->targetNotes : nullptr, result.targetAnalysis, result.targetOctaveSpans);
+                if (! s.noReference)
+                    out->referenceNotes = notesOf (prev != nullptr && prev->referenceKey == s.referenceKey,
+                                                   prev != nullptr ? prev->referenceNotes : nullptr, result.referenceAnalysis,
+                                                   result.referenceOctaveSpans);
             }
             // an identity plan renders the input unchanged inside the event: play the original (exact at any rate)
             out->identity = result.plan.isIdentity();
@@ -4615,15 +4899,15 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
 
             // the note editor (DESIGN_edit.md 9): what this render was made from, what region jobs need of it
             out->consolidated = ! result.patched;
-            out->baseHash = s.baseHash;
+            out->baseHash = made.baseHash;
             out->editsHash = s.editsHash;
             out->revision = s.revision;
             out->previewSerial = s.previewSerial;
             out->automaticOnly = s.automaticOnly;
-            out->manualOnly = s.noReference;
+            out->manualOnly = s.noReference && ! s.alone;
             out->refsKey = refsKey;
             out->refs = result.refs;
-            out->followKey = s.followKey;
+            out->followKey = made.followKey;
             if (result.patched)
             {
                 if (out->edgePre != s.from->edgePre)
@@ -4634,7 +4918,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             if (result.plan.layers != nullptr)
             {
                 auto base = std::make_shared<EditBase>();
-                base->baseHash = s.baseHash;
+                base->baseHash = made.baseHash;
                 base->refsKey = refsKey;
                 base->source = s.target;
                 base->sampleRate = F;
@@ -4688,7 +4972,7 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
                         t.setOutcome (JobTicket::cancelled);
                         return;
                     }
-                    c->key = correctedCopyKey (s.hash, cp.rate);
+                    c->key = correctedCopyKey (made.hash, cp.rate);
                     c->placementKey = s.placementKey;
                     copies.push_back (std::move (c));
                 }
@@ -4727,8 +5011,9 @@ std::shared_ptr<JobTicket> NazoriDocumentController::makeCorrectTicket (std::sha
             // offset, the reference extent, the parameters, the edits and the frozen references), so a test can run
             // NazoriCli on them and compare (tools/parity/check_engine.py part plugin, tests/check_shell.py)
             if (! result.patched && (! s.ofReference || s.editsHash != 0))
-                dumpJob (job, s.hash, s.a, s.windowSongStart);
+                dumpJob (job, made.hash, s.a, s.windowSongStart);
            #endif
+            region.wantedCorrected.store (made.hash);   // (these takes depend on the keys: that is their hash from now on)
             // the take's references (DESIGN_edit 9.1 step 7): this render's own when none were stored for these
             // non-edit inputs (a non-edit input changed, or the take's first render); only a published render sets them
             if (s.modification != nullptr && ! result.refsFrozen && result.refs.valid)
@@ -5178,9 +5463,12 @@ void NazoriDocumentController::scheduleWorkImpl()
     editorTrackSeq.store (trackViewOn.load() ? editorTrack : nullptr);
 
     auto table = resolveRoles();
+    propagateMixes (*table);            // a track's mix reaches its new events; the table then knows it
+    for (auto& s : table->seqs)
+        s.harmony = harmonyTracks.count (s.seq) != 0;
+    table->keys = songKeys;
     applyRoleTable (*table);
-    propagateScales (*table);           // (P2 F5) a track's key / scale reaches its new events
-    propagateMixes (*table);            // ... and so does its mix, which the table then knows
+    propagateScales (*table);           // (P2 F5) ... and so does its key / scale
     rememberTracks (*table);
     {
         const std::lock_guard<std::mutex> l (rolesMutex);
@@ -5199,6 +5487,7 @@ void NazoriDocumentController::scheduleWorkImpl()
     // them has the correction it keeps (else none: ModificationShared::keepRefs waits)
     std::map<ModificationShared*, std::optional<std::vector<uint64_t>>> refsInUse;
     std::set<ModificationShared*> following;                    // those with an event under an edited reference
+    bool busy = false;                                          // a correction is being made, or waits for its audio
 
     for (auto* r : regions)
     {
@@ -5526,6 +5815,7 @@ void NazoriDocumentController::scheduleWorkImpl()
         if (state == JobState::idle || state == JobState::noReference || state == JobState::done)
             if (sourceStatus != SourceShared::ReadStatus::ok)
                 state = sourceStatus == SourceShared::ReadStatus::tooLong ? JobState::tooLong : JobState::readError;
+        busy = busy || pending || state == JobState::waiting || state == JobState::reading || state == JobState::analysing;
         if (! pending)
         {
             sh.state.store ((int) state);
@@ -5542,6 +5832,7 @@ void NazoriDocumentController::scheduleWorkImpl()
         if (modification->followsEdits.exchange (follows) != follows)
             modification->archiveChanged.store (true);
     }
+    settleKeys (*table, busy);
 }
 
 //==============================================================================
@@ -5762,7 +6053,7 @@ void NazoriDocumentController::runBounceWork (BounceWork& w) noexcept
                 const uint64_t hash = w.correct->hash;
                 t->run();
                 const auto cur = sh.corrected.get();
-                if (cur != nullptr && cur->hash == hash && cur->consolidated)
+                if (cur != nullptr && (cur->hash == hash || cur->hash == w.correct->withKeys.hash) && cur->consolidated)
                     sh.bounceTries.store (0);
                 else
                     sh.bounceTries.store (sh.bounceHash.exchange (hash) == hash ? sh.bounceTries.load() + 1 : 1);
@@ -5970,6 +6261,8 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
         int worst = -1;
         double shareSum = 0.0, shareWeight = 0.0, coveredSum = 0.0, coveredWeight = 0.0;
         double levelSum = 0.0, belowSum = 0.0, aboveSum = 0.0, levelWeight = 0.0, octaveWeight = 0.0;
+        double harmonySum = 0.0, doubleSum = 0.0;
+        std::map<int, double> steps;                // the seconds sung in each interval
         ti.mix = getTrackMix (s.seq);
         for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
         {
@@ -6033,6 +6326,15 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
                         coveredSum += w * c->coveredShare;
                         coveredWeight += w;
                     }
+                    if (const auto* h = c->harmony.get(); h != nullptr && c->state == TakeState::ok)
+                    {
+                        harmonySum += h->harmonySeconds;
+                        doubleSum += h->doubleSeconds;
+                        if (h->mainSteps != 0)
+                            steps[h->mainSteps] += h->mainShare * h->harmonySeconds;
+                        if (c->pitchOnly)
+                            ++ti.pitchOnlyRegions;
+                    }
                     // content moved past an edge of a corrected event (a gated one plays its original: nothing lost)
                     if (c->state == TakeState::ok)
                     {
@@ -6063,6 +6365,14 @@ std::vector<TrackInfo> NazoriDocumentController::getTracks()
             ti.coveredShare = (float) (coveredSum / coveredWeight);
         if (levelWeight > 0.0)
             ti.levelDb = (float) (levelSum / levelWeight);
+        ti.harmonySeconds = (float) harmonySum;
+        ti.doubleSeconds = (float) doubleSum;
+        if (const auto most = std::max_element (steps.begin(), steps.end(), [] (const auto& a, const auto& b) { return a.second < b.second; });
+            most != steps.end() && harmonySum > 0.0)
+        {
+            ti.harmonySteps = most->first;
+            ti.harmonyShare = (float) (most->second / harmonySum);
+        }
         if (octaveWeight > 0.0)
         {
             ti.octaveBelowShare = (float) (belowSum / octaveWeight);
@@ -6131,12 +6441,65 @@ juce::String NazoriDocumentController::testCommand (const juce::String& command)
             if (utf8 (seq->getName()) == t[1])
             {
                 if (t.size() >= 5)
-                    setTrackMix (seq, { t[2].getDoubleValue(), t[3].getDoubleValue(), t[4].getDoubleValue() });
+                {
+                    TrackMix wanted = getTrackMix (seq);
+                    wanted.pitch = t[2].getDoubleValue();
+                    wanted.timing = t[3].getDoubleValue();
+                    wanted.level = t[4].getDoubleValue();
+                    setTrackMix (seq, wanted);
+                }
                 const auto m = getTrackMix (seq);
                 return "ok " + juce::String (m.pitch, 3) + " " + juce::String (m.timing, 3) + " " + juce::String (m.level, 3)
                        + " epoch=" + juce::String ((juce::int64) m.epoch);
             }
         return "error: no track " + t[1];
+    }
+    if (t[0] == "harmony" && t.size() >= 2)          // harmony TRACK [off|auto|on]
+    {
+        auto name = [] (harmony::Mode m) { return m == harmony::Mode::on ? "on" : m == harmony::Mode::off ? "off" : "auto"; };
+        for (const auto& ti : getTracks())
+            if (ti.name == t[1])
+            {
+                if (t.size() >= 3)
+                {
+                    TrackMix wanted = getTrackMix (ti.sequence);
+                    wanted.harmony = t[2] == "on" ? harmony::Mode::on : t[2] == "off" ? harmony::Mode::off : harmony::Mode::automatic;
+                    setTrackMix (ti.sequence, wanted, juce::String::fromUTF8 ("화음"));
+                }
+                return "ok mode=" + juce::String (name (getTrackMix (ti.sequence).harmony)) + " harmony_s=" + juce::String (ti.harmonySeconds, 3)
+                       + " double_s=" + juce::String (ti.doubleSeconds, 3) + " steps=" + juce::String (ti.harmonySteps)
+                       + " share=" + juce::String (ti.harmonyShare, 3) + " pitch_only=" + juce::String (ti.pitchOnlyRegions)
+                       + " done=" + juce::String (ti.doneRegions) + " uncovered=" + juce::String (ti.uncoveredRegions)
+                       + " harmony_track=" + juce::String (harmonyTracks.count (ti.sequence) != 0 ? 1 : 0);
+            }
+        return "error: no track " + t[1];
+    }
+    if (t[0] == "keys-set" && t.size() >= 2)        // keys-set T:SCALE[m],...
+    {
+        std::vector<harmony::KeySpan> spans;
+        for (const auto& one : juce::StringArray::fromTokens (t[1], ",", {}))
+        {
+            harmony::KeySpan k;
+            k.t0 = one.upToFirstOccurrenceOf (":", false, false).getDoubleValue();
+            k.scale = one.fromFirstOccurrenceOf (":", false, false).getIntValue();
+            k.minor = one.endsWithChar ('m');
+            spans.push_back (k);
+        }
+        setSongKeys (spans);
+    }
+    if (t[0] == "keys-find")
+        findSongKeys();
+    if (t[0] == "keys" || t[0] == "keys-set" || t[0] == "keys-find")
+    {
+        if (songKeys == nullptr)
+            return "ok none";
+        juce::String s ("ok by_hand=");
+        s << (songKeys->byHand ? 1 : 0) << " epoch=" << juce::String ((juce::int64) songKeys->epoch)
+          << " tuning=" << songKeys->map.tuningCents << " evidence=" << songKeys->map.evidence << " spans=";
+        for (const auto& k : songKeys->map.spans)
+            s << (std::isfinite (k.t0) ? juce::String (k.t0, 3) : juce::String ("start")) << ":" << k.scale << (k.minor ? "m" : "")
+              << ":" << k.other << ":" << (std::isfinite (k.margin) ? juce::String (k.margin, 1) : juce::String ("inf")) << ",";
+        return s.trimCharactersAtEnd (",");
     }
     if (t[0] == "param" && t.size() >= 3)
     {
@@ -6203,7 +6566,10 @@ juce::String NazoriDocumentController::testCommand (const juce::String& command)
                   << " applied_max_ms=" << aMax * 1000.0 << " identity=" << (r->identity ? 1 : 0)
                   << " current=" << (int) (r->hash != 0)
                   << " job=" << juce::String::toHexString ((juce::int64) r->hash).paddedLeft ('0', 16)
-                  << " src_start=" << (juce::int64) r->srcStart << " state=" << takeStateKey (r->state);
+                  << " src_start=" << (juce::int64) r->srcStart << " state=" << takeStateKey (r->state)
+                  << " pitch_only=" << (r->pitchOnly ? 1 : 0) << " alone=" << (r->alone ? 1 : 0)
+                  << " harmony_s=" << (r->harmony != nullptr ? r->harmony->harmonySeconds : 0.0)
+                  << " by_keys=" << (r->harmony != nullptr && r->harmony->dependsOnKeys ? 1 : 0);
                 // every curve's bits: equal hashes = the same alignment and pitch tracks (e.g. before and after a reload)
                 Hash64 ch;
                 for (const auto* v : { &c.reference, &c.target, &c.corrected, &c.displacement, &c.confidence, &c.applied })
@@ -7039,6 +7405,10 @@ bool NazoriDocumentController::storeImpl (juce::ARAOutputStream& output, const j
                         break;
                     }
         e.state.mixBlob = writeTrackMix (m->mix, tracks);
+        bool sings = false;
+        for (auto* r : m->getPlaybackRegions<NazoriPlaybackRegion>())
+            sings = sings || (isActive (*r) && harmonyTracks.count (r->getRegionSequence()) != 0);
+        e.state.harmonyBlob = writeTrackHarmony (m->mix, sings, tracks, songKeys != nullptr ? *songKeys : SongKeys());
         m->storedBundleHash = withRefs (bundleHash (items), *m);
         m->notifiedBundleHash = m->storedBundleHash;
         entries.push_back (std::move (e));
@@ -7113,6 +7483,15 @@ bool NazoriDocumentController::restoreImpl (juce::ARAInputStream& input, const j
         std::vector<NamedTrackMix> named;
         if (TrackMix mix; readTrackMix (e.state.mixBlob.data(), e.state.mixBlob.size(), mix, &named))
         {
+            // what it is taken for (a record of a build before 1.3: a double, as it was then), and the song's keys
+            SongKeys keys;
+            const bool read = readTrackHarmony (e.state.harmonyBlob.data(), e.state.harmonyBlob.size(), mix, m->singsHarmony, named, keys);
+            if (read && ! established && (keys.epoch > 0 || ! keys.map.empty())
+                && (songKeys == nullptr || keys.epoch > songKeys->epoch))
+            {
+                songKeys = std::make_shared<const SongKeys> (std::move (keys));
+                keysFrom = 0;
+            }
             m->mix = mix;
             // (a song may come in several archives, one after the other; what was made just now in a song that has its own is
             // pasted: the mix of the track it is on stays)

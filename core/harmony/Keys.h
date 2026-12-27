@@ -62,6 +62,12 @@ struct KeyMap
     const KeySpan* at (double t) const noexcept;
     /** The same map on an axis that starts dt later: t -> t - dt. */
     KeyMap from (double dt) const;
+    /** What a take between t0 and t1 needs of it, in the take's time: the spans that reach into it or lie less than 'pad' beside it,
+        their borders to the millisecond. Takes that lie the same in the same keys get the same map, wherever in the song that is. */
+    KeyMap window (double t0, double t1, double pad = 0.0) const;
+    /** To the precision a song keeps it with, so that a map found again from a few notes more is mostly the same one: the tuning to
+        1 cent, margins to half a nat (8 at most), the evidence to 4 nats (24 at most: more decides nothing). */
+    KeyMap rounded() const;
     bool operator== (const KeyMap& o) const noexcept
     {
         return spans == o.spans && tuningCents == o.tuningCents && evidence == o.evidence;
@@ -84,6 +90,14 @@ struct KeyConfig
 /** The key map of these notes (any order; notes of several voices may sound together, the same pitch class at the same time counts
     once). False (out empty) when there is no usable note. */
 bool findKeys (const std::vector<KeyNote>& notes, KeyMap& out, const KeyConfig& cfg = {});
+
+/** The notes of several takes that sing the same song (in its time; the lead first) as one voice: a note of a later take counts only
+    where none of those before it sings. So a line that was analysed twice, or doubled, counts once. */
+std::vector<KeyNote> oneVoice (const std::vector<std::vector<KeyNote>>& takes);
+
+/** Is this map as good as 'before' was (the same keys, borders within half a second, the tuning within 4 cents)? Then the song keeps
+    the one it has. */
+bool sameKeys (const KeyMap& before, const KeyMap& now) noexcept;
 
 /** How much better a pitch fits a key (its semitones at 100 n + tuningCents) than none, in nats. */
 double keyFit (const KeySpan&, double tuningCents, double cents) noexcept;

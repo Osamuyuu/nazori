@@ -112,18 +112,21 @@ namespace
     /** What a line is: a double, a harmony, or neither (speech, another song). */
     enum : uint8_t { kDouble = 0, kHarmony = 1, kNeither = 2, kStates = 3 };
 
-    /** The best way through the notes; a change costs less at a rest. */
-    std::vector<uint8_t> linesOf (const Input& in, const std::vector<Fact>& facts, const std::vector<double>& sung, const Config& cfg)
+    /** The state of every note: the best way through them; a change costs less at a rest. inAnyKey: as if every note were in a key of the song, which is known well: the most a key map can do
+        for a harmony. */
+    std::vector<uint8_t> linesOf (const Input& in, const std::vector<Fact>& facts, const std::vector<double>& sung, const Config& cfg,
+                                  bool inAnyKey = false)
     {
         const auto& notes = *in.notes;
         const size_t n = notes.size();
         std::vector<uint8_t> state (n, in.mode == Mode::on ? kHarmony : kDouble);
         if (in.mode != Mode::automatic || n == 0)
             return state;
-        const double evidence = in.keys != nullptr ? in.keys->evidence : 0.0, tuning = in.keys != nullptr ? in.keys->tuningCents : 0.0;
+        const double evidence = inAnyKey ? kInf : in.keys != nullptr ? in.keys->evidence : 0.0;
+        const double tuning = in.keys != nullptr ? in.keys->tuningCents : 0.0;
         const double entry = std::max (cfg.entryLeast, cfg.entry - cfg.perNat * evidence);
         const double song = std::min (1.0, std::max (0.0, evidence / cfg.songNats));
-        double s[kStates] = { 0.0, in.prior - entry, 0.0 };
+        double s[kStates] = { 0.0, in.prior - entry, inAnyKey ? -kInf : 0.0 };
         std::vector<uint8_t> from (kStates * n, 0);
         for (size_t i = 0; i < n; ++i)
         {
@@ -133,7 +136,7 @@ namespace
                 const double price = cfg.changeLegato + (cfg.changeRest - cfg.changeLegato) * rest;
                 const auto top = (uint8_t) (std::max_element (s, s + kStates) - s);
                 const double best = s[top];
-                for (uint8_t a = 0; a < kStates; ++a)
+                for (uint8_t a = 0; a < (inAnyKey ? kNeither : kStates); ++a)
                 {
                     const double x = best - (a == kHarmony ? std::max (price, entry) : price);
                     from[kStates * i + a] = x > s[a] ? top : a;
@@ -143,7 +146,7 @@ namespace
             const Fact& f = facts[i];
             const double weight = std::min (1.0, f.seconds / 0.25);
             const KeySpan* key = in.keys != nullptr ? in.keys->at (0.5 * (notes[i].t0 + notes[i].t1)) : nullptr;
-            if (key != nullptr && std::isfinite (sung[i]))               // against the pitch of anything
+            if (key != nullptr && std::isfinite (sung[i]) && ! inAnyKey)               // against the pitch of anything
             {
                 const double fit = weight * keyFit (*key, tuning, sung[i]);
                 s[kDouble] += fit;
@@ -333,6 +336,14 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
     }
 
     const std::vector<uint8_t> state = linesOf (in, facts, sung, cfg);
+    if (in.mode != Mode::off)
+    {
+        const auto isHarmony = [] (uint8_t x) { return x == kHarmony; };
+        const auto compared = [] (const Fact& f) { return std::isfinite (f.interval); };
+        const std::vector<uint8_t> most = in.mode == Mode::automatic ? linesOf (in, facts, sung, cfg, true) : state;
+        out.dependsOnKeys = std::any_of (state.begin(), state.end(), isHarmony) || std::any_of (most.begin(), most.end(), isHarmony)
+                         || std::none_of (facts.begin(), facts.end(), compared);
+    }
     out.notes.resize (n);
     std::vector<size_t> mine;                                            // the notes of a harmony
     for (size_t i = 0; i < n; ++i)

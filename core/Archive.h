@@ -32,6 +32,9 @@
 //     u32  scaleSize + bytes    (optional, the note editor P2, DESIGN_edit.md 2.3 F5) the key / scale of the note grid of
 //                               the modification's track (NoteGridScale, below), empty = none set
 //     u32  mixSize + bytes      (optional, 1.1) the track's own share of the correction (TrackMix, below), empty = all of it
+//     u32  harmonySize + bytes  (optional, 1.3) what the track is taken for, a double or a harmony (TrackMix::harmony), and the
+//                               song's keys (SongKeys, below). Records of builds before it end before this field: their tracks
+//                               are doubles (harmony::Mode::off), as they were when the song was made
 //
 // Parsing is strictly bounds-checked. Corrupt, truncated or future-version data yields no entries (= defaults) and a
 // reason, never a crash and never a partially applied archive.
@@ -104,17 +107,20 @@ std::vector<uint8_t> writeNoteGridScale (const NoteGridScale&);
 /** Strictly bounds-checked; an empty input is "never set" (true). False (out default) on any problem. */
 bool readNoteGridScale (const uint8_t* data, size_t size, NoteGridScale& out) noexcept;
 
-/** How much of each automatic correction a track takes: shares (0 .. 1) of the document's strengths. A track's mix lives on
-    every modification of the track, as its role does. Blob: "NZMX" | u32 version 1 | f64 pitch | f64 timing | f64 level |
-    u64 epoch (40 bytes); version 2, of a modification that is on several tracks (a shared copy), goes on with u32 count |
-    count x (u32 the track's place | u32 length | its name, UTF-8 | f64 pitch | f64 timing | f64 level | u64 epoch). */
+/** How much of each automatic correction a track takes: shares (0 .. 1) of the document's strengths, and what it is taken for. A
+    track's mix lives on every modification of the track, as its role does. Blob: "NZMX" | u32 version 1 | f64 pitch | f64 timing |
+    f64 level | u64 epoch (40 bytes); version 2, of a modification that is on several tracks (a shared copy), goes on with u32 count |
+    count x (u32 the track's place | u32 length | its name, UTF-8 | f64 pitch | f64 timing | f64 level | u64 epoch). 'harmony' is
+    in the record's harmony blob, so that an older Nazori goes on reading this one. */
 struct TrackMix
 {
     double pitch = 1.0, timing = 1.0, level = 1.0;
     uint64_t epoch = 0;                 // when it was set (larger = later); 0 = never
+    harmony::Mode harmony = harmony::Mode::automatic;       // a double, a harmony voice, or found out line by line
 
-    bool sameMix (const TrackMix& o) const noexcept { return pitch == o.pitch && timing == o.timing && level == o.level; }
-    bool isFull() const noexcept { return sameMix (TrackMix()); }
+    bool sameShares (const TrackMix& o) const noexcept { return pitch == o.pitch && timing == o.timing && level == o.level; }
+    bool sameMix (const TrackMix& o) const noexcept { return sameShares (o) && harmony == o.harmony; }
+    bool isFull() const noexcept { return sameShares (TrackMix()); }
     /** Every share inside 0 .. 1; one that is not finite is 1. */
     TrackMix clamped() const noexcept;
     /** The document's parameters as this track takes them. */
@@ -138,6 +144,28 @@ std::vector<uint8_t> writeTrackMix (const TrackMix&, const std::vector<NamedTrac
 /** Strictly bounds-checked; an empty input is "never set" (true). False (out default, tracks empty) on any problem. */
 bool readTrackMix (const uint8_t* data, size_t size, TrackMix& out, std::vector<NamedTrackMix>* tracks = nullptr);
 
+/** The keys of the song, in song time (docs/harmony.md): found from its notes, or set by hand. */
+struct SongKeys
+{
+    harmony::KeyMap map;                // empty: not known (or no music: every line is a double or neither)
+    bool byHand = false;
+    uint64_t epoch = 0;                 // when it was set by hand, or given back to the search (larger = later); 0 = never
+
+    bool operator== (const SongKeys& o) const noexcept { return map == o.map && byHand == o.byHand && epoch == o.epoch; }
+    bool operator!= (const SongKeys& o) const noexcept { return ! operator== (o); }
+};
+
+/** The harmony blob of a record: "NZHM" | u32 version 1 | u8 mode of the track | u8 1 = the track was found to sing a harmony |
+    u32 count | count x (u32 the track's place | u32 length | its name | u8 mode) for a modification on several tracks | u8 byHand |
+    u64 epoch | f64 tuningCents | f64 evidence | u32 spans | spans x (f64 where it starts | u8 scale | u8 minor | u8 the next best
+    scale, 255 none | f64 margin). Never empty. With it a song that is opened again is corrected as it was at once, before every
+    event's notes have been compared again. */
+std::vector<uint8_t> writeTrackHarmony (const TrackMix&, bool singsHarmony, const std::vector<NamedTrackMix>& tracks, const SongKeys&);
+/** Reads it into 'mix' and into those of 'tracks' (as readTrackMix gave them; a track that is not among them is added). An empty
+    input is a record of a build before 1.3: everything a double (true). False on any problem: the modes stay as they are, no keys. */
+bool readTrackHarmony (const uint8_t* data, size_t size, TrackMix& mix, bool& singsHarmony, std::vector<NamedTrackMix>& tracks,
+                       SongKeys& keys);
+
 struct ModificationState
 {
     Role role = Role::automatic;
@@ -150,12 +178,13 @@ struct ModificationState
     std::vector<uint8_t> refsBlob;      // the take references bundle; empty = none
     std::vector<uint8_t> scaleBlob;     // (P2) the track's key / scale (writeNoteGridScale); empty = none
     std::vector<uint8_t> mixBlob;       // the track's own share of the correction (writeTrackMix); empty = all of it
+    std::vector<uint8_t> harmonyBlob;   // what the track is taken for, and the song's keys (writeTrackHarmony); empty = before 1.3
 
     bool operator== (const ModificationState& o) const noexcept
     {
         return role == o.role && params == o.params && referenceSourceId == o.referenceSourceId && analysisBlob == o.analysisBlob
             && roleEpoch == o.roleEpoch && documentId == o.documentId && editsBlob == o.editsBlob && refsBlob == o.refsBlob
-            && scaleBlob == o.scaleBlob && mixBlob == o.mixBlob;
+            && scaleBlob == o.scaleBlob && mixBlob == o.mixBlob && harmonyBlob == o.harmonyBlob;
     }
 };
 
@@ -168,6 +197,8 @@ struct ArchiveEntry
 constexpr uint32_t kArchiveVersion = 1;
 constexpr size_t kMaxIdBytes = 64 * 1024;
 constexpr size_t kMaxTrackName = 256;       // bytes of a name in the mix blob
+constexpr size_t kMaxHarmonyBytes = 256 * 1024;     // of a harmony blob
+constexpr uint32_t kMaxKeySpans = 1000;     // in it
 constexpr size_t kMaxBlobBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxEntries = 1u << 20;
 

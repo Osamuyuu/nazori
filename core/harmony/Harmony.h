@@ -73,6 +73,8 @@ struct Harmony
     int mainSteps = 0;
     double mainShare = 0.0;
     double onTopCents = 0.0;            // the transposition and the fine tuning, which come on top (set by the engine)
+    /** Another key map (or prior) could lead to another correction. False: a double through and through, whatever the song's keys. */
+    bool dependsOnKeys = false;
 
     bool any() const noexcept { return harmonySeconds > 0.0; }
 };
