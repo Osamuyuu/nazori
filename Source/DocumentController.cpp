@@ -707,6 +707,34 @@ struct NazoriDocumentController::RoleTable
     const juce::ARARegionSequence* reference = nullptr;
     bool anyExplicit = false;
     std::shared_ptr<const SongKeys> keys;               // the song's keys (null: not known)
+    uint64_t keysFrom = 0;                              // the takes they were found from last (lookForKeys)
+    uint64_t keysId = 0;                                // the keys and the harmony tracks: what the corrections of harmony voices count
+    uint64_t serial = newSerial();                      // every decision (scheduleWork) and every change of the keys gives a new one
+    static uint64_t newSerial() noexcept
+    {
+        static std::atomic<uint64_t> last { 0 };
+        return last.fetch_add (1) + 1;
+    }
+
+    void setKeys (std::shared_ptr<const SongKeys> k, uint64_t from, const std::set<const juce::ARARegionSequence*>& harmonies)
+    {
+        keys = std::move (k);
+        keysFrom = from;
+        Hash64 h;
+        h.add (std::string ("keys"));
+        if (keys != nullptr)
+        {
+            h.add (keys->map.tuningCents).add (keys->map.evidence);
+            for (const auto& s : keys->map.spans)
+                h.add (s.t0).add ((int64_t) (s.scale + (s.minor ? 100 : 0))).add ((int64_t) s.other).add (s.margin);
+        }
+        for (auto& s : seqs)
+        {
+            s.harmony = harmonies.count (s.seq) != 0;
+            h.add ((int64_t) (s.harmony ? 1 : 0));
+        }
+        keysId = h.get();
+    }
 
     Role roleOf (const juce::ARARegionSequence* s) const noexcept
     {
@@ -819,6 +847,7 @@ struct NazoriDocumentController::CorrectSpec
     struct Hashes { uint64_t hash = 0, baseHash = 0, followKey = 0; };
     uint64_t keyedId = 0;
     Hashes withKeys;
+    uint64_t plainHash = 0;                // ... and 'hash' as long as nothing is known of these takes
     /** The render that plays while only edits differ from its inputs (the reference was edited, and the target follows): what
         is the same in both plans stays, the rest is rendered (Job::published); and that render's copies at the playback rates.
         null: the whole take. */
@@ -990,6 +1019,7 @@ static std::string trackName (const juce::ARARegionSequence& s)
 void NazoriDocumentController::willBeginEditing (juce::ARADocument*)
 {
     editGate.beginEdit();      // renders already copying leave first; new ones see the gate closed
+    takeKeysOfBounce();        // (its tracks may go in this edit)
     ++editCycle;
     paramsAdoptedThisCycle = false;
     // the resolved roles point at graph objects the host may now delete: nobody reads them until didEndEditing
@@ -2403,6 +2433,7 @@ bool NazoriDocumentController::stepHistory (bool undoing)
     }
     if (step.keysAfter != nullptr)
     {
+        takeKeysOfBounce();
         const auto& was = undoing ? step.keysBefore : step.keysAfter;
         auto keys = std::make_shared<SongKeys> (was != nullptr ? *was : SongKeys());
         keys->epoch = (songKeys != nullptr ? songKeys->epoch : 0) + 1;
@@ -3094,6 +3125,7 @@ void NazoriDocumentController::takeSongKeys (std::shared_ptr<const SongKeys> key
 
 void NazoriDocumentController::setSongKeys (const std::vector<harmony::KeySpan>& wanted, const juce::String& label)
 {
+    takeKeysOfBounce();
     constexpr double inf = std::numeric_limits<double>::infinity();
     auto keys = std::make_shared<SongKeys> (songKeys != nullptr ? *songKeys : SongKeys());
     keys->map.spans.clear();
@@ -3135,6 +3167,7 @@ void NazoriDocumentController::setSongKeys (const std::vector<harmony::KeySpan>&
 
 void NazoriDocumentController::findSongKeys()
 {
+    takeKeysOfBounce();
     if (songKeys == nullptr || ! songKeys->byHand)
         return;
     auto keys = std::make_shared<SongKeys> (*songKeys);
@@ -3150,10 +3183,8 @@ void NazoriDocumentController::findSongKeys()
     scheduleWork();
 }
 
-void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
+std::optional<NazoriDocumentController::KeysFound> NazoriDocumentController::lookForKeys (const RoleTable& t)
 {
-    if (busy)
-        return;
     struct Placed
     {
         double start = 0.0;
@@ -3162,7 +3193,8 @@ void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
         bool operator< (const Placed& o) const noexcept { return start != o.start ? start < o.start : key < o.key; }
     };
     std::vector<Placed> lead, voices;
-    std::set<const juce::ARARegionSequence*> harmonies;
+    KeysFound found { t.keys, t.keysFrom, {} };
+    bool other = false;
     for (const auto& s : t.seqs)
     {
         if (s.resolved != Role::target)
@@ -3188,17 +3220,13 @@ void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
             }
         }
         // one that sings a harmony wherever it is known; it stays one until it is a double for the most part
-        const bool was = harmonyTracks.count (s.seq) != 0;
-        if (was ? harmony >= 2.0 && harmony >= twice : harmony >= 4.0 && harmony >= 3.0 * twice)
-            harmonies.insert (s.seq);
-    }
-    if (harmonies != harmonyTracks)
-    {
-        harmonyTracks = std::move (harmonies);
-        requestRebuild();
+        const bool is = s.harmony ? harmony >= 2.0 && harmony >= twice : harmony >= 4.0 && harmony >= 3.0 * twice;
+        if (is)
+            found.tracks.insert (s.seq);
+        other = other || is != s.harmony;
     }
     if (lead.empty() && voices.empty())
-        return;
+        return other ? std::make_optional (std::move (found)) : std::nullopt;
     Hash64 from;
     for (auto* list : { &lead, &voices })
     {
@@ -3209,9 +3237,9 @@ void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
         for (const auto& p : *list)
             from.add ((int64_t) std::llround (p.start * 1000.0)).add (p.key);
     }
-    if (from.get() == keysFrom)
-        return;
-    keysFrom = from.get();
+    if (from.get() == t.keysFrom)
+        return other ? std::make_optional (std::move (found)) : std::nullopt;
+    found.from = from.get();
     std::vector<std::vector<harmony::KeyNote>> takes;
     for (const auto* list : { &lead, &voices })
         for (const auto& p : *list)
@@ -3228,7 +3256,7 @@ void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
     map = map.rounded();
     if (map.evidence < kLeastMusic)
         map = harmony::KeyMap();
-    auto keys = std::make_shared<SongKeys> (songKeys != nullptr ? *songKeys : SongKeys());
+    auto keys = std::make_shared<SongKeys> (t.keys != nullptr ? *t.keys : SongKeys());
     if (keys->byHand)                           // (the tuning is always found)
     {
         if (! map.empty() && std::fabs (keys->map.tuningCents - map.tuningCents) > 4.0)
@@ -3236,8 +3264,55 @@ void NazoriDocumentController::settleKeys (const RoleTable& t, bool busy)
     }
     else if (! harmony::sameKeys (keys->map, map))
         keys->map = std::move (map);
-    if (songKeys == nullptr ? ! keys->map.empty() : *keys != *songKeys)
-        takeSongKeys (std::move (keys));
+    if (t.keys == nullptr ? ! keys->map.empty() : *keys != *t.keys)
+        found.keys = std::move (keys);
+    return found;
+}
+
+void NazoriDocumentController::takeKeysFound (KeysFound f)
+{
+    keysFrom = f.from;
+    if (f.tracks != harmonyTracks)
+    {
+        harmonyTracks = std::move (f.tracks);
+        requestRebuild();
+    }
+    if (f.keys != songKeys)
+        takeSongKeys (std::move (f.keys));
+}
+
+bool NazoriDocumentController::replaceKeys (const std::shared_ptr<const RoleTable>& t, const KeysFound& f, bool byBounce)
+{
+    auto with = std::make_shared<RoleTable> (*t);
+    with->setKeys (f.keys, f.from, f.tracks);
+    with->serial = RoleTable::newSerial();
+    const std::lock_guard<std::mutex> l (rolesMutex);
+    if (roles != t)
+        return false;
+    if (byBounce)
+        keysOfBounce = KeysOfBounce { keysOfBounce.has_value() ? keysOfBounce->before : t->keys, f };
+    roles = std::move (with);
+    return true;
+}
+
+void NazoriDocumentController::takeKeysOfBounce()
+{
+    std::optional<KeysOfBounce> k;
+    {
+        const std::lock_guard<std::mutex> l (rolesMutex);
+        k.swap (keysOfBounce);
+    }
+    if (k.has_value() && k->before == songKeys)         // (else they were set by hand since: they are looked for again)
+        takeKeysFound (std::move (k->found));
+}
+
+void NazoriDocumentController::settleKeys (const std::shared_ptr<const RoleTable>& t, bool busy)
+{
+    if (busy)
+        return;
+    if (auto found = lookForKeys (*t))
+        if (replaceKeys (t, *found, false))             // (not when a bounce was quicker: what it found is taken first)
+            takeKeysFound (std::move (*found));
 }
 
 uint64_t NazoriDocumentController::maxScaleEpoch() const
@@ -3782,6 +3857,7 @@ void NazoriDocumentController::addHarmony (const NazoriPlaybackRegion& r, const 
     CorrectSpec::Hashes plain;
     finish (h, plain);
     spec.withKeys = plain;
+    spec.plainHash = plain.hash;
     if (spec.harmony.mode != harmony::Mode::off)
     {
         spec.keyedId = Hash64().add (spec.targetKey).add (spec.referenceKey).add ((int64_t) spec.harmony.mode).get();
@@ -5510,6 +5586,7 @@ void NazoriDocumentController::scheduleWorkImpl()
         return;
     }
     doc->rebuildRequested.store (false);
+    takeKeysOfBounce();
 
     // the note editor: the track of the event it shows (its events get the 자동 compare render in compare mode 1; in
     // the track view (F8) they all keep their layers, and its targets without a reference are analysed)
@@ -5520,17 +5597,26 @@ void NazoriDocumentController::scheduleWorkImpl()
             editorTrack = r->getRegionSequence();
     editorTrackSeq.store (trackViewOn.load() ? editorTrack : nullptr);
 
-    auto table = resolveRoles();
-    propagateMixes (*table);            // a track's mix reaches its new events; the table then knows it
-    for (auto& s : table->seqs)
-        s.harmony = harmonyTracks.count (s.seq) != 0;
-    table->keys = songKeys;
-    applyRoleTable (*table);
-    propagateScales (*table);           // (P2 F5) ... and so does its key / scale
-    rememberTracks (*table);
+    const auto decided = resolveRoles();
+    propagateMixes (*decided);          // a track's mix reaches its new events; the table then knows it
+    decided->setKeys (songKeys, keysFrom, harmonyTracks);
+    applyRoleTable (*decided);
+    propagateScales (*decided);         // (P2 F5) ... and so does its key / scale
+    rememberTracks (*decided);
+    std::shared_ptr<const RoleTable> table = decided;
+    for (;;)
     {
-        const std::lock_guard<std::mutex> l (rolesMutex);
-        roles = table;
+        {
+            const std::lock_guard<std::mutex> l (rolesMutex);
+            if (! keysOfBounce.has_value())
+            {
+                roles = table;
+                break;
+            }
+        }
+        takeKeysOfBounce();             // (a bounce has found the song's keys in this moment)
+        decided->setKeys (songKeys, keysFrom, harmonyTracks);
+        applyRoleTable (*decided);
     }
     lastReference = table->reference;
 
@@ -5561,6 +5647,7 @@ void NazoriDocumentController::scheduleWorkImpl()
         const auto sourceStatus = (SourceShared::ReadStatus) ss.readStatus.load();
 
         const std::lock_guard<std::mutex> l (sh.jobMutex);
+        table = currentRoles();          // (as decided above, with the song's keys a bounce may have found since)
         std::vector<uint64_t> keep;      // copy tickets still wanted
         auto pendingCopy = [&sh] (uint64_t key)
         {
@@ -5861,6 +5948,7 @@ void NazoriDocumentController::scheduleWorkImpl()
                     tk->reset();
                 }
         }
+        sh.wantedKeys.store (table->keysId);
         // copy jobs for keys nobody wants any more stop; finished ones are forgotten
         for (auto& t : sh.copyTickets)
             if (std::find (keep.begin(), keep.end(), t->key) == keep.end())
@@ -5890,7 +5978,7 @@ void NazoriDocumentController::scheduleWorkImpl()
         if (modification->followsEdits.exchange (follows) != follows)
             modification->archiveChanged.store (true);
     }
-    settleKeys (*table, busy);
+    settleKeys (table, busy);
 }
 
 //==============================================================================
@@ -5923,13 +6011,14 @@ void NazoriDocumentController::addBounceRead (const std::shared_ptr<SourceShared
     out.push_back (std::move (w));
 }
 
-/** A bounce: an event's inputs are wanted anew when its edges are treated in another way than they were decided for. As
+/** A bounce: an event's inputs are wanted anew when its edges are treated in another way than they were decided for, or when
+    another event with the same takes (a copied chorus) has shown meanwhile that their correction counts the song's keys. As
     scheduleWork would do, which the message thread may not get to during a bounce; nothing where it has just decided
     ('was': the hash wanted before the spec was built). */
 void NazoriDocumentController::adoptHold (const CorrectSpec& cs, RegionShared& sh, uint64_t was)
 {
     const int hold = (cs.holdHead ? 1 : 0) + (cs.holdTail ? 2 : 0);
-    if (hold == sh.wantedHold.load())
+    if (hold == sh.wantedHold.load() && ! (was == cs.plainHash && was != cs.hash))
         return;
     const std::lock_guard<std::mutex> l (sh.jobMutex);
     if (sh.wantedCorrected.load() != was)
@@ -5942,7 +6031,7 @@ void NazoriDocumentController::adoptHold (const CorrectSpec& cs, RegionShared& s
 /** Lists the correction an event has none of yet for the inputs wanted now, or the audio to be read for it first. False:
     none can be made (no reference under it, audio that cannot be read, tried too often): the original plays. */
 bool NazoriDocumentController::listCorrection (NazoriPlaybackRegion& r, const RoleTable& table, double R,
-                                               std::vector<std::shared_ptr<BounceWork>>& out)
+                                               std::vector<std::shared_ptr<BounceWork>>& out, bool ofAnother)
 {
     for (const auto& w : out)
         if (w->kind == BounceWork::Kind::correct && w->correct->region == r.shared)
@@ -5973,9 +6062,115 @@ bool NazoriDocumentController::listCorrection (NazoriPlaybackRegion& r, const Ro
     }
     if (built != Built::waitingAudio || cs->givenUp)
         return false;
+    if (ofAnother)                      // (a track the host gives no access to is not waited for by the others)
+        for (const auto& m : cs->missing)
+            if (! m.source->hasReader.load())
+                return false;
     for (const auto& m : cs->missing)
         addBounceRead (m.source, m.a, m.b, out);
     return true;                        // the correction follows once the audio is read
+}
+
+/** The song's keys may be found by a bounce (settleSong) while the message thread does not get to scheduleWork: what an event
+    wants is decided here again by them, as it does. False: it is being decided elsewhere just now, the next round looks again. */
+bool NazoriDocumentController::followKeys (NazoriPlaybackRegion& r, const RoleTable& table)
+{
+    auto& sh = *r.shared;
+    if (sh.wantedKeys.load() == table.keysId)
+        return true;
+    const auto* track = table.find (r.getRegionSequence());
+    if (track == nullptr || track->resolved != Role::target || track->mix.harmony == harmony::Mode::off)
+        return true;                    // (nothing of it depends on them)
+    bool covered = false;
+    if (table.reference != nullptr)
+        for (auto* x : table.reference->getPlaybackRegions<NazoriPlaybackRegion>())
+            covered = covered || (isActive (*x) && x->getTimeRange().intersects (r.getTimeRange()));
+    const uint64_t was = sh.wantedCorrected.load();
+    CorrectSpec cs;
+    const auto built = buildCorrectSpec (r, table, cs, false);
+    // (as applyRoleTable decides it)
+    const bool wants = covered || cs.keepLayers || ! cs.edits.empty() || track->correctedAlone();
+    const bool some = wants && built != Built::noReference;
+    const std::lock_guard<std::mutex> l (sh.jobMutex);
+    if (sh.wantedCorrected.load() != was || currentRoles().get() != &table)
+        return false;
+    sh.correctionWanted.store (wants);
+    if ((some ? cs.hash : 0) != was)
+        sh.enrichedHash.store (0);
+    sh.wantedCorrected.store (some ? cs.hash : 0);
+    sh.wantedHold.store (some ? (cs.holdHead ? 1 : 0) + (cs.holdTail ? 2 : 0) : 0);
+    sh.wantedPlacement.store (some ? cs.placementKey : 0);
+    sh.wantedTargetKey.store (some ? cs.targetKey : 0);
+    sh.wantedReferenceKey.store (some ? cs.referenceKey : 0);
+    sh.wantedKeys.store (table.keysId);
+    return true;
+}
+
+/** The correction of a harmony voice goes by the song's keys, and these by the notes of every take of the song. A bounce may start
+    before they are known, right after a song was opened: it then has every event's first correction made, finds the keys as the
+    message thread does (settleKeys) and goes on by them, so it gives what a later one gives. False: the work for that is listed,
+    or the keys are others from here on; this event's turn comes in the next round. */
+bool NazoriDocumentController::settleSong (NazoriPlaybackRegion& r, const std::shared_ptr<const RoleTable>& table, double R,
+                                           std::vector<std::shared_ptr<BounceWork>>& out)
+{
+    auto& sh = *r.shared;
+    const auto* track = table->find (r.getRegionSequence());
+    if (track == nullptr || track->resolved != Role::target || track->mix.harmony == harmony::Mode::off || activeEngine().isStub)
+        return true;
+    auto mark = [&]
+    {
+        return Hash64().add (sh.wantedCorrected.load()).add (table->serial).get();
+    };
+    if (sh.songSettled.load() == mark())
+        return true;
+    bool missing = false;
+    auto known = [&] (NazoriPlaybackRegion& x)          // it has the correction it wants, or can have none
+    {
+        if (! followKeys (x, *table) || ! settleEdges (x, *table, R, out)
+            || (! noteOutcome (*x.shared) && listCorrection (x, *table, R, out, &x != &r)))
+            missing = true;
+        else
+            return true;
+        return false;
+    };
+    // does it sing a harmony? Its own first correction tells it, or where the reference rests those of its track
+    bool harmony = track->correctedAlone();
+    if (! harmony)
+        for (auto* x : track->seq->getPlaybackRegions<NazoriPlaybackRegion>())
+            if (isActive (*x) && (x == &r || ! sh.correctionWanted.load()) && known (*x))
+                if (const auto c = x->shared->corrected.get(); c != nullptr && c->hash == x->shared->wantedCorrected.load())
+                    harmony = harmony || (c->harmony != nullptr && c->harmony->dependsOnKeys);
+    if (missing)
+        return false;
+    if (harmony)
+    {
+        // (its own track first: several bounce threads then do not all begin with the same one)
+        const size_t own = (size_t) (track - table->seqs.data()), n = table->seqs.size();
+        for (size_t i = 0; i < n; ++i)
+            if (const auto& s = table->seqs[(own + i) % n]; s.resolved == Role::target)
+                for (auto* x : s.seq->getPlaybackRegions<NazoriPlaybackRegion>())
+                    if (isActive (*x))
+                        known (*x);
+        if (missing)
+            return false;
+        if (const auto found = lookForKeys (*table))
+        {
+            if (replaceKeys (table, *found, true))
+                requestRebuild();
+            return false;
+        }
+    }
+    sh.songSettled.store (mark());
+    return true;
+}
+
+bool NazoriDocumentController::beingMade (const BounceWork& w)
+{
+    if (w.kind != BounceWork::Kind::correct)
+        return false;
+    auto& sh = *w.correct->region;
+    const std::lock_guard<std::mutex> l (sh.jobMutex);
+    return sh.correctTicket != nullptr && sh.correctTicket->key == w.correct->hash && sh.correctTicket->getState() == JobTicket::running;
 }
 
 /** Whether an event beside this one on the same recording is corrected decides how this one's edge is treated
@@ -6022,11 +6217,11 @@ void NazoriDocumentController::collectBounceWorkImpl (NazoriPlaybackRegion& r, d
     const double F = src->getSampleRate();
 
     bool needOriginal = true;
+    const auto table = currentRoles();
+    if (table != nullptr && ! (followKeys (r, *table) && settleEdges (r, *table, R, out) && settleSong (r, table, R, out)))
+        return;
     if (sh.correctionWanted.load())
     {
-        const auto table = currentRoles();
-        if (table != nullptr && ! settleEdges (r, *table, R, out))
-            return;
         const uint64_t wanted = sh.wantedCorrected.load();
         if (wanted != 0 && sh.failedCorrected.load() != wanted)
         {
@@ -6096,6 +6291,13 @@ void NazoriDocumentController::runBounceWork (BounceWork& w) noexcept
             case BounceWork::Kind::correct:
             {
                 auto& sh = *w.correct->region;
+                // (a worker, or a bounce of another track, may have made it since it was listed)
+                if (const auto cur = sh.corrected.get(); cur != nullptr && cur->consolidated && cur->hash == sh.wantedCorrected.load()
+                                                         && (cur->hash == w.correct->hash || cur->hash == w.correct->withKeys.hash))
+                {
+                    sh.bounceTries.store (0);
+                    break;
+                }
                 std::shared_ptr<JobTicket> t;
                 {
                     // the job a worker has not started yet runs here instead (no waiting for a worker)
@@ -6449,18 +6651,23 @@ std::shared_ptr<const CorrectedRender> NazoriDocumentController::getDisplayRende
     auto table = currentRoles();
     if (table == nullptr || table->find (seq) == nullptr)
         return nullptr;
+    // an event that is not corrected any more (no reference under it) plays its recording: nothing of its last correction
+    const auto renderOf = [] (const NazoriPlaybackRegion& r)
+    {
+        return r.shared->wantedCorrected.load() != 0 ? r.shared->corrected.get() : nullptr;
+    };
     // the event selected in the host, if it is on this track (pointers compared only)
     if (preferred != nullptr)
         for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
             if (r == preferred && isActive (*r))
-                if (auto c = r->shared->corrected.get())
+                if (auto c = renderOf (*r))
                     return c;
     std::shared_ptr<const CorrectedRender> best;
     for (auto* r : seq->getPlaybackRegions<NazoriPlaybackRegion>())
     {
         if (! isActive (*r))
             continue;
-        auto c = r->shared->corrected.get();
+        auto c = renderOf (*r);
         if (c != nullptr && c->hash == r->shared->wantedCorrected.load())
             return c;
         if (best == nullptr)
@@ -7414,6 +7621,7 @@ juce::String NazoriDocumentController::testEditCommand (const juce::StringArray&
 bool NazoriDocumentController::storeImpl (juce::ARAOutputStream& output, const juce::ARAStoreObjectsFilter* filter)
 {
     auto* archiving = getDocumentController()->getHostArchivingController();
+    takeKeysOfBounce();
     const auto& mods = filter->getAudioModificationsToStore<NazoriAudioModification>();
     auto table = currentRoles();
     std::string referenceSourceId;

@@ -46,6 +46,7 @@
 //     do render NAME offline|rt|double            every region, written as <ID>_<NAME>.wav
 //     do render-rate NAME offline|rt R            the same at playback rate R (the renderers are prepared again)
 //     do render-range NAME offline|rt FROM TO     song seconds [FROM, TO) for every region
+//     do parallel-bounce NAME                     an offline pass, every event on a thread of its own, while messages are handled
 //     do edit-during-bounce NAME MS               an offline pass on another thread; after MS ms the main thread
 //                                                 begins and ends an edit (prints how long beginning took)
 //     do settle | do pump MS
@@ -1389,6 +1390,54 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             const auto outs = renderPass (doc, s2, mode == "rt", mode == "double", rng, ms, fixed);
             writeAll (outs, a[1], s2.rate);
             say ("INFO render " + a[1] + " " + mode + " rate=" + String (s2.rate, 0) + " ms=" + String (ms, 1));
+        }
+        else if (k == "parallel-bounce")
+        {
+            // as a host does that renders its tracks at the same time: one thread for each event, and the message loop goes on
+            const double tStart = Time::getMillisecondCounterHiRes();
+            std::vector<AudioBuffer<float>> outs (doc.regions.size());
+            std::vector<std::thread> threads;
+            std::atomic<int> left { (int) doc.regions.size() };
+            for (auto& rp : doc.regions)
+            {
+                if (rp->prepared)
+                    rp->inst->releaseResources();
+                rp->inst->setProcessingPrecision (AudioProcessor::singlePrecision);
+                rp->inst->setNonRealtime (true);
+                rp->inst->prepareToPlay (spec.rate, spec.block);
+                rp->prepared = true;
+                rp->precision = AudioProcessor::singlePrecision;
+                rp->preparedRate = spec.rate;
+                rp->playHead.rate = spec.rate;
+            }
+            for (size_t i = 0; i < doc.regions.size(); ++i)
+                threads.emplace_back ([&, i]
+                {
+                    auto& r = *doc.regions[i];
+                    const auto range = renderRange (r, spec);
+                    const int len = (int) (range.end - range.start);
+                    AudioBuffer<float> out (r.numChannels, len), block;
+                    MidiBuffer midi;
+                    for (int pos = 0; pos < len;)
+                    {
+                        const int n = jmin (len - pos, spec.block);
+                        r.playHead.pos = range.start + pos;
+                        block.setSize (r.numChannels, n, false, false, true);
+                        block.clear();
+                        r.inst->processBlock (block, midi);
+                        for (int c = 0; c < r.numChannels; ++c)
+                            out.copyFrom (c, pos, block, c, 0, n);
+                        pos += n;
+                    }
+                    outs[i] = std::move (out);
+                    left.fetch_sub (1);
+                });
+            while (left.load() > 0)
+                MessageManager::getInstance()->runDispatchLoopUntil (5);
+            for (auto& t : threads)
+                t.join();
+            writeAll (outs, a[1], spec.rate);
+            say ("INFO parallel-bounce " + a[1] + " ms=" + String (Time::getMillisecondCounterHiRes() - tStart, 1));
         }
         else if (k == "edit-during-bounce")
         {

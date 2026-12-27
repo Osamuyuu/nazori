@@ -953,7 +953,9 @@ struct RegionShared
     std::atomic<bool> playsOriginal { false };        // its last correction was gated or failed, or left the timing (noteOutcome)
     std::atomic<bool> outcomeKnown { false };         // ... for the inputs wanted now
     std::atomic<int> wantedHold { 0 };                // the edges held in wantedCorrected (1 the start, 2 the end; with it, under jobMutex)
+    std::atomic<uint64_t> wantedKeys { 0 };           // the song's keys all this was decided with (RoleTable::keysId; written last)
     std::atomic<uint64_t> edgesSettled { 0 };         // a bounce knows for this hash whether the events beside it are corrected
+    std::atomic<uint64_t> songSettled { 0 };          // ... and here that the song's keys are the ones its takes have (settleSong)
     // a bounce must end: a correction it made this often in a row without its being the one wanted then is given up on
     // (the original plays, the bounce is marked as incomplete)
     std::atomic<uint64_t> bounceHash { 0 };

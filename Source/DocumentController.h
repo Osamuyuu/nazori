@@ -214,6 +214,8 @@ public:
     struct BounceWork;
     void collectBounceWork (NazoriPlaybackRegion&, double playbackRate, std::vector<std::shared_ptr<BounceWork>>&);
     void runBounceWork (BounceWork&) noexcept;
+    /** A worker makes this correction just now: other work first, it may be there then. */
+    static bool beingMade (const BounceWork&);
     /** Around every render block: tracks bounces (runs of non-real-time blocks) for the "incomplete bounce" warning. */
     void noteRenderBlockStart (bool realtime) noexcept;
     void noteRenderBlockEnd (bool realtime, bool incomplete) noexcept;
@@ -412,8 +414,10 @@ private:
     void collectBounceWorkImpl (NazoriPlaybackRegion&, double, std::vector<std::shared_ptr<BounceWork>>&);
     void addBounceRead (const std::shared_ptr<SourceShared>&, int64_t a, int64_t b, std::vector<std::shared_ptr<BounceWork>>&);
     static void adoptHold (const CorrectSpec&, RegionShared&, uint64_t was);
-    bool listCorrection (NazoriPlaybackRegion&, const RoleTable&, double, std::vector<std::shared_ptr<BounceWork>>&);
+    bool listCorrection (NazoriPlaybackRegion&, const RoleTable&, double, std::vector<std::shared_ptr<BounceWork>>&, bool ofAnother = false);
     bool settleEdges (NazoriPlaybackRegion&, const RoleTable&, double, std::vector<std::shared_ptr<BounceWork>>&);
+    bool followKeys (NazoriPlaybackRegion&, const RoleTable&);
+    bool settleSong (NazoriPlaybackRegion&, const std::shared_ptr<const RoleTable>&, double, std::vector<std::shared_ptr<BounceWork>>&);
     bool storeImpl (juce::ARAOutputStream&, const juce::ARAStoreObjectsFilter*);
     bool restoreImpl (juce::ARAInputStream&, const juce::ARARestoreObjectsFilter*);
     void requestRebuild() noexcept { doc->rebuildRequested.store (true); }
@@ -458,10 +462,24 @@ private:
     uint64_t maxRoleEpoch() const;
     void propagateMixes (RoleTable&);
     uint64_t maxMixEpoch() const;
-    /** Once nothing is being corrected any more: the song's keys from the notes of the takes that play, and which tracks are harmony
-        voices (trackVoices). What depends on them is then made again. */
-    void settleKeys (const RoleTable&, bool busy);
+    /** The song's keys from the notes of the takes that play, the takes themselves, and the tracks that are harmony voices. */
+    struct KeysFound
+    {
+        std::shared_ptr<const SongKeys> keys;
+        uint64_t from = 0;
+        std::set<const juce::ARARegionSequence*> tracks;
+    };
+    /** ... by the corrections the events have now (each has to have the one it wants). Nothing when the table holds the same.
+        Message thread, or a bounce thread inside the edit gate. */
+    static std::optional<KeysFound> lookForKeys (const RoleTable&);
+    /** Once nothing is being corrected any more: looks for them. What depends on them is then made again. */
+    void settleKeys (const std::shared_ptr<const RoleTable>&, bool busy);
+    void takeKeysFound (KeysFound);
     void takeSongKeys (std::shared_ptr<const SongKeys>);
+    /** The bounce threads' table with these keys, as long as it is still this one. */
+    bool replaceKeys (const std::shared_ptr<const RoleTable>&, const KeysFound&, bool byBounce);
+    /** What a bounce found (keysOfBounce) is what the message thread goes by from here on. */
+    void takeKeysOfBounce();
 
     std::shared_ptr<DocShared> doc = std::make_shared<DocShared>();
     EditGate editGate;
@@ -494,6 +512,10 @@ private:
 
     mutable std::mutex rolesMutex;
     std::shared_ptr<const RoleTable> roles;  // the resolved roles (bounce threads read it under rolesMutex)
+    /** The song's keys as a bounce found them, which may be before the message thread gets to it (rolesMutex); 'before': those it
+        started from. The table in 'roles' has them already. */
+    struct KeysOfBounce { std::shared_ptr<const SongKeys> before; KeysFound found; };
+    std::optional<KeysOfBounce> keysOfBounce;
     const juce::ARARegionSequence* lastReference = nullptr;   // message thread: breaks ties between claims
     /** The role chosen for each track while the document is open: a track keeps it when its events go (deleted, replaced, moved
         away), which is where the song stores it. The id names the track in NazoriPlaybackRegion::lastTrack. Message thread. */
@@ -515,8 +537,8 @@ private:
         its modifications store it). The id names the track in the edit history. Message thread. */
     struct TrackMixEntry { uint64_t id = 0; TrackMix mix; };
     std::map<const juce::ARARegionSequence*, TrackMixEntry> trackMixes;
-    /** The song's keys (message thread; the role table brings them to the bounce threads), the takes they were found from last, and
-        the tracks that sing a harmony wherever the reference sings with them. */
+    /** The song's keys (message thread; the role table brings them to the bounce threads, keysOfBounce back), the takes they were
+        found from last, and the tracks that sing a harmony wherever the reference sings with them. */
     std::shared_ptr<const SongKeys> songKeys;
     uint64_t keysFrom = 0;
     std::set<const juce::ARARegionSequence*> harmonyTracks;

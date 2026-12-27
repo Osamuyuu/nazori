@@ -169,9 +169,9 @@ void NazoriPlaybackRenderer::prepareBounce (int64_t blockStart, int numSamples) 
     {
         const double R = sampleRate;
         const int64_t blockEnd = blockStart + numSamples;
-        // read -> correct -> convert, before that the same for the events beside it: a few rounds at most; each round lists
-        // what is still missing
-        for (int round = 0; round < 10; ++round)
+        // read -> correct -> convert, before that the same for the events beside it and, for a harmony voice, for every event of
+        // the song, until its keys are known (settleSong): each round lists what is still missing
+        for (int round = 0; round < 40; ++round)
         {
             std::vector<std::shared_ptr<NazoriDocumentController::BounceWork>> work;
             if (! enterGateForBounce())
@@ -193,8 +193,13 @@ void NazoriPlaybackRenderer::prepareBounce (int64_t blockStart, int numSamples) 
             }
             if (work.empty())
                 return;
-            for (auto& w : work)
-                doc.runBounceWork (*w);         // outside the gate: an edit can begin meanwhile
+            for (const bool last : { false, true })
+                for (auto& w : work)
+                    if (w != nullptr && (last || ! NazoriDocumentController::beingMade (*w)))
+                    {
+                        doc.runBounceWork (*w); // outside the gate: an edit can begin meanwhile
+                        w.reset();
+                    }
         }
     }
     catch (...) {}
