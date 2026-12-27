@@ -106,7 +106,7 @@ of those before it sings, so a line that is doubled four times counts once. Belo
 - **A bounce** may start before the keys are known: right after a song was opened, or after an event was added. Every bounce makes the
   first corrections of all takes, finds the keys from them by the same search, and goes on by those (`settleSong`). It gives the
   same samples whether it starts at once or after everything was settled, one event after the other or all together
-  (`tests/check_shell.py`, H86).
+  (`tests/check_shell.py`, H87).
 
 Stored with every event: the track's mode, whether it was found to sing a harmony, and the keys (the blob `NZHM`, `core/Archive.h`), so
 a song that is opened again is corrected right the first time. A record without the blob is from before 1.3: its tracks are doubles, and the
@@ -158,9 +158,9 @@ to 화음 does it.
 
 ## 7. Tests
 
-`tests/check_shell.py`: H83 (a chorus in a song that changes its key: found, heard on the right pitches, the track's modes, keys by hand,
-stored, bit for bit `NazoriCli --harmony auto --keys ...`), H84 (songs from before 1.3), H85 (edits of the chorus and of the lead, as patches and
-in full), H86 (bounces that start early, copies, a chorus without a reference under it, cut events), H87 (the window). `NazoriUiShot … harmony`: the
+`tests/check_shell.py`: H84 (a chorus in a song that changes its key: found, heard on the right pitches, the track's modes, keys by hand,
+stored, bit for bit `NazoriCli --harmony auto --keys ...`), H85 (songs from before 1.3), H86 (edits of the chorus and of the lead, as patches and
+in full), H87 (bounces that start early, copies, a chorus without a reference under it, cut events), H88 (the window). `NazoriUiShot … harmony`: the
 buttons, menus, key lines and marks in both themes and at every size.
 
 Data: vocadito CC BY 4.0, VocalSet CC BY 4.0, POP909 MIT, the spoken takes from CMU ARCTIC. None of it is in this repository or in the plug-in;

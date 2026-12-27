@@ -1,6 +1,7 @@
 # Nazori — reference-matching pitch and timing correction (VST3 / AU, ARA 2)
 
-기준 트랙을 하나 고르면, 다른 트랙의 박자와 음정과 크기를 거기에 맞춰 주는 플러그인입니다. (English below)
+기준 트랙을 하나 고르면, 다른 트랙의 박자와 음정과 크기를 거기에 맞춰 주는 플러그인입니다. 화음을 부른 코러스는 몇 도 화음인지 계산해서 그 화음
+음에 맞춥니다. (English below)
 
 ![Nazori, 간단히](docs/screenshot_simple.png)
 
@@ -14,6 +15,8 @@
 | **레벨 맞춤** | 구절마다 소리 크기를 기준 트랙에 맞춥니다. | 부른 사람의 세기를 그대로 두고 싶으면 내립니다. |
 | **음 편집** | 음을 하나씩 손으로 고치는 화면을 열고 닫습니다. | 한두 음만 이상하게 들릴 때 씁니다. |
 | 트랙 줄의 **기준 / 보정 대상** | 어느 트랙에 맞출지 고릅니다. | 고르지 않으면 맨 위 트랙이 기준입니다. 다른 트랙이 기준이면 그 트랙의 [기준]을 누릅니다. |
+| 트랙 줄의 **자동 / 더블 / 화음** | 기준과 같은 음을 부른 트랙인지(더블), 다른 음으로 화음을 부른 트랙인지 보여 줍니다. 자동이면 몇 도 화음인지 계산해서 `자동: 3도 위`처럼 나오고, 거기에 맞춥니다. | 표시된 결과가 틀리면 눌러서 [더블]이나 [화음]을 고릅니다. |
+| 위쪽의 **조** | 곡의 조와, 곡 중간에 조가 바뀌는 곳을 찾아 보여 줍니다(`조: C 장조 → 1:02 D 장조`). 화음은 그 자리의 조에 맞춥니다. | 조나 바뀌는 시각이 틀리면 눌러서 고칩니다. |
 | 트랙 줄의 **음정 / 박자 / 레벨** 막대 | 그 트랙에만 덜 맞춥니다. 노브의 값에 이 비율을 곱합니다. | 여러 트랙 가운데 하나만 덜 맞추고 싶을 때 씁니다. |
 | **원본 듣기 (A/B)** | 보정하기 전 소리를 들려줍니다. 한 번 더 누르면 보정한 소리로 돌아옵니다. | 보정이 나은지 비교할 때 누릅니다. |
 | **간단히 / 전체** | 창에 얼마나 보여 줄지 고릅니다. 소리는 바뀌지 않습니다. | 조옮김, 디테일, 최대 이동 같은 설정이 필요하면 [전체]를 누릅니다. |
@@ -55,7 +58,8 @@ and the hint names it with its value. The rest of this page is about the full vi
 
 **Nazori** (なぞり, *tracing*) makes one take follow another: pick a reference track, and every other track that
 carries Nazori is corrected towards its pitch, timing and level, with adjustable strength, for all tracks together and for
-each track on its own. On top of the automatic correction every note can be edited by hand, the reference's own notes too:
+each track on its own. A track that sings a harmony is corrected to the harmony's notes, which Nazori works out from the
+reference and the key the song has at that point. On top of the automatic correction every note can be edited by hand, the reference's own notes too:
 the other tracks then follow the changed reference by themselves. It is an ARA 2 plug-in: in Studio One it is an
 **Event FX**, so it reads both takes directly and needs no real-time capture pass.
 
@@ -79,6 +83,7 @@ the other tracks then follow the changed reference by themselves. It is an ARA 2
    FX rendering never contains uncorrected audio: what is still missing is computed first.
 5. The bars [음정] [박자] [레벨] on a target's row say how much of the correction this track gets (each multiplies the knob).
    A double click on a bar goes back to 100 %. In a narrow window one bar [믹스] stands for all three.
+6. The button above the bars says what the track was taken for, a double or a harmony and which (next section). A click on it chooses.
 
 A take is corrected however well it matches; the 일치도 on its row is only a hint. A take, or a stretch of it, that was sung an
 octave below or above the reference is recognised and corrected in its own octave. Where the reference has no sound, the
@@ -90,6 +95,31 @@ Loaded as an ordinary insert (Alt-drag), Nazori passes the audio through untouch
 Event FX instead:
 
 ![Notice when not bound to ARA](docs/screenshot_notice.png)
+
+## Harmony voices and the key of the song
+
+![A harmony in the note editor](docs/screenshot_harmony.png)
+
+The button on a target's row says what the track is taken for:
+
+| | |
+|---|---|
+| 자동 | Found out note by note, once the timing of the two takes is known. `자동: 3도 위` is a harmony a third above, `자동: 더블` a double, `자동: 일부 3도 위` some of each. The default in a new song. |
+| 더블 | The reference's own notes. |
+| 화음 | All of it is a harmony. For a voice that 자동 does not recognise. |
+
+Each note of a harmony goes to the semitone it was meant to be: near what was sung, in the key the song has at that place, and at an interval that goes on
+from the notes beside it, so that thirds are major or minor as the key has them. Where both sing the same syllables the harmony follows the reference's
+pitch movement as a double does; timing, level, strengths and tolerances work as on a double. What a harmony sings while the reference rests, and an event of
+it without a reference under it, is corrected in pitch alone.
+
+The key comes from the notes of the tracks, and so do the places where the song changes it: `조: C 장조 → 1:02 D 장조` in the header. A click there gives a
+section another key, puts a change at the play position, takes one out, or has them all found again. A `?` behind a key, or above a note in the note editor, says that
+another one is nearly as likely.
+
+It can be wrong. On harmonies made from 26 recordings of solo singing, 94 % of the notes of thirds and 85 % of those of fourths and sixths below went to the
+right note. The key of whole songs (373 pop melodies, sung out of tune on purpose) was right about 99 % of the time, and 96 to 99 % with a change in the middle; in
+pieces of 40 seconds with a change, 67 % from one voice and 81 % with a harmony. All numbers, and how it works: [docs/harmony.md](docs/harmony.md).
 
 ## Controls
 
@@ -141,74 +171,23 @@ at the largest scale at which 900 × 330 fit:
 
 ![Compact layout at 900 x 330](docs/screenshot_compact.png)
 
-## Changes in 1.2.0
+## Changes in 1.3.0
 
 New:
 
-- Two views, switched beside the gear: Simple (간단히, the default) shows the tracks, the curves or the notes, and one row with 박자
-  강도, 연동, 음정 강도, 레벨 맞춤 and [음 편집], large and with a few words on what each does; Full (전체) shows everything, arranged as before.
-  The choice is kept per computer. `전체 (3)` in the Simple view: three settings that only Full shows are changed and have an effect
-  now; the hint bar names them. While the original, or the automatic correction alone, is what one hears, a red mark says so and
-  ends it with a click.
-- Larger letters. At 100 % and in em px, what a text program calls "15 px": names and values had 11.3, in the window and in the
-  note editor; they have 14 in Full, 18 and 20 in Simple, the hint bar has 15, and nothing is under 13.
-- Easier to read, measured on the picture of the window: every text has 4.6 : 1 or more against its background, a switched-off one
-  3.3 : 1 (Sakura's grey had 2.7 : 1, white on a lit button 2.9 : 1). Curves, arcs, needles, the ruler's ticks, the limits of a
-  drag and the edges of events and of protected areas have 3 : 1 or more in both themes. The notes of a very light or very dark
-  track stand out from the background.
-- The hint bar explains whatever name, number, scale or status text the mouse is over. In a window narrower than 1380 px it has
-  two lines, and no hint is cut off.
-- A click on a knob's number types it. Shift, Ctrl or Cmd held down moves knobs and the tracks' bars at a tenth, by drag and by
-  wheel, and the note editor's values at a quarter.
-- In a window too small for the chosen UI scale everything is drawn smaller, down to what fits, and the gear menu names the scale
-  in use. The window does not open larger than the screen.
-- With the note editor open the track list can be widened at every window size, to press [기준] there.
-- The chosen reference belongs to its track: its events can be deleted, replaced, moved or copied and it stays the reference.
-  While that track is empty the targets play their recordings, and the status line says why.
-- The track view of a track with more than 256 events is faster.
-
-Fixed (reproduced on 1.1.1 or shown by a test that fails with its code):
-
-- Ctrl+Z or Ctrl+Y with the mouse button down on a note could end the host: the window kept a note that was gone.
-- The wheel, H or Z during a note's drag moved the view under it, and the release applied another value than the one shown, 300
-  cents more for one notch of the wheel.
-- Track view: when the analysis of another event was done during a drag, the edit went to another note or was lost.
-- An event with edits and no reference under it (or of the reference track itself) played the wrong part of the recording, or
-  silence, after it was moved in a song of another sample rate than the recording's; at equal rates it did so in an export at
-  another rate.
-- The note editor opened just after a deleted reference event was brought back: the target was corrected against silence, and
-  stayed so.
-- Undo did nothing once for each edit of a deleted event. Undoing a note edit, or moving or pasting an event, could change the
-  track's scale.
-- Two edited events of the reference over each other: the earlier one's level stayed where the later one had none of its own.
-- Where the pitch tracker was an octave off, the pitch lines were drawn an octave away from the notes. (The sound was right.)
-- Typed values: `-1,5` was read as -15, and a dash instead of a minus lost the sign.
-- With 연동 on, turning one amount to 0 and back changed the distance between the two.
-- The track list did not scroll to the selected track.
-- The ruler said 0:12.2 at 12.25 s, and 1:60.0 for two minutes.
-- A touchpad, or a wheel without notches, moved knobs too far. A sideways wheel moved the note view in pitch; it moves the time
-  now.
-- A right or middle click turned knobs, moved bars and pressed buttons like a left one.
-- Shift+click after a split began at the wrong note. The hint bar kept the text of the last drag over other notes.
-- The marks above the highest note were cut off in a low window, the timing strips had stripes where the view was zoomed in or the
-  event short, and from 100 events on the event's number was cut to `120/…`.
-- `설치.bat` / `제거.bat`: an apostrophe in the folder's path no longer ends in "permission was not granted" without a prompt. From
-  folders in which Windows cannot start a batch file as administrator (`&` or `^` in the path, `( , ; =` in a path without a
-  blank, `@` in one with a blank) the scripts say so before the prompt, and what to do, instead of "in use". A path that is too
-  long to copy from is refused before the installed version is touched.
+- Harmony voices. A track that sings a third, a sixth or any other interval to the reference is recognised, its row says which (`자동: 3도 위`), and every
+  note is corrected to the harmony's own note. Before, such a track was drawn to the reference's notes.
+- The key of the song and the places where it changes, found from what the tracks sing and shown in the header, the curves and the note editor. It can
+  be set by hand.
+- The note editor's scale, the snap 스케일 and 음정 맞춤 go by the song's key at each note, unless the track has a scale of its own.
 
 What sounds different:
 
-- 레벨 맞춤: a quiet take that follows a louder reference could go over -1 dBFS (sample peaks of the corrected sound); it does not any
-  more. Such places are softer by as much as they were over, usually less than 1 dB in the takes measured, up to about 3 dB in
-  takes transposed down.
-- The moved, the overlapping and the brought back events named above sound as they should.
-- Everything else is 1.1.1 bit for bit: 456 renders of 15 scripted songs (five pairs of sample rates, knobs, the tracks' shares, a
-  key, note edits, undo, stored and opened again), the songs stored by 1.1.1 opened by both, and 276 renders of 23 sung pairs at
-  their recorded levels.
+- The targets of a new song are on 자동, so a harmony is corrected as one. Doubles and speech are 1.2.0 bit for bit.
+- A song saved by an earlier version opens with every track on 더블 and sounds as it did; its harmony tracks need one click on that button. A song saved
+  by 1.3 opens in 1.2 with every track corrected as a double.
 
-Sessions saved with earlier versions open as they are: compared on songs stored by 1.1.1, and the reader of the stored data is
-unchanged.
+What 1.2.0 changed: [docs/changes.md](docs/changes.md).
 
 ## Install
 
@@ -262,10 +241,11 @@ Steinberg's validator (`NAZORI_VALIDATOR=...`; build the test host into `build_a
 
 The engine is a port of a Python reference that is not part of this repository; on Windows x64 both agree bit for bit in every decision
 (notes, paths, pitch marks) and to 1e-7 in the audio (`docs/port*.md`, `docs/engine.md`). What 1.1.0 added (the level match, octaves
-stretch by stretch, the reference's own edits, places without reference sound) is in the C++ alone (`docs/engine.md` 17).
+stretch by stretch, the reference's own edits, places without reference sound) and 1.3.0's harmony voices are in the C++ alone
+(`docs/engine.md` 17, `docs/harmony.md`).
 
-How it works inside: `docs/engine.md` (the engine), `docs/edit.md` (the note edits), `docs/shell.md` (the plug-in around them),
-`docs/shell_edits.md` (the note editor in the plug-in).
+How it works inside: `docs/engine.md` (the engine), `docs/harmony.md` (harmony voices and the keys of a song), `docs/edit.md` (the note edits),
+`docs/shell.md` (the plug-in around them), `docs/shell_edits.md` (the note editor in the plug-in).
 
 ## License
 

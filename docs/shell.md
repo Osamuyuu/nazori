@@ -108,6 +108,11 @@ document the plug-in was written from; it is not part of this repository.)
   (`TrackMix::applyTo`). A change is a step of the edit history; one drag of a bar is one step. A modification that is on several
   tracks (a shared copy) stores the mix of each of them by the track's name and place; a track of nothing but such copies takes
   its own back from there.
+- **Doubles, harmonies and the song's keys** (`docs/harmony.md` 5): `TrackMix::harmony` is the button 자동 / 더블 / 화음 of the row, stored in a blob of
+  its own ("NZHM") with the song's keys. A record without it is from before 1.3 and its track a double. The keys belong to the document
+  (`SongKeys`, `settleKeys`, `setSongKeys`); a job carries those of its own stretch of the song. They are part of a take's hash only where its
+  correction can depend on them (`CorrectSpec::withKeys`, `plainHash`): a song of doubles does not see them. A bounce that starts before they are known finds them
+  itself (`lookForKeys`, `settleSong`).
 - **Host communication**: a 30 Hz message-thread timer sends `notifyContentChanged` for regions with new renders
   (samples affected; also when head/tail change), for modifications whose stored state the plug-in changed (role
   edits, inherited roles, parameters, pasted states that now differ), and the merged analysis progress of each source

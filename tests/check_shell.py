@@ -166,6 +166,13 @@ What it runs (every check prints PASS / FAIL; exit code 0 = all passed):
         H79 the track view of 300 events: no view is made again while nothing changes
         H80 undo passes over the steps of deleted events; they can be undone when the events are back
         H81 the Simple view: what is saved, what is counted, and nothing of the session changes
+        H82 a host that keeps the panel's size whatever the plug-in asks for
+        H83 the window says so when the chosen reference track has no event left
+      1.3.0, harmony voices and the keys of the song:
+        H84 a chorus in a song that changes its key: found, corrected to the harmony's notes, the track's modes, keys by hand, stored
+        H85 a song stored before 1.3 keeps its sound          H86 notes of the chorus and of its lead edited by hand
+        H87 bounces that start before the keys are known; copied events, one without a reference, cut events
+        H88 the plug-in's window with a chorus: buttons, menus, texts
   U   NazoriUiShot (PNGs for both themes and every scale, layout, interactions, the Simple view and the switch, the height and the contrast of
       every text measured in the pictures, the note editor in use, the corrected
       take, the memory limit, refused audio, events too long to be corrected)
@@ -5197,9 +5204,9 @@ def harmony_events(d: Path, at=1.0, cut=None):
 
 
 def check_host_harmony(build: Path, work: Path):
-    print("H83 NazoriAraHost: a chorus a third above the lead, in a song that changes its key: found, corrected to the notes of the harmony; the track's choice; "
+    print("H84 NazoriAraHost: a chorus a third above the lead, in a song that changes its key: found, corrected to the notes of the harmony; the track's choice; "
           "keys set by hand and found again; stored with the song", flush=True)
-    d = work / "h83"
+    d = work / "h84"
     d.mkdir(exist_ok=True)
     lead, chorus = write_harmony_song(d, seed=7, half=40)
     turn = 1.0 + 0.6 * (len(lead) // 2)
@@ -5214,41 +5221,41 @@ def check_host_harmony(build: Path, work: Path):
     code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_DUMP_JOBS=str(jobs)))
     (d / "log.txt").write_text(text, encoding="utf-8")
     har, keys, cur = cmd_replies(text, "harmony"), cmd_replies(text, "keys"), cmd_replies(text, "curves")
-    if not check("H83 host ran the script", code == 0 and r.get("ok") == "1" and len(har) == 5 and len(keys) == 6 and len(cur) == 4, f"exit {code}: {len(har)} {len(keys)} {len(cur)}: {text[-300:] if code else ''}"):
+    if not check("H84 host ran the script", code == 0 and r.get("ok") == "1" and len(har) == 5 and len(keys) == 6 and len(cur) == 4, f"exit {code}: {len(har)} {len(keys)} {len(cur)}: {text[-300:] if code else ''}"):
         return
     found = keys_of(keys[0])
-    check("H83 the song's two keys and where it changes", [k for _, k in found] == [0, 2] and found[0][0] is None and abs(found[1][0] - turn) < 0.75 and keys[0].get("by_hand") == "0", f"{found}, the change is at {turn}")
+    check("H84 the song's two keys and where it changes", [k for _, k in found] == [0, 2] and found[0][0] is None and abs(found[1][0] - turn) < 0.75 and keys[0].get("by_hand") == "0", f"{found}, the change is at {turn}")
     sung = 0.5 * len(chorus)
-    check("H83 the chorus is a harmony two steps of the scale above the lead, the double is none", har[0].get("mode") == "auto" and har[0].get("steps") == "2" and float(har[0]["harmony_s"]) > 0.9 * sung
+    check("H84 the chorus is a harmony two steps of the scale above the lead, the double is none", har[0].get("mode") == "auto" and har[0].get("steps") == "2" and float(har[0]["harmony_s"]) > 0.9 * sung
           and float(har[0]["share"]) >= 0.9 and float(har[1]["harmony_s"]) == 0.0 and float(har[1]["double_s"]) > 0.9 * sung, f"{har[0]}, {har[1]}")
     x, y = event_audio(out, rc, "a"), event_audio(out, rd, "a")
     wrong, off = sung_right(x, chorus), sung_right(y, lead)
     before = sung_right(sf.read(str(d / "C1.wav"), dtype="float32", always_2d=True)[0], chorus)
-    check("H83 heard: every note of the chorus on the harmony's pitch in both keys (12 cents), the double on the lead's", len(wrong) <= 1 and not off and len(before) > len(chorus) // 3,
+    check("H84 heard: every note of the chorus on the harmony's pitch in both keys (12 cents), the double on the lead's", len(wrong) <= 1 and not off and len(before) > len(chorus) // 3,
           f"chorus off: {wrong} (as it was sung: {len(before)} of {len(chorus)}), double off: {off}")
     for k, (name, region, pas) in enumerate((("chorus", rc, "a"), ("double", rd, "a"), ("chorus as a double", rc, "off"), ("chorus in the keys set by hand", rc, "byhand"))):
         own, _ = job_output(build, jobs, cur[k].get("job", ""), region, 1)
-        check(f"H83 the {name}: bit for bit NazoriCli's correction with the harmony and the keys of the plug-in's job", own is not None and differing(read_out(out, region.id, pas), own) == "identical",
+        check(f"H84 the {name}: bit for bit NazoriCli's correction with the harmony and the keys of the plug-in's job", own is not None and differing(read_out(out, region.id, pas), own) == "identical",
               differing(read_out(out, region.id, pas), own) if own is not None else f"no output of job {cur[k].get('job')}")
     same = lambda a, b, ids=("C1", "D1", "L1"): [differing(read_out(out, i, a), read_out(out, i, b)) for i in ids] == ["identical"] * len(ids)
-    check("H83 playback is the bounce", same("a", "art"))
+    check("H84 playback is the bounce", same("a", "art"))
     unison = sung_right(event_audio(out, rc, "off"), lead)
-    check("H83 the track set to 더블: every note on the lead's own; only this track changes", len(unison) <= 1 and same("a", "off", ("D1", "L1")), f"off: {unison}")
-    check("H83 ... undone, redone", same("a", "back") and same("off", "again") and not same("a", "off", ("C1",)))
-    check("H83 keys set by hand: one key for the whole song, another sound of the chorus only", keys_of(keys[1])[0][1] == 3 and len(keys_of(keys[1])) == 1 and keys[1].get("by_hand") == "1"
+    check("H84 the track set to 더블: every note on the lead's own; only this track changes", len(unison) <= 1 and same("a", "off", ("D1", "L1")), f"off: {unison}")
+    check("H84 ... undone, redone", same("a", "back") and same("off", "again") and not same("a", "off", ("C1",)))
+    check("H84 keys set by hand: one key for the whole song, another sound of the chorus only", keys_of(keys[1])[0][1] == 3 and len(keys_of(keys[1])) == 1 and keys[1].get("by_hand") == "1"
           and not same("a", "byhand", ("C1",)) and same("a", "byhand", ("D1", "L1")), f"{keys[1]}")
     st = {k: parse_kv(v) for k, v in parse_lines(text, "STORE").items()}
-    check("H83 ... stored with the song: the same keys, sound and archive after it was opened again", keys_of(keys[2]) == keys_of(keys[1]) and keys[2].get("by_hand") == "1" and same("byhand", "kept")
+    check("H84 ... stored with the song: the same keys, sound and archive after it was opened again", keys_of(keys[2]) == keys_of(keys[1]) and keys[2].get("by_hand") == "1" and same("byhand", "kept")
           and st["s2"].get("hash") and st["s2"].get("hash") == st["s3"].get("hash"), f"{keys[2]}, {st['s2'].get('hash')} / {st['s3'].get('hash')}")
-    check("H83 ... found again: the first keys and the first sound", keys_of(keys[4]) == found and keys[4].get("by_hand") == "0" and same("a", "found"), f"{keys[4]}")
+    check("H84 ... found again: the first keys and the first sound", keys_of(keys[4]) == found and keys[4].get("by_hand") == "0" and same("a", "found"), f"{keys[4]}")
     s, told = parse_state(parse_lines(text, "STATE").get("after", "")), dict(q.split("=") for q in parse_lines(text, "NOTIFIED").get("n1", "").split(",") if "=" in q)
-    check("H83 opened again: the same keys, harmony and sound without a recording read again; the host is told of no change", keys_of(keys[5]) == found and [h.get("steps") for h in har[-2:]] == ["2", "0"]
+    check("H84 opened again: the same keys, harmony and sound without a recording read again; the host is told of no change", keys_of(keys[5]) == found and [h.get("steps") for h in har[-2:]] == ["2", "0"]
           and same("a", "last") and s.get("analyses_full") == "0" and told.get("modification_data") == "0", f"{keys_of(keys[5])}, {har[-2]}, analyses {s.get('analyses_full')}, {told}")
 
 
 def check_host_harmony_before(build: Path, work: Path):
-    print("H84 NazoriAraHost: a song stored before there was a harmony keeps its sound, every track of it a double; a track that is new in it finds its harmony", flush=True)
-    d = work / "h84"
+    print("H85 NazoriAraHost: a song stored before there was a harmony keeps its sound, every track of it a double; a track that is new in it finds its harmony", flush=True)
+    d = work / "h85"
     d.mkdir(exist_ok=True)
     lead, chorus = write_harmony_song(d, seed=6, keys=(-3,), half=20)
     sixth = [scale_note(-3, next(s for s in range(8) if scale_note(-3, s) == n) - 5) for n in lead]
@@ -5265,23 +5272,23 @@ def check_host_harmony_before(build: Path, work: Path):
     code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
     (d / "log.txt").write_text(text, encoding="utf-8")
     har = cmd_replies(text, "harmony")
-    if not check("H84 host ran the script", code == 0 and r.get("ok") == "1" and len(har) == 9, f"exit {code}: {len(har)}: {text[-300:] if code else ''}"):
+    if not check("H85 host ran the script", code == 0 and r.get("ok") == "1" and len(har) == 9, f"exit {code}: {len(har)}: {text[-300:] if code else ''}"):
         return
     same = lambda a, b: [differing(read_out(out, i, a), read_out(out, i, b)) for i in ("C1", "D1", "L1")] == ["identical"] * 3
-    check("H84 every track of the stored song is a double, as it was, also when it is stored and opened again", [h.get("mode") for h in har[:4]] == ["off"] * 4 and same("old", "kept"), f"{har[:4]}")
-    check("H84 ... the chorus on the lead's notes, as before", len(sung_right(event_audio(out, rc, "old"), lead)) <= 1, f"{sung_right(event_audio(out, rc, 'old'), lead)}")
+    check("H85 every track of the stored song is a double, as it was, also when it is stored and opened again", [h.get("mode") for h in har[:4]] == ["off"] * 4 and same("old", "kept"), f"{har[:4]}")
+    check("H85 ... the chorus on the lead's notes, as before", len(sung_right(event_audio(out, rc, "old"), lead)) <= 1, f"{sung_right(event_audio(out, rc, 'old'), lead)}")
     wrong = sung_right(event_audio(out, rc, "auto"), chorus)
-    check("H84 자동 chosen for the chorus: its harmony; undone: the sound of the stored song", har[4].get("mode") == "auto" and har[5].get("steps") == "2" and len(wrong) <= 1
+    check("H85 자동 chosen for the chorus: its harmony; undone: the sound of the stored song", har[4].get("mode") == "auto" and har[5].get("steps") == "2" and len(wrong) <= 1
           and same("old", "undone"), f"{har[4]}, {har[5]}, off: {wrong}")
-    check("H84 its event moved to a track that is new in the song: 더블 goes with it, and the sound stays", har[7].get("mode") == "off" and differing(read_out(out, "C1", "moved"), read_out(out, "C1", "old")) == "identical", f"{har[7]}")
+    check("H85 its event moved to a track that is new in the song: 더블 goes with it, and the sound stays", har[7].get("mode") == "off" and differing(read_out(out, "C1", "moved"), read_out(out, "C1", "old")) == "identical", f"{har[7]}")
     fresh_one = Region("N1", d / "N1.wav", 1.0, 0.0, 0.6 * len(chorus))
     wrong = sung_right(event_audio(out, fresh_one, "new"), sixth)
-    check("H84 a new recording on a new track of it, a sixth below the lead: 자동, its harmony", har[8].get("mode") == "auto" and har[8].get("steps") == "-5" and len(wrong) <= 1, f"{har[8]}, off: {wrong}")
+    check("H85 a new recording on a new track of it, a sixth below the lead: 자동, its harmony", har[8].get("mode") == "auto" and har[8].get("steps") == "-5" and len(wrong) <= 1, f"{har[8]}, off: {wrong}")
 
 
 def check_host_harmony_edits(build: Path, work: Path):
-    print("H85 NazoriAraHost: notes of a chorus and of its lead changed by hand: heard at once as patches, the same as the full correction; undone; stored", flush=True)
-    d = work / "h85"
+    print("H86 NazoriAraHost: notes of a chorus and of its lead changed by hand: heard at once as patches, the same as the full correction; undone; stored", flush=True)
+    d = work / "h86"
     d.mkdir(exist_ok=True)
     lead, chorus = write_harmony_song(d, seed=7, half=12, keys=(0, 2))
     rl, (rc,), rd = harmony_events(d)
@@ -5298,27 +5305,27 @@ def check_host_harmony_edits(build: Path, work: Path):
     (d / "log.txt").write_text(text, encoding="utf-8")
     dn, har = edit_done(text), cmd_replies(text, "harmony")
     steps = ["a", "p1", "c1", "p2", "p3", "c3", "u", "f1", "d1", "f2", "d2", "e2"]
-    if not check("H85 host ran the script", code == 0 and r.get("ok") == "1" and all(dn.get(s, {}).get("ok") == "1" for s in steps) and len(har) == 2,
+    if not check("H86 host ran the script", code == 0 and r.get("ok") == "1" and all(dn.get(s, {}).get("ok") == "1" for s in steps) and len(har) == 2,
                  f"exit {code}: {[s for s in steps if dn.get(s, {}).get('ok') != '1']}: {text[-300:] if code else ''}"):
         return
     get = lambda p: read_out(out, "C1", p)
     far = {f"{a}/{b}": rel_diff(get(a), get(b)) for a, b in (("p1", "c1"), ("p3", "c3"), ("f1", "d1"), ("f2", "d2"))}
-    check("H85 notes of the chorus, then of the lead changed: what plays at once is within 1e-4 of the peak of the full correction", max(far.values()) <= 1e-4 and differing(get("c1"), get("a")) != "identical"
+    check("H86 notes of the chorus, then of the lead changed: what plays at once is within 1e-4 of the peak of the full correction", max(far.values()) <= 1e-4 and differing(get("c1"), get("a")) != "identical"
           and differing(get("d2"), get("d1")) != "identical", f"{far}")
     up = [heard_cents(event_audio(out, rc, "d1"), 48000, k * 0.6 + 0.15, k * 0.6 + 0.40) - heard_cents(event_audio(out, rc, "u"), 48000, k * 0.6 + 0.15, k * 0.6 + 0.40) for k in (5, 6, 7)]
-    check("H85 a note of the lead 30 cents higher: the chorus' note goes with it, the ones beside it stay", abs(up[1] - 30.0) <= 6.0 and abs(up[0]) <= 2.0 and abs(up[2]) <= 2.0, f"{[round(u, 1) for u in up]}")
-    check("H85 the three edits undone: the first sound, bit for bit", differing(get("u"), get("a")) == "identical", differing(get("u"), get("a")))
+    check("H86 a note of the lead 30 cents higher: the chorus' note goes with it, the ones beside it stay", abs(up[1] - 30.0) <= 6.0 and abs(up[0]) <= 2.0 and abs(up[2]) <= 2.0, f"{[round(u, 1) for u in up]}")
+    check("H86 the three edits undone: the first sound, bit for bit", differing(get("u"), get("a")) == "identical", differing(get("u"), get("a")))
     for p in ("a", "c3", "d2"):
         own, _ = job_output(build, jobs, dn[p].get("published", ""), rc, 1)
-        check(f"H85 {p}: the full correction is NazoriCli's on the job's inputs, bit for bit", own is not None and differing(get(p), own) == "identical", differing(get(p), own) if own is not None else "no output")
-    check("H85 a bounce, and the song opened again: the same", differing(get("bounce"), get("d2")) == "identical" and differing(get("e2"), get("d2")) == "identical" and har[0].get("steps") == har[1].get("steps") == "2",
+        check(f"H86 {p}: the full correction is NazoriCli's on the job's inputs, bit for bit", own is not None and differing(get(p), own) == "identical", differing(get(p), own) if own is not None else "no output")
+    check("H86 a bounce, and the song opened again: the same", differing(get("bounce"), get("d2")) == "identical" and differing(get("e2"), get("d2")) == "identical" and har[0].get("steps") == har[1].get("steps") == "2",
           f"{differing(get('bounce'), get('d2'))}, {differing(get('e2'), get('d2'))}, {har}")
 
 
 def check_host_harmony_events(build: Path, work: Path):
-    print("H86 NazoriAraHost: a bounce that starts before the keys are known (one event after the other, and all at once); a copied chorus, one without a lead; "
+    print("H87 NazoriAraHost: a bounce that starts before the keys are known (one event after the other, and all at once); a copied chorus, one without a lead; "
           "the chorus cut inside a note; tracks deleted", flush=True)
-    d = work / "h86"
+    d = work / "h87"
     d.mkdir(exist_ok=True)
     lead, chorus = write_harmony_song(d, seed=8, half=20, keys=(0, 1))
     rl, cut, rd = harmony_events(d, cut=0.6 * 20 + 0.6 * 3 + 0.21)
@@ -5329,7 +5336,7 @@ def check_host_harmony_events(build: Path, work: Path):
         script_spec(d / f"spec_{label}.txt", out, [("Lead", 0, "-", leads), ("Chorus", 1, "-", chorus_events), ("Double", 2, "-", [rd])], actions)
         code, text, r = run_host(build, d / f"spec_{label}.txt", env=HOOKS)
         (d / f"log_{label}.txt").write_text(text, encoding="utf-8")
-        check(f"H86 host ran the script ({label})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}")
+        check(f"H87 host ran the script ({label})", code == 0 and r.get("ok") == "1", f"exit {code}: {text[-300:] if code else ''}")
         return out, cmd_replies(text, "harmony"), cmd_replies(text, "keys"), parse_state(parse_lines(text, "STATE").get("end", ""))
     # the whole song, and one where lead and chorus are copied and the chorus sings its first six notes once more without the lead
     more = [Region("C2", d / "C1.wav", 40.0, 0.0, None, share_of="C1"), Region("C3", d / "C1.wav", 30.0, 0.0, 3.6, share_of="C1")]
@@ -5340,36 +5347,36 @@ def check_host_harmony_events(build: Path, work: Path):
             label = f"{name}_{how.replace(' ', '_')}"
             out, har, keys, _ = go(label, leads, voices, [start, "settle"] + ask + ["render later offline"] + (["store s1", "reload r1", start.replace("first", "opened"), "settle", "render last offline"]))
             told = {p: [i for i in ids if differing(read_out(out, i, p), read_out(out, i, "later")) != "identical"] for p in ("first", "opened", "last")}
-            check(f"H86 {name}, {how}: a bounce that starts with the song, one right after it was opened again: bit for bit the settled one",
+            check(f"H87 {name}, {how}: a bounce that starts with the song, one right after it was opened again: bit for bit the settled one",
                   not any(told.values()) and har and har[0].get("steps") == "2" and [k for _, k in keys_of(keys[0])][:2] == [0, 1], f"differ: {told}, {har[:1]}, {keys_of(keys[0]) if keys else ''}")
             done[label] = (out, keys)
     out = done["whole_in_turn"][0]
     first = [differing(read_out(done["whole_at_once"][0], i, "first"), read_out(out, i, "first")) for i in ("C1", "D1")]
-    check("H86 the same whether the tracks are bounced one after the other or at once", first == ["identical"] * 2, f"{first}")
+    check("H87 the same whether the tracks are bounced one after the other or at once", first == ["identical"] * 2, f"{first}")
     x = event_audio(out, whole, "later")
     three = sung_right(event_audio(done["copied_in_turn"][0], more[1], "later"), chorus[:6])
-    check("H86 the chorus where the lead rests: every note on its pitch in the song's key", not three, f"off: {three}")
+    check("H87 the chorus where the lead rests: every note on its pitch in the song's key", not three, f"off: {three}")
     out, har, keys2, _ = go("cut", [rl], cut, ["settle"] + ask + ["render a offline", "remove D1 history", "settle"] + ask + ["render b offline", "undelete D1", "settle"] + ask + ["render c offline",
                                              "remove L1 history", "settle"] + ask + ["render alone offline", "undelete L1", "settle", "render back offline", "state end"])
     y = np.concatenate([event_audio(out, c, "a") for c in cut])[:len(x)]
     wrong = sung_right(y, chorus)
-    check("H86 the chorus cut in two inside a note: the same keys, every note on the harmony's pitch", len(wrong) <= 1 and keys_of(keys2[0]) == keys_of(done["whole_in_turn"][1][0]) and har[0].get("steps") == "2",
+    check("H87 the chorus cut in two inside a note: the same keys, every note on the harmony's pitch", len(wrong) <= 1 and keys_of(keys2[0]) == keys_of(done["whole_in_turn"][1][0]) and har[0].get("steps") == "2",
           f"off: {wrong}, {keys_of(keys2[0])}, {har[0]}")
     seam = rnd(cut[0].dur * 48000)
     jump = np.abs(np.diff(y[seam - 240:seam + 240, 0])).max() / max(1e-9, np.abs(np.diff(y[seam - 4800:seam + 4800, 0])).max())
-    check("H86 ... no step in the sound at the cut", jump <= 1.0, f"{jump:.2f} of the steepest slope around it")
+    check("H87 ... no step in the sound at the cut", jump <= 1.0, f"{jump:.2f} of the steepest slope around it")
     same = lambda a, b: [differing(read_out(out, i, a), read_out(out, i, b)) for i in ("C1", "C2")] == ["identical"] * 2
-    check("H86 the double deleted: the chorus as before; brought back: again", keys_of(keys2[1]) == keys_of(keys2[0]) and har[1].get("steps") == "2" and same("a", "c")
+    check("H87 the double deleted: the chorus as before; brought back: again", keys_of(keys2[1]) == keys_of(keys2[0]) and har[1].get("steps") == "2" and same("a", "c")
           and len(sung_right(np.concatenate([event_audio(out, c, "b") for c in cut]), chorus)) <= 1, f"{keys_of(keys2[1])}, {har[1]}")
     alone = sung_right(np.concatenate([event_audio(out, c, "alone") for c in cut]), chorus)
-    check("H86 the lead deleted: what the plug-in plays then has no lead's note in it that the chorus did not sing; the lead back: the first sound",
+    check("H87 the lead deleted: what the plug-in plays then has no lead's note in it that the chorus did not sing; the lead back: the first sound",
           same("a", "back") and all(abs(o) < 60 for _, o in alone), f"off: {alone}")
 
 
 def check_host_harmony_window(build: Path, work: Path):
-    print("H87 NazoriAraHost: the plug-in's window with a chorus: what the track's button, the header's keys and the note editor say, and what their menus do; 음정 맞춤 to the scale "
+    print("H88 NazoriAraHost: the plug-in's window with a chorus: what the track's button, the header's keys and the note editor say, and what their menus do; 음정 맞춤 to the scale "
           "over a change of the key", flush=True)
-    d = work / "h87"
+    d = work / "h88"
     d.mkdir(exist_ok=True)
     lead, chorus = write_harmony_song(d, seed=9, half=20, keys=(0, 1), steps=-2)
     rl, (rc,), rd = harmony_events(d)
@@ -5385,19 +5392,19 @@ def check_host_harmony_window(build: Path, work: Path):
     (d / "log.txt").write_text(text, encoding="utf-8")
     say = lambda what: [l.split("=> ok ", 1)[1].split(" shown=")[0].replace("_", " ") for l in text.splitlines() if re.match(rf"CMD ui {what}\b", l) and "=> ok " in l]
     keys, one, two = say(r"song-keys(?= =>)"), say(r"harmony 1(?= =>)"), say(r"harmony 2(?= =>)")
-    if not check("H87 host ran the script", code == 0 and r.get("ok") == "1" and len(keys) == len(one) == len(two) == 5, f"exit {code}: {len(keys)} {len(one)} {len(two)}: {text[-300:] if code else ''}"):
+    if not check("H88 host ran the script", code == 0 and r.get("ok") == "1" and len(keys) == len(one) == len(two) == 5, f"exit {code}: {len(keys)} {len(one)} {len(two)}: {text[-300:] if code else ''}"):
         return
     turn = 1.0 + 0.6 * 20
     at = re.fullmatch(r"조: C 장조\?? → 0:(\d\d) C# 장조\??", keys[0])
-    check("H87 the header: both keys and when the second begins; the chorus' button: 3도 아래; the double's: 더블", at is not None and abs(int(at.group(1)) - turn) <= 1.0 and one[0] == "자동: 3도 아래" and two[0] == "자동: 더블",
+    check("H88 the header: both keys and when the second begins; the chorus' button: 3도 아래; the double's: 더블", at is not None and abs(int(at.group(1)) - turn) <= 1.0 and one[0] == "자동: 3도 아래" and two[0] == "자동: 더블",
           f"{keys[0]} | {one[0]} | {two[0]}")
     hist = cmd_replies(text, "history")
-    check("H87 더블 chosen in the button's menu: one step to undo, and undone", one[1] == "더블" and hist[0].get("undo") == "1" and hist[0].get("undo_label") == "더블·화음_선택" and one[2] == one[0], f"{one}, {hist}")
-    check("H87 another key for the second part chosen in the header's menu: set by hand, one step to undo; 자동으로 다시 찾기: as before", re.fullmatch(r"조\(직접 정함\): C 장조 → 0:\d\d D 장조", keys[3]) is not None
+    check("H88 더블 chosen in the button's menu: one step to undo, and undone", one[1] == "더블" and hist[0].get("undo") == "1" and hist[0].get("undo_label") == "더블·화음_선택" and one[2] == one[0], f"{one}, {hist}")
+    check("H88 another key for the second part chosen in the header's menu: set by hand, one step to undo; 자동으로 다시 찾기: as before", re.fullmatch(r"조\(직접 정함\): C 장조 → 0:\d\d D 장조", keys[3]) is not None
           and hist[1].get("undo") == "1" and keys[4] == keys[0], f"{keys}, {hist}")
     note = [l.split("=> ok ", 1)[1] for l in text.splitlines() if l.startswith("CMD ui harmony-notes =>") and "=> ok " in l]
     steps = note[0].split("list=")[1].split(" ")[0].strip(",").split(",") if note else []
-    check("H87 the note editor: the notes' intervals to the lead", len(steps) >= 38 and sum(s.rstrip("?") == "-2" for s in steps) >= 0.9 * len(steps), f"{note[:1]}")
+    check("H88 the note editor: the notes' intervals to the lead", len(steps) >= 38 and sum(s.rstrip("?") == "-2" for s in steps) >= 0.9 * len(steps), f"{note[:1]}")
     span = [(float(a), int(b), float(c)) for a, b, c in (q.split(":") for q in note[-1].split("keys=")[1].strip(",").split(","))]
     after = [q.split(":") for l in text.splitlines() if l.startswith("CMD ui notes 0 =>") for q in l.split("list=", 1)[1].split()]
     bad = []
@@ -5406,7 +5413,7 @@ def check_host_harmony_window(build: Path, work: Path):
         semis = (float(f[5]) - key[2]) / 100.0
         if abs(semis - round(semis)) > 0.011 or (round(semis) - key[1]) % 12 not in MAJOR:
             bad.append((f[0], f[3], f[5], key))
-    check("H87 음정 맞춤 (스케일, 100 %): every note on a note of the key that holds where it is", len(after) >= 38 and len(span) == 2 and not bad, f"{len(after)} notes, keys {span}, off: {bad}")
+    check("H88 음정 맞춤 (스케일, 100 %): every note on a note of the key that holds where it is", len(after) >= 38 and len(span) == 2 and not bad, f"{len(after)} notes, keys {span}, off: {bad}")
 
 
 TIMED = ["check_host_edit_latency", "check_host_first_sound", "check_uishot"]        # these measure times: alone, after the others

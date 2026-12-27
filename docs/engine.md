@@ -755,3 +755,18 @@ alignment is not sure of, which both have.
   modification, and so its edits, with the reference's event does not follow the gains (`EditedReference::gain`): it plays the
   same ones itself. `Curves::followed` is the part of the displacement that comes from these edits, which no largest shift
   limits.
+
+## 18. What 1.3.0 added
+
+A target may be a harmony of the reference (`docs/harmony.md`). In the engine:
+
+- `Job::harmony` (`HarmonyJob`): the track's mode (off, automatic, on), the song's keys in the target's take time, and what the rest of the track says
+  about lines without a reference under them. With `Mode::off`, the default, nothing of it runs and every result is what it was.
+- The search runs inside the plan (`PlanOptions::harmony`), once the timing is known: it needs to know which of the reference's notes each note was
+  sung with. What it gives back (`HarmonyFollow`) replaces the reference's pitch, point by point, before the pitch differences are formed; everything
+  after that is the plan as ever.
+- `Plan::harmony` keeps what was found, for the curves, the ghosts of the note editor and the stored song; `Plan::pitchOnly` marks a take that was
+  corrected although no reference reaches or matches it.
+- `keyNotes` gives the notes of an analysis to `harmony::findKeys`. The engine never looks for the keys of a whole song itself: it sees two takes. Without
+  `HarmonyJob::keys` it finds them from those two.
+- `NazoriCli --harmony off|auto|on`, `--keys "seconds:scale[m],..."`, `--prior X`; the lines `KEYS`, `HARMONY` and `HNOTE` of its report.

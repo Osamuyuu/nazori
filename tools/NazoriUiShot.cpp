@@ -8674,31 +8674,6 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
                     png (String (mode == ViewMode::simple ? "simple" : "full") + (editor ? "_notes_" : "_") + String (themeName (themeId)).toLowerCase() + "_" + s.name);
                 }
             }
-    // the pictures of the README (docs/screenshot*.png)
-    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
-        for (auto mode : { ViewMode::simple, ViewMode::full })
-        {
-            theme->setTheme (themeId);
-            theme->setView (mode);
-            fresh (false);
-            auto e = sampleEvent();
-            for (auto& p : e.pins)
-                p = {};
-            model.startEditing (e);
-            auto& right = model.state.tracks[2];
-            right.name = "Double R";
-            right.colour = Colour (0xff4f9d69);
-            right.hasColour = true;
-            right.state = TrackState::done;
-            right.progress = 1.0f;
-            right.doneRegions = right.numRegions;
-            right.matchedShare = 0.91f;
-            right.mix.timing = 0.7;
-            model.state.params.timingAmount = model.state.params.pitchAmount = 0.8;
-            applySize (kDefaultWidth, kDefaultHeight, 2.0f);
-            refresh();
-            png (String ("readme_") + (mode == ViewMode::simple ? "simple_" : "full_") + String (themeName (themeId)).toLowerCase());
-        }
     // Simple with settings changed in the full view, their list in the hint bar, and the original heard
     for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
     {
@@ -9918,6 +9893,31 @@ static void harmonyTests (const String& prefix, Component& frame, MainView& view
                view.keyButton.getBounds().toString() + " " + view.listenButton.getBounds().toString());
         model.state.compare = false;
     }
+
+    // ---------------------------------------------------------------- the pictures of the README (docs/screenshot*.png): a lead, a harmony, a double
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto [mode, editor] : { std::pair<ViewMode, bool> { ViewMode::simple, false }, { ViewMode::full, false }, { ViewMode::full, true } })
+        {
+            if (editor && themeId == ThemeId::Dark)
+                continue;
+            theme->setTheme (themeId);
+            fresh (mode, editor, kDefaultWidth, kDefaultHeight);
+            if (! editor)
+                model.startEditing (harmonyEvent());                             // ([음 편집] has something to open)
+            auto& t = model.state.tracks;
+            t = { t[0], t[1], t[3] };
+            t[1].name = "Harmony";
+            t[2].name = "Double";
+            t[2].matchedShare = 0.91f;
+            t[2].mix.timing = 0.7;
+            model.state.params.timingAmount = model.state.params.pitchAmount = 0.8;
+            applySize (kDefaultWidth, kDefaultHeight, 2.0f);
+            refresh();
+            if (editor)
+                canvas.fitEvent();
+            png (String ("readme_") + (editor ? "harmony" : (mode == ViewMode::simple ? "simple_" : "full_") + String (themeName (themeId)).toLowerCase()));
+        }
+    theme->setTheme (ThemeId::Sakura);
 
     // ---------------------------------------------------------------- the curves and the note editor
     {
