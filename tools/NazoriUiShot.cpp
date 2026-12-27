@@ -7552,6 +7552,8 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                         looked += texts + (int) panel.canvas.lastPaint().texts.size();
                         if (mode == ViewMode::full && h >= 440 && ! panel.isInspectorShown())
                             wrong.addIfNotAlreadyThere ("no room for the inspector" + at);
+                        if (mode == ViewMode::simple && scene == noteChosen && ! panel.pitchBox.isVisible())
+                            wrong.addIfNotAlreadyThere ("no room for the chosen note's cents" + at);
                     }
             wide.getNotePanel().canvas.cancelGesture();
             holder.setLookAndFeel (nullptr);
@@ -7580,6 +7582,17 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
         const bool zoom = panel.pitchBox.isVisible() && panel.zoomInButton.isVisible() && panel.zoomOutButton.isVisible() && panel.fitButton.isVisible();
         check ("Simple in 900x330: the chosen note's name and cents are on the row, with the arrows between a track's events, and with the zoom where there is one event",
                several && note && zoom, String ((int) several) + (note ? " note" : " no note") + (zoom ? " zoom" : " no zoom"));
+        // (the full view in a low window has no inspector: from which width on its row has them)
+        theme->setView (ViewMode::full);
+        int from = 0;
+        for (int w = kMinWidth; w <= 1600 && from == 0; w += 20)
+        {
+            applySize (w, kMinHeight, 1.0f);
+            make (view, noteChosen);
+            from = panel.pitchBox.isVisible() ? w : 0;
+        }
+        say ("      MEASURED Full in a window 330 px high: the chosen note's name and cents are on the row from a width of " + String (from) + " px on");
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
     }
 
     //------------------------------------------------------------------ marks

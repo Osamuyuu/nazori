@@ -8066,16 +8066,19 @@ void NoteEditorPanel::resized()
             c->setVisible (false);
         std::vector<Item> right { { &closeButton, rowH, 8, false }, button (fitButton, buttonWidth (fitButton.getButtonText(), kToolEm), 14, true),
                                   { &zoomInButton, rowH, 4, true, 0, 1 }, { &zoomOutButton, rowH, 4, true, 0, 1 } };
-        if (several && total (left, false) + total (right, true) + 14 + 2 * (rowH + 2) + eventW <= r.getWidth())
+        const int required = total (left, false) + total (right, true), boxW = pitchBox.getIdealWidth();
+        // (closer together, with narrower arrows, before one of them has to go)
+        const bool tight = required + (several ? 14 + 2 * (rowH + 2) + eventW : 0) + 14 + boxW > r.getWidth();
+        const int apart = tight ? 6 : 14, arrowW = tight ? 28 : rowH;
+        if (several && required + apart + 2 * (arrowW + 2) + eventW <= r.getWidth())
         {
-            left.push_back ({ &prevButton, rowH, 14, false });
+            left.push_back ({ &prevButton, arrowW, apart, false });
             left.push_back ({ &eventLabel, eventW, 2, false });
-            left.push_back ({ &nextButton, rowH, 2, false });
+            left.push_back ({ &nextButton, arrowW, 2, false });
         }
-        const int boxW = pitchBox.getIdealWidth();
-        pitchBoxFits = total (left, false) + total (right, true) + boxW + 14 <= r.getWidth();
+        pitchBoxFits = total (left, false) + total (right, true) + apart + boxW <= r.getWidth();
         if (pitchBoxFits)
-            left.push_back ({ &pitchBox, boxW, 14, false });
+            left.push_back ({ &pitchBox, boxW, apart, false });
         placeRow (r.removeFromTop (rowH), left, right);
         pitchBox.setVisible (pitchBoxFits && inspector.hasSelection());         // (nothing to say without a chosen note)
     }
