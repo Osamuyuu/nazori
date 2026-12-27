@@ -2943,13 +2943,13 @@ NoticeView::NoticeView()
 {
     titleLabel.setText (ko (u8"Nazori는 ARA 이벤트 FX로 넣어야 동작합니다"), juce::dontSendNotification);
     styleLabel (titleLabel, 19.0f, true);
-    bodyLabel.setText (ko (u8"지금은 일반 인서트(채널 효과)로 들어가 있어서 소리를 바꾸지 않고 그대로 통과시킵니다.\n\n"
+    bodyLabel.setText (keyNames (ko (u8"지금은 일반 인서트(채널 효과)로 들어가 있어서 소리를 바꾸지 않고 그대로 통과시킵니다.\n\n"
                            u8"Studio One에서 쓰는 법\n"
                            u8"1. 기준이 될 이벤트와 보정할 이벤트를 함께 선택합니다.\n"
                            u8"2. 선택한 이벤트를 오른쪽 클릭 → 이벤트 FX → Nazori를 누릅니다.\n"
                            u8"    브라우저의 Nazori를 선택한 이벤트 위로 끌어다 놓아도 됩니다 (Alt 없이).\n"
                            u8"3. Nazori 창의 트랙 목록에서 [기준] 트랙을 고르면 나머지 트랙이 그 음정·박자를 따라갑니다.\n\n"
-                           u8"Alt를 누른 채 끌어다 놓으면 채널 인서트가 됩니다 (지금 이 상태)."),
+                           u8"Alt를 누른 채 끌어다 놓으면 채널 인서트가 됩니다 (지금 이 상태).")),
                        juce::dontSendNotification);
     styleLabel (bodyLabel, kHintEm, false, juce::Justification::topLeft);
     styleLabel (hintLabel, kHintEm);

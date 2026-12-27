@@ -49,10 +49,10 @@ inline juce::String ko (const char* utf8) { return juce::String::fromUTF8 (utf8)
 /** The text shown in the hint bar while the mouse is over a component (looked up through its parents). */
 inline void setHint (juce::Component& c, const juce::String& text) { c.getProperties().set ("hint", text); }
 
-/** The hint texts name the Windows keys; on a Mac the same modifiers are Cmd and Option. */
+/** The hint texts name the Windows keys; on a Mac the same modifiers are Cmd and Option (whose last sound wants another ending). */
 inline juce::String keyNames (const juce::String& text, bool mac)
 {
-    return mac ? text.replace ("Ctrl", "Cmd").replace ("Alt", "Option") : text;
+    return mac ? text.replace ("Ctrl", "Cmd").replace (ko (u8"Alt를"), ko (u8"Option을")).replace ("Alt", "Option") : text;
 }
 
 /** ... of the system this is built for. */

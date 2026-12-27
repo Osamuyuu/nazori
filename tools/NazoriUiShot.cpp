@@ -5927,6 +5927,33 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
                bad.joinIntoString (" | "));
     }
 
+    //------------------------------------------------------------------ the keys' names in the hints, as Windows and as a Mac calls them
+    {
+        // (the ending behind a name depends on its last sound: Alt+reul, but Option+eul)
+        const std::pair<const char*, const char*> wrongAfter[] = { { "Alt", u8"을이은과" }, { "Option", u8"를가는와" }, { "Ctrl", u8"를가는와" }, { "Cmd", u8"을이은과" } };
+        StringArray bad;
+        int named = 0;
+        std::function<void (Component&)> walk = [&] (Component& c)
+        {
+            if (const auto hint = c.getProperties()["hint"].toString(); hint.contains ("Alt") || hint.contains ("Ctrl"))
+            {
+                ++named;
+                for (const bool mac : { false, true })
+                    for (const auto& [key, endings] : wrongAfter)
+                        for (int i = 0; i < ko (endings).length(); ++i)
+                            if (const auto word = key + String::charToString (ko (endings)[i]); keyNames (hint, mac).contains (word))
+                                bad.addIfNotAlreadyThere (word + ": " + keyNames (hint, mac));
+            }
+            for (auto* child : c.getChildren())
+                walk (*child);
+        };
+        walk (view);
+        check ("the hints name the keys with the right ending, on Windows and on a Mac (" + String (named) + " hints with a key)", named > 5 && bad.isEmpty(), bad.joinIntoString (" | "));
+        const auto close = view.hintFor (&panel.closeButton);
+        check (ko (u8"the hint of the note editor's X does not say where [음 편집] is: above in the full view, below in Simple"),
+               close.contains (ko (u8"[음 편집]")) && ! close.contains (ko (u8"위의")) && ! close.contains (ko (u8"아래의")), close);
+    }
+
     //------------------------------------------------------------------ W2, W3: the ruler's times
     {
         StringArray bad;
@@ -9592,6 +9619,8 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
             int texts = 0;
             for (const auto& problem : layoutProblems (notice, notice.layoutParts(), texts))
                 wrong.add (problem);
+            if (keyNames (notice.bodyLabel.getText()) != notice.bodyLabel.getText())
+                wrong.add ("a key by the name it does not have on this computer");      // (on a Mac: Option, as in its manual)
             float bottom = 0.0f;
             for (const auto& t : r.texts)
             {

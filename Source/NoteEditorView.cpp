@@ -7428,7 +7428,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     setHint (zoomOutButton, ko (u8"시간 축소 (Ctrl+휠) — H: 이벤트 전체 보기"));
     setHint (fitButton, ko (u8"전체 보기 (H) — 이벤트 전체가 보이게 맞춥니다"));
     setHint (originalButton, ko (u8"원래 곡선 (O) — 녹음된 그대로의 음높이를 회색으로 함께 보여 줍니다"));
-    setHint (closeButton, ko (u8"음 편집 닫기 — 트랙 목록과 곡선 보기로 돌아갑니다 (위의 [음 편집]으로 다시 열기)"));
+    setHint (closeButton, ko (u8"음 편집 닫기 — 트랙 목록과 곡선 보기로 돌아갑니다 ([음 편집]으로 다시 엽니다)"));
     setHint (bannerButton, ko (u8"목록 — 다시 붙이지 못한 편집을 보고 지웁니다"));
     setHint (toolMoreButton, ko (u8"더 보기 — 자리가 모자라 줄에 넣지 못한 도구와 기능 (볼륨·포먼트 도구, 스케일, 음정 맞춤, 트랙 보기)"));
     setHint (scaleButton, ko (u8"스케일 — 조와 음계를 고릅니다: 음계 밖의 음 칸이 어둡게 보이고, 맞춤 '스케일'과 음정 맞춤이 이 음들에 맞춥니다"));
