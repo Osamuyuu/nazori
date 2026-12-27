@@ -1,6 +1,7 @@
 name: build
 
-# The Mac plug-ins (VST3 and Audio Unit, universal), built and tested; on a version tag they become a release.
+# The Mac plug-ins (VST3 and Audio Unit, universal) and the Windows one (VST3), built and tested; on a version tag they become a
+# release: both or neither.
 on:
   push:
     branches: [ main ]
@@ -96,6 +97,30 @@ jobs:
       - name: Installer scripts (on copies that install into a temp folder)
         run: python tests/check_install_bat.py
 
+      - name: Release build (without the test entry point), the same sound as the tested one
+        shell: bash
+        run: |
+          cmake -S . -B build -DNAZORI_TEST_HOOKS=OFF
+          cmake --build build --config Release --parallel 4 --target Nazori_VST3
+          if grep -c NazoriTest_Command build/Nazori_artefacts/Release/VST3/Nazori.vst3/Contents/x86_64-win/Nazori.vst3; then echo "test entry point in the plug-in"; exit 1; fi
+          export NAZORI_DUMPBIN="$(ls -d "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | tail -1)"
+          python -u tests/check_shell.py --only check_same_sound,check_runtime
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/Nazori-windows | Out-Null
+          Copy-Item -Recurse build/Nazori_artefacts/Release/VST3/Nazori.vst3 dist/Nazori-windows/
+          Copy-Item packaging/windows/* dist/Nazori-windows/
+          Copy-Item LICENSE dist/Nazori-windows/
+          Compress-Archive -Path dist/Nazori-windows -DestinationPath dist/Nazori-windows.zip
+          (Get-FileHash dist/Nazori-windows.zip).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nazori-windows
+          path: dist/Nazori-windows.zip
+
   release:
     if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag) && needs.windows.result == 'success' && (needs.mac.result == 'success' || needs.mac-intel.result == 'success') }}
     needs: [ mac, mac-intel, windows ]
@@ -114,14 +139,19 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: Nazori-mac
+          pattern: Nazori-*
+          merge-multiple: true
           path: dist
 
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: dist/Nazori-mac.zip
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/Nazori-mac.zip
+            dist/Nazori-windows.zip
 
   # The documented one-line macOS install, run on a clean Mac against the release that was just published.
   verify-mac-install:
