@@ -625,6 +625,12 @@ def verify_same_rate(name, out_dir, regions, sources, rate, passes, exact_or_zer
     return ok_all
 
 
+def opening_size(r: dict) -> str:
+    """The size a new window opens at: 1040 x 640, or what the screen has room for (with 80 for a title bar)."""
+    w, h = (int(q) for q in r["work_area"].split("x"))
+    return f"{min(1040, w)}x{min(640, max(200, h - 80))}"
+
+
 def check_host_basic(build: Path, work: Path):
     print("H1 NazoriAraHost: basic document", flush=True)
     d = work / "h1"
@@ -692,7 +698,7 @@ def check_host_basic(build: Path, work: Path):
     check("H1 the archive stores the analyses of each target event (its take and its reference window), none for the "
           "reference events", items.get("D1", [""])[0] == "2" and items.get("D2", [""])[0] == "2"
           and items.get("L1", [""])[0] == "0" and items.get("L2", [""])[0] == "0", r.get("archive_analyses"))
-    check("H1 ARA editor opened at its default size", r.get("editor") == "1040x640", r.get("editor"))
+    check("H1 ARA editor opened at its default size (smaller where the screen is)", r.get("editor") == opening_size(r), f"{r.get('editor')}, room on the screen: {r.get('work_area')}")
     params = dict(p.split("=") for p in r.get("params_stored", "").split(";") if "=" in p)
     check("H1 stored parameters are DESIGN.md defaults",
           params.get("timingAmount") == "1.000" and params.get("maxShift") == "250.000" and params.get("detail") == "0.000"
@@ -2419,7 +2425,7 @@ def check_plain(build: Path, work: Path):
               code == 0 and r.get("different") == "0" and r.get("latency") == "0" and (r.get("double") == "1") == ("--double" in extra),
               str(r))
         if "--editor" in extra:
-            check("H8 the notice editor opens (not bound to ARA)", r.get("editor") == "1040x640", r.get("editor"))
+            check("H8 the notice editor opens (not bound to ARA)", r.get("editor") == opening_size(r), f"{r.get('editor')}, room on the screen: {r.get('work_area')}")
 
 
 def check_same_sound(build: Path, work: Path, inner: Path):
