@@ -84,6 +84,22 @@ struct FakeEvent
         return ch.index >= 0 && ch.index < (int) pins.size() && std::abs (rec[(size_t) ch.index].t0 - ch.t0) <= 1.0e-9;
     }
 
+    /** Protected areas sorted, those that overlap or touch as one (as TakeEdits::canonical leaves them). */
+    void joinAreas()
+    {
+        std::sort (areas.begin(), areas.end(), [] (const EditArea& a, const EditArea& b) { return a.t0 < b.t0; });
+        std::vector<EditArea> out;
+        for (const auto& a : areas)
+            if (! out.empty() && a.t0 <= out.back().t1)
+            {
+                out.back().t1 = jmax (out.back().t1, a.t1);
+                out.back().u1 = jmax (out.back().u1, a.u1);
+            }
+            else
+                out.push_back (a);
+        areas = out;
+    }
+
     void apply (const EditCommand& c)
     {
         using K = EditCommand::Kind;
@@ -170,9 +186,13 @@ struct FakeEvent
             case K::separation: rec[(size_t) c.changes[0].index].softAfter = c.soft; break;
             case K::protect:
                 areas.push_back ({ c.t0, c.t1, c.u0, c.u1 });
-                std::sort (areas.begin(), areas.end(), [] (const EditArea& a, const EditArea& b) { return a.u0 < b.u0; });
+                joinAreas();
                 break;
-            case K::resizeArea: if (c.area >= 0 && c.area < (int) areas.size()) areas[(size_t) c.area] = { c.t0, c.t1, c.u0, c.u1 }; break;
+            case K::resizeArea:
+                if (c.area >= 0 && c.area < (int) areas.size())
+                    areas[(size_t) c.area] = { c.t0, c.t1, c.u0, c.u1 };
+                joinAreas();
+                break;
             case K::unprotect:  if (c.area >= 0 && c.area < (int) areas.size()) areas.erase (areas.begin() + c.area); break;
             case K::resetEvent:
             case K::resetTrack:
@@ -4742,6 +4762,656 @@ static void noteEditorUseTests (const String& prefix, Component& frame, MainView
 }
 
 //==============================================================================
+/** Notes that change while the editor is in the middle of something (window hunt W1, W15): an undo during a drag, by a key or from
+    another window, notes of another event that arrive, another event shown while a value box, 음정 맞춤 or a menu is open. The selection
+    never points past the notes, nothing runs on with old notes, and an edit goes to the note it was made on or nowhere. */
+static void noteEditorChangeTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                                   const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                                   const CheckFn& checkFn)
+{
+    juce::ignoreUnused (prefix);
+    say ("notes that change under the editor's hands");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto begin = [&] (const FakeEvent& e, std::vector<FakeEvent> others = {})
+    {
+        canvas.cancelGesture();
+        panel.setTrackView (false);
+        model.decorate = nullptr;
+        model.state = sampleState();
+        model.state.params.pitchAmount = 0.7;
+        model.state.params.timingAmount = 0.8;
+        model.state.params.link = false;
+        model.state.features = feature::all;
+        model.startEditing (e, std::move (others));
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        canvas.setTool (EditTool::select);
+        canvas.setSnap (SnapMode::semitone);
+        canvas.setSelection ({});
+        canvas.fitEvent();
+        refresh();
+    };
+    auto shown = [&] () -> const EditView& { return *canvas.shownEdit(); };
+    auto split = [&] (int i)
+    {
+        canvas.setTool (EditTool::split);
+        const auto c = canvas.noteBox (i).getCentre();
+        canvas.beginGesture (c, {});
+        canvas.endGesture (c, {});
+        refresh();
+        canvas.setTool (EditTool::select);
+    };
+    auto key = [&] (int code, ModifierKeys mods = {}) { canvas.keyCommand (KeyPress (code, mods, 0)); };
+    auto inRange = [&]
+    {
+        const int n = canvas.shownEdit() != nullptr ? (int) shown().notes.size() : 0;
+        for (int i : canvas.getSelection())
+            if (i < 0 || i >= n)
+                return false;
+        return true;
+    };
+    auto listed = [] (const std::vector<int>& v)
+    {
+        StringArray s;
+        for (int i : v)
+            s.add (String (i));
+        return "[" + s.joinIntoString (" ") + "]";
+    };
+    auto change = [&] { return model.lastApplied.changes.empty() ? NoteChange() : model.lastApplied.changes[0]; };
+    auto said = [&] { view.runTimerNow(); return view.hintLabel.getText(); };
+    const ModifierKeys none, ctrl (ModifierKeys::commandModifier), ctrlShift (ModifierKeys::commandModifier | ModifierKeys::shiftModifier);
+
+    //------------------------------------------------------------------ W1: undo while the mouse button is down
+    {
+        StringArray bad;
+        for (int moved = 0; moved < 2; ++moved)
+            for (int ending = 0; ending < 2; ++ending)
+            {
+                begin (sampleEvent());
+                const int before = (int) shown().notes.size();
+                split (before - 1);
+                const auto c = canvas.noteBox (before).getCentre();
+                canvas.beginGesture (c, none);
+                if (moved != 0)
+                {
+                    canvas.dragGesture (c.translated (0.0f, -30.0f), none);
+                    refresh();
+                }
+                key ('Z', ctrl);
+                refresh();                                  // (the window's next look at the model)
+                const String name = String (moved != 0 ? "dragged" : "held") + (ending == 0 ? ", released" : ", Esc");
+                const bool over = ! canvas.isDragging();
+                const int applies = model.applyCalls;
+                if (ending == 0)
+                    canvas.endGesture (c.translated (0.0f, moved != 0 ? -30.0f : 0.0f), none);
+                else
+                    canvas.cancelGesture();
+                refresh();
+                if ((int) shown().notes.size() != before || ! inRange() || ! over || model.applyCalls != applies)
+                {
+                    bad.add (name + ": selection " + listed (canvas.getSelection()) + " of " + String ((int) shown().notes.size()) + " notes"
+                             + (over ? "" : ", the drag went on") + (model.applyCalls != applies ? ", an edit was made" : ""));
+                    canvas.setSelection ({});               // (the keys below would read past the notes)
+                    continue;
+                }
+                key (KeyPress::deleteKey);
+                key (KeyPress::upKey);
+                key (KeyPress::rightKey);
+                refresh();
+                if (! inRange())
+                    bad.add (name + ", then keys: selection " + listed (canvas.getSelection()));
+            }
+        check ("Ctrl+Z of a split while the button is down on its second half ends the drag; the selection stays within the notes, the "
+               "release makes no edit and Delete, up and right afterwards are safe", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        // the same for redo (a merge done again), and an undo that leaves the dragged note alone
+        begin (sampleEvent());
+        split (2);
+        split (8);
+        key ('Z', ctrl);
+        key ('Z', ctrl);
+        refresh();
+        const auto c = canvas.noteBox (5).getCentre();
+        const double t0 = shown().notes[5].t0;
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -30.0f), none);
+        key ('Y', ctrl);
+        refresh();
+        const bool redo = ! canvas.isDragging() && inRange() && canvas.getSelection().size() == 1
+                          && std::abs (shown().notes[(size_t) canvas.getSelection()[0]].t0 - t0) < 1.0e-9;
+        const auto firstSel = canvas.getSelection();
+        canvas.endGesture (c.translated (0.0f, -30.0f), none);
+        canvas.beginGesture (canvas.noteBox (6).getCentre(), none);
+        canvas.dragGesture (canvas.noteBox (6).getCentre().translated (0.0f, -30.0f), none);
+        key ('Z', ctrlShift);
+        refresh();
+        const bool redo2 = ! canvas.isDragging() && inRange();
+        canvas.cancelGesture();
+        check ("Ctrl+Y and Ctrl+Shift+Z of a split during a drag end the drag; the selection stays on the note that was dragged (its index is another one)",
+               redo && redo2, listed (firstSel) + " / " + listed (canvas.getSelection()) + " of " + String ((int) shown().notes.size()));
+    }
+    {
+        // the undo comes from elsewhere (another window): the note that was dragged is gone, or it is there under another index
+        begin (sampleEvent());
+        const int before = (int) shown().notes.size();
+        split (before - 1);
+        auto c = canvas.noteBox (before).getCentre();
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -30.0f), none);
+        refresh();
+        model.undo();
+        refresh();
+        const bool gone = ! canvas.isDragging() && inRange();
+        const auto selGone = canvas.getSelection();
+        int applies = model.applyCalls;
+        canvas.dragGesture (c.translated (0.0f, -40.0f), none);
+        canvas.endGesture (c.translated (0.0f, -40.0f), none);
+        refresh();
+        check ("an undo from another window that takes the dragged note away ends the drag: no edit, the selection within the notes",
+               gone && model.applyCalls == applies && inRange(), listed (selGone) + " of " + String (before));
+        if (! inRange())
+            canvas.setSelection ({});
+
+        begin (sampleEvent());
+        split (1);
+        canvas.setTool (EditTool::pitch);
+        const double t0 = shown().notes[5].t0, centre = shown().notes[5].centre;
+        c = canvas.noteBox (5).getCentre();
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -1.0f * canvas.laneHeight()), none);
+        refresh();
+        model.undo();                                       // (the split of note 1: the dragged note is number 4 now)
+        refresh();
+        const bool goesOn = canvas.isDragging();
+        canvas.dragGesture (c.translated (0.0f, -2.0f * canvas.laneHeight()), none);
+        refresh();
+        const auto selDuring = canvas.getSelection();
+        canvas.endGesture (c.translated (0.0f, -2.0f * canvas.laneHeight()), none);
+        refresh();
+        const auto ch = change();
+        check ("an undo from another window that leaves the dragged note there: the drag goes on, its edit goes to that note (its new index), "
+               "the selection stays on it",
+               goesOn && ch.index == 4 && std::abs (ch.t0 - t0) < 1.0e-9 && (model.ev.pins[4].set & prop::centre) != 0 && ch.centre > centre + 100.0
+                   && selDuring == std::vector<int> { 4 } && canvas.getSelection() == std::vector<int> { 4 },
+               String (goesOn ? "" : "the drag ended, ") + "note " + String (ch.index) + " at " + String (ch.t0, 3) + " (wanted 4 at " + String (t0, 3)
+                   + "), selection " + listed (selDuring) + " / " + listed (canvas.getSelection()));
+        if (! inRange())
+            canvas.setSelection ({});
+        canvas.setTool (EditTool::select);
+    }
+    {
+        // edit keys while a drag runs: they do not run on the notes under it
+        begin (sampleEvent());
+        split (8);
+        canvas.setTool (EditTool::pitch);
+        const auto c = canvas.noteBox (3).getCentre();
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -30.0f), none);
+        const int applies = model.applyCalls;
+        bool used = true;
+        for (const auto& k : { KeyPress (KeyPress::deleteKey), KeyPress (KeyPress::upKey), KeyPress (KeyPress::rightKey), KeyPress ('a', ctrl, 0),
+                               KeyPress (KeyPress::deleteKey, ctrl, 0) })
+            used = canvas.keyCommand (k) && used;
+        refresh();
+        check ("Delete, the arrows, Ctrl+A and Ctrl+Delete during a drag do nothing (nor do they go on to the host)",
+               used && model.applyCalls == applies && canvas.isDragging() && canvas.getSelection() == std::vector<int> { 3 },
+               String (model.applyCalls - applies) + " edits, selection " + listed (canvas.getSelection()));
+        canvas.cancelGesture();
+        refresh();
+        // ... a press that has not moved is a click: a key ends it and works
+        canvas.beginGesture (c, none);
+        key (KeyPress::upKey);
+        canvas.endGesture (c, none);
+        refresh();
+        check ("... but a press that has not moved yet is a click: the key works on the note clicked", model.applyCalls == applies + 1 && change().index == 3,
+               String (model.applyCalls - applies) + " edits, note " + String (change().index));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ W15: other events' notes in the track view
+    {
+        StringArray bad;
+        auto middle = p2Event();
+        middle.count = 3;
+        middle.index = 1;
+        for (int own : { 4, 1 })
+            for (int what = 0; what < 3; ++what)
+            {
+                begin (middle, { otherEvent (6, 0, 4.0, 4.5, -200.0, 2), otherEvent (8, 2, 20.0, 5.0, 300.0, 6) });
+                panel.setTrackView (true);
+                refresh();
+                refresh();
+                canvas.setTool (what == 1 ? EditTool::time : EditTool::pitch);
+                canvas.fitEvent();
+                const int k = (int) shown().notes.size() - 6 + own;
+                const double t0 = model.others[1].rec[(size_t) own].t0;
+                const auto c = canvas.noteBox (k).getCentre();
+                const auto by = what == 1 ? Point<float> (3.0f, 0.0f) : Point<float> (0.0f, -1.0f * canvas.laneHeight());
+                const ModifierKeys alt (ModifierKeys::altModifier);
+                canvas.beginGesture (c, alt);
+                canvas.dragGesture (c + by * 1.5f, alt);
+                refresh();
+                // event 6 is analysed: three more notes; or it comes earlier in the song by then (its start is the view's time 0)
+                model.others[0] = otherEvent (6, 0, what == 2 ? 2.0 : 4.0, 4.5, -200.0, 5);
+                model.publish();
+                refresh();
+                const auto now = canvas.noteBox (jmin ((int) shown().notes.size() - 1, k + 3)).getCentre();
+                canvas.dragGesture (c + by * 2.0f, alt);
+                refresh();
+                canvas.endGesture (c + by * 2.0f, alt);
+                refresh();
+                const auto ch = change();
+                const int wanted = (int) shown().notes.size() - 6 + own;
+                const auto& pin = model.others[1].pins[(size_t) own];
+                const String name = "event 8 note " + String (own) + (what == 1 ? ", time" : what == 2 ? ", event 6 moved" : "");
+                if (ch.eventId != 8 || ch.index != own || std::abs (ch.t0 - t0) > 1.0e-6 || pin.set == 0)
+                    bad.add (name + ": the edit goes to event " + String ((int) ch.eventId) + ", note " + String (ch.index) + " at " + String (ch.t0, 3)
+                             + (pin.set == 0 ? ", nothing edited" : ""));
+                if (what == 1 && std::abs (pin.onset - shown().notes[(size_t) wanted].u0 + 16.0) > 1.0e-6)
+                    bad.add (name + ": placed at " + String (pin.onset, 3));
+                if (canvas.getSelection() != std::vector<int> { wanted })
+                    bad.add (name + ": the selection is " + listed (canvas.getSelection()) + ", wanted [" + String (wanted) + "]");
+                if (what == 2 && now.getDistanceFrom (c + by * 1.5f) > 12.0f)
+                    bad.add (name + ": the note jumped by " + String (now.getDistanceFrom (c + by * 1.5f), 0) + " px");
+                if (! inRange())
+                    canvas.setSelection ({});
+            }
+        panel.setTrackView (false);
+        canvas.setTool (EditTool::select);
+        check ("track view: another event gets more notes (or another start) during a drag of the last event's note: the edit goes to the "
+               "dragged note of event 8, the selection stays on it", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        // a drag of a value in the inspector, the same way
+        auto middle = p2Event();
+        middle.count = 3;
+        begin (middle, { otherEvent (6, 0, 4.0, 4.5, -200.0, 2), otherEvent (8, 2, 20.0, 5.0, 300.0, 6) });
+        panel.setTrackView (true);
+        refresh();
+        refresh();
+        canvas.setSelection ({ (int) shown().notes.size() - 6 + 2 });
+        refresh();
+        const double t0 = model.others[1].rec[2].t0;
+        insp.centValue.onDrag (12.0f, false);
+        refresh();
+        model.others[0] = otherEvent (6, 0, 4.0, 4.5, -200.0, 5);
+        model.publish();
+        refresh();
+        insp.centValue.onDrag (20.0f, false);
+        refresh();
+        insp.centValue.onDragEnd();
+        refresh();
+        const auto ch = change();
+        check ("... and so does the drag of a value in the inspector", ch.eventId == 8 && ch.index == 2 && std::abs (ch.t0 - t0) < 1.0e-6
+                   && (model.others[1].pins[2].set & prop::centre) != 0,
+               "event " + String ((int) ch.eventId) + ", note " + String (ch.index) + " at " + String (ch.t0, 3));
+        if (! inRange())
+            canvas.setSelection ({});
+        // another track with a copy of the part at the same place: its notes begin at the same times
+        begin (sampleEvent());
+        panel.setTrackView (true);
+        refresh();
+        refresh();
+        canvas.setSelection ({ 3 });
+        auto copy = sampleEvent();
+        copy.id = 17;
+        model.startEditing (copy);
+        model.trackViewOn = true;
+        model.publish();
+        refresh();
+        check ("another track in the track view: its notes are not selected in place of those of the track before, though they begin at the same times",
+               canvas.getSelection().empty() && shown().noteEvents[3] == 17, listed (canvas.getSelection()));
+        panel.setTrackView (false);
+    }
+    {
+        // protected areas in the track view: an edge dragged over the next area (the model joins areas that overlap)
+        auto first = otherEvent (6, 0, 4.0, 4.5, -200.0, 5);
+        first.areas = { { 0.4, 0.8, 0.4, 0.8 }, { 1.0, 1.3, 1.0, 1.3 }, { 1.7, 2.1, 1.7, 2.1 } };
+        auto last = otherEvent (8, 2, 20.0, 5.0, 300.0, 6);
+        last.areas = { { 1.0, 2.0, 1.0, 2.0 } };
+        auto middle = p2Event();
+        middle.count = 3;
+        begin (middle, { first, last });
+        panel.setTrackView (true);
+        refresh();
+        refresh();
+        canvas.setTool (EditTool::protect);
+        canvas.fitEvent();
+        const float y = canvas.plotArea().getCentreY();
+        const Point<float> from (canvas.xForTime (1.7), y), to (canvas.xForTime (1.15), y);
+        canvas.beginGesture (from, none);
+        canvas.dragGesture (from + (to - from) * 0.5f, none);
+        refresh();
+        canvas.dragGesture (to, none);
+        refresh();
+        refresh();
+        const int applies = model.applyCalls;
+        canvas.dragGesture (to.translated (1.0f, 0.0f), none);
+        refresh();
+        canvas.endGesture (to.translated (1.0f, 0.0f), none);
+        refresh();
+        const auto& c = model.lastApplied;
+        check ("track view: the edge of an event's last protected area dragged over the one before it is taken (not refused, not another event's area)",
+               model.applyCalls == applies + 1 && c.kind == EditCommand::Kind::resizeArea && c.eventId == 6 && c.area == 2
+                   && model.others[0].areas.size() == 2 && model.others[1].areas.size() == 1 && std::abs (model.others[1].areas[0].t0 - 1.0) < 1.0e-9,
+               String (model.applyCalls - applies) + " edits, kind " + String ((int) c.kind) + ", event " + String ((int) c.eventId) + ", area " + String (c.area)
+                   + "; areas " + String ((int) model.others[0].areas.size()) + " / " + String ((int) model.others[1].areas.size()));
+        canvas.setTool (EditTool::select);
+        panel.setTrackView (false);
+    }
+
+    {
+        // a new protected area is committed and its render still to come: the areas shown are the model's by then, not those of the
+        // state before it
+        StringArray bad;
+        for (int how = 0; how < 3; ++how)
+        {
+            auto ev = sampleEvent();
+            ev.areas = { { 0.4, 0.8, 0.4, 0.8 }, { 3.0, 3.4, 3.0, 3.4 } };
+            begin (ev);
+            canvas.setTool (EditTool::protect);
+            const float y = canvas.plotArea().getCentreY();
+            auto at = [&] (double u) { return Point<float> (canvas.xForTime (u), y); };
+            auto drag = [&] (double a, double b)
+            {
+                canvas.beginGesture (at (a), none);
+                canvas.dragGesture (at (b), none);
+                canvas.endGesture (at (b), none);
+                refresh();
+            };
+            model.holdBack = true;
+            if (how < 2)
+                drag (1.6, 2.0);                    // beside the others
+            else
+                drag (1.2, 0.6);                    // into the first: the model joins the two
+            if (how == 0)
+            {
+                canvas.beginGesture (at (3.2), none);
+                canvas.endGesture (at (3.2), none);
+                key (KeyPress::deleteKey);
+            }
+            else
+                canvas.beginGesture (at (3.2), none, 2);
+            model.holdBack = false;
+            model.publish();
+            refresh();
+            String left;
+            for (const auto& a : model.ev.areas)
+                left << String (a.t0, 2) << "-" << String (a.t1, 2) << " ";
+            const bool ok = how < 2 ? model.ev.areas.size() == 2 && std::abs (model.ev.areas[0].t0 - 0.4) < 1.0e-6 && std::abs (model.ev.areas[1].t0 - 1.6) < 0.01
+                                    : model.ev.areas.size() == 1 && std::abs (model.ev.areas[0].t0 - 0.4) < 1.0e-6 && std::abs (model.ev.areas[0].t1 - 1.2) < 0.05;
+            if (! ok || shown().protectedAreas.size() != model.ev.areas.size())
+                bad.add (String (how == 0 ? "Delete" : how == 1 ? "double-click" : "joined, double-click") + ": left " + left);
+            canvas.setTool (EditTool::select);
+        }
+        check ("the last protected area deleted while the render of a new one before it is still to come: that one goes, the others stay",
+               bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        // Esc, and the next drag before the window heard that the preview is gone
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        const double centre = shown().notes[3].centre;
+        const float lane = canvas.laneHeight();
+        auto c = canvas.noteBox (3).getCentre();
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -2.0f * lane), none);
+        refresh();
+        key (KeyPress::escapeKey);
+        c = canvas.noteBox (3).getCentre();                 // (still where the dropped drag had it)
+        canvas.beginGesture (c, none);
+        canvas.dragGesture (c.translated (0.0f, -1.0f * lane), none);
+        refresh();
+        canvas.dragGesture (c.translated (0.0f, -1.1f * lane), none);
+        canvas.endGesture (c.translated (0.0f, -1.1f * lane), none);
+        refresh();
+        check ("a drag begun right after Esc measures from the note as it is without the dropped drag", change().index == 3
+                   && std::abs (change().centre - centre - 100.0) < 60.0, "from " + String (centre, 1) + " to " + String (change().centre, 1));
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ the inspector: a value's drag that was ended, an open box
+    {
+        StringArray bad;
+        for (int how = 0; how < 2; ++how)
+        {
+            begin (sampleEvent());
+            split (8);
+            canvas.setSelection ({ 9 });
+            refresh();
+            const int applies = model.applyCalls;
+            insp.pitchValue.onDrag (10.0f, false);
+            refresh();
+            const bool ran = canvas.isDragging();
+            if (how == 0)
+                key ('Z', ctrl);                            // the split goes, and with it the note
+            else
+                key (KeyPress::escapeKey);
+            refresh();
+            insp.pitchValue.onDrag (20.0f, false);          // the button is still held
+            refresh();
+            const bool still = canvas.isDragging();
+            insp.pitchValue.onDragEnd();
+            refresh();
+            if (! ran || still || model.applyCalls != applies || ! inRange())
+                bad.add (String (how == 0 ? "Ctrl+Z" : "Esc") + (still ? ": the drag began again" : "") + ", " + String (model.applyCalls - applies)
+                         + " edits, selection " + listed (canvas.getSelection()) + " of " + String ((int) shown().notes.size()));
+            if (! inRange())
+                canvas.setSelection ({});
+            // the next drag works
+            canvas.setSelection ({ 2 });
+            refresh();
+            insp.pitchValue.onDrag (10.0f, false);
+            insp.pitchValue.onDragEnd();
+            refresh();
+            if (model.applyCalls != applies + 1 + (still ? 1 : 0))
+                bad.add (String (how == 0 ? "Ctrl+Z" : "Esc") + ": the next drag made " + String (model.applyCalls - applies) + " edits");
+        }
+        check ("Esc or Ctrl+Z during the drag of a value in the inspector ends it: the rest of the held drag does nothing, the next one works",
+               bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        // a value box is open when the notes change
+        begin (sampleEvent());
+        split (1);
+        canvas.setSelection ({ 5 });
+        refresh();
+        const double t0 = shown().notes[5].t0;
+        int applies = model.applyCalls;
+        insp.centValue.showEditor();
+        if (auto* ed = insp.centValue.getCurrentTextEditor())
+            ed->setText ("17", false);
+        model.undo();
+        refresh();
+        insp.centValue.hideEditor (false);
+        settle();
+        refresh();
+        const auto ch = change();
+        const bool followed = model.applyCalls == applies + 1 && ch.index == 4 && std::abs (ch.t0 - t0) < 1.0e-9;
+        // ... or another note is chosen before the box is left (a window without the keyboard: the click does not close it)
+        canvas.setSelection ({ 2 });
+        refresh();
+        applies = model.applyCalls;
+        insp.pitchValue.showEditor();
+        if (auto* ed = insp.pitchValue.getCurrentTextEditor())
+            ed->setText ("C5", false);
+        canvas.setSelection ({ 6 });
+        refresh();
+        insp.pitchValue.hideEditor (false);
+        settle();
+        refresh();
+        const auto ch2 = change();
+        const bool own = model.applyCalls == applies + 1 && ch2.index == 2;
+        // ... or the note is gone
+        split (3);
+        canvas.setSelection ({ 4 });
+        refresh();
+        insp.pitchValue.showEditor();
+        if (auto* ed = insp.pitchValue.getCurrentTextEditor())
+            ed->setText ("C5", false);
+        model.undo();
+        refresh();
+        canvas.setSelection ({ 1 });
+        refresh();
+        applies = model.applyCalls;
+        insp.pitchValue.hideEditor (false);
+        settle();
+        refresh();
+        check ("a value typed goes to the notes its box was opened for: the split before them undone, another note chosen since, or nowhere once they are gone",
+               followed && own && model.applyCalls == applies,
+               String (followed ? "" : "undone: note " + String (ch.index) + "; ") + (own ? "" : "chosen since: note " + String (ch2.index) + "; ")
+                   + String (model.applyCalls - applies) + " edits with the note gone");
+    }
+
+    //------------------------------------------------------------------ 음정 맞춤 and the menus
+    {
+        begin (sampleEvent());
+        canvas.setSelection ({});
+        // the pitch of note 7 by hand, then a split of note 0: both can be undone from the header while the panel is open
+        canvas.setSelection ({ 7 });
+        key (KeyPress::upKey);
+        refresh();
+        split (0);
+        canvas.setSelection ({});
+        panel.openPitchMacro();
+        ui::PitchMacro m;
+        m.selectionOnly = false;
+        m.centrePct = 50.0;
+        m.includeEdited = true;
+        panel.macroPanel.setMacro (m);
+        refresh();
+        refresh();
+        model.undo();                                       // (the split: every index is one less)
+        refresh();
+        refresh();
+        model.undo();                                       // (the step up: note 7 is where it was)
+        refresh();
+        refresh();
+        const bool open = panel.macroPanel.isVisible();
+        const auto before = model.ev.build();
+        click (panel.macroPanel.applyButton);
+        refresh();
+        StringArray bad;
+        const auto& c = model.lastApplied;
+        if (c.kind != EditCommand::Kind::correctPitch)
+            bad.add ("nothing applied");
+        for (const auto& ch : c.changes)
+        {
+            if (ch.index < 0 || ch.index >= (int) before->notes.size() || std::abs (before->notes[(size_t) ch.index].t0 - ch.t0) > 1.0e-9)
+            {
+                bad.add ("note " + String (ch.index) + " at " + String (ch.t0, 3));
+                continue;
+            }
+            const auto& n = before->notes[(size_t) ch.index];
+            const double target = 100.0 * std::round (n.centre / 100.0), half = n.centre + 0.5 * (target - n.centre);
+            if (std::abs (ch.centre - half) > 0.02)
+                bad.add ("note " + String (ch.index) + " to " + String (ch.centre, 2) + ", wanted " + String (half, 2));
+        }
+        check ("음정 맞춤 open while two steps are undone: its result is made from the notes as they are now",
+               open && bad.isEmpty() && (int) c.changes.size() == panel.macroPanel.changedNotes(), String ((int) c.changes.size()) + " notes; " + bad.joinIntoString (", "));
+        if (panel.macroPanel.isVisible())
+            panel.macroPanel.close (false);
+    }
+    {
+        // the track view: another track is chosen in the list (the panel's shade does not cover it)
+        auto middle = p2Event();
+        middle.count = 3;
+        begin (middle, { otherEvent (6, 0, 4.0, 4.5, -200.0, 5), otherEvent (8, 2, 20.0, 5.0, 300.0, 6) });
+        panel.setTrackView (true);
+        refresh();
+        refresh();
+        panel.openPitchMacro();
+        refresh();
+        const bool opened = panel.macroPanel.isVisible();
+        auto other = sampleEvent();
+        other.id = 21;
+        model.startEditing (other);
+        model.trackViewOn = true;
+        model.publish();
+        refresh();
+        refresh();
+        check ("음정 맞춤 open in the track view and another event chosen: the panel closes with nothing applied (as in the event view)",
+               opened && ! panel.macroPanel.isVisible() && ! canvas.isDragging() && ! canvas.isModal());
+        if (panel.macroPanel.isVisible())
+            panel.macroPanel.close (false);
+        panel.setTrackView (false);
+    }
+    {
+        // a menu is open while another event is shown
+        begin (sampleEvent());
+        canvas.setSelection ({ 3 });
+        refresh();
+        (void) insp.createResetMenu();
+        auto other = sampleEvent();
+        other.id = 21;
+        model.ev = other;
+        model.publish();
+        refresh();
+        int applies = model.applyCalls;
+        insp.resetMenuChosen (10);                          // 이 이벤트의 편집 모두
+        bool kept = model.applyCalls == applies;
+        const auto text = said();
+        begin (sampleEvent());
+        canvas.setSelection ({ 3 });
+        refresh();
+        (void) insp.createResetMenu();
+        model.ev = other;
+        model.publish();
+        refresh();
+        canvas.setSelection ({ 1 });
+        refresh();
+        applies = model.applyCalls;
+        insp.resetMenuChosen (1);                           // 음높이
+        kept = kept && model.applyCalls == applies;
+        // ... the list of edits that did not fit
+        auto torn = sampleEvent();
+        torn.orphans = { { 1.0, 1.4, 6900.0, prop::centre } };
+        begin (torn);
+        (void) panel.createOrphanMenu();
+        auto torn2 = torn;
+        torn2.id = 22;
+        model.ev = torn2;
+        model.publish();
+        refresh();
+        applies = model.applyCalls;
+        panel.orphanMenuChosen (1);
+        const bool orphans = model.applyCalls == applies && model.ev.orphans.size() == 1;
+        // both work on the event they were opened for
+        (void) panel.createOrphanMenu();
+        panel.orphanMenuChosen (1);
+        refresh();
+        const bool cleared = model.applyCalls == applies + 1 && model.ev.orphans.empty();
+        (void) insp.createResetMenu();
+        insp.resetMenuChosen (10);
+        check ("종류별로 되돌리기 and [목록], opened for one event and answered when another one is shown, change nothing and say so; answered in time they work",
+               kept && orphans && cleared && model.applyCalls == applies + 2 && text.contains (ko (u8"다른 이벤트")),
+               String (kept ? "" : "reset another event; ") + (orphans ? "" : "cleared another event's list; ") + text);
+    }
+    {
+        // the menu of the scale's kinds answered after its panel closed: the grid stays the event's
+        begin (sampleEvent());
+        panel.openScaleChooser();
+        refresh();
+        panel.scaleChooser.close (false);
+        panel.scaleChooser.typeMenuChosen ((int) EditScale::Type::major);
+        refresh();
+        check ("the kinds of scale chosen after the panel closed leave the grid as it is", ! canvas.gridScale().isSet(), scaleName (canvas.gridScale()));
+        canvas.setPreviewScale (nullptr);
+    }
+
+    model.stopEditing();
+    model.state = sampleState();
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+}
+
+//==============================================================================
 /** The play position (its line, the ruler, the button), cents, and the keys that take manual edits back. */
 static void playAndCentTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
                               const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
@@ -6834,7 +7504,7 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
 int main (int argc, char* argv[])
 {
     ScopedJuceInitialiser_GUI init;
-    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|play|simple|marks]"); return 1; }
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|play|simple|marks]"); return 1; }
     const String prefix (argv[1]);
     const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
     auto runs = [&part] (const char* name) { return part == "all" || part == name; };
@@ -7864,6 +8534,8 @@ int main (int argc, char* argv[])
         noteEditorP2Tests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("use"))
         noteEditorUseTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("changes"))
+        noteEditorChangeTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("play"))
         playAndCentTests (prefix, frame, view, model, applySize, settle, check);
 
@@ -7872,7 +8544,7 @@ int main (int argc, char* argv[])
     if (runs ("marks"))
         marksTests (prefix, frame, view, model, applySize, settle, check);
 
-    check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "play" ? 100 : 1000),
+    check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "changes" ? -1 : part == "play" ? 100 : 1000),
            String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));
 
     // the user's real settings must be untouched

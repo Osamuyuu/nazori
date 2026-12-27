@@ -92,6 +92,197 @@ namespace
         return f < 0.5f ? a : b;
     }
 
+    /** A note moved by 'off' seconds on both time axes (the track view shows an event from its start against the first
+        event's); the sentinels and infinities of an unknown or unlimited room stay. */
+    void shiftNote (EditNote& n, double off)
+    {
+        auto sh = [off] (double& v) { if (std::isfinite (v) && std::abs (v) < 1.0e8) v += off; };
+        for (double* v : { &n.t0, &n.t1, &n.u0, &n.u1, &n.autoU0, &n.autoU1, &n.onsetMin, &n.onsetFree, &n.onsetMax, &n.endMin,
+                           &n.endFree, &n.endMax, &n.frontMin, &n.frontMax, &n.backMin, &n.backMax })
+            sh (*v);
+        for (auto& h : n.timeHandles)
+        {
+            h.first += off;
+            h.second += off;
+        }
+    }
+
+    /** The free room of a note (every field of it) from another state of the note. */
+    void copyRoom (EditNote& to, const EditNote& from)
+    {
+        to.onsetMin = from.onsetMin;
+        to.onsetFree = from.onsetFree;
+        to.onsetMax = from.onsetMax;
+        to.endMin = from.endMin;
+        to.endFree = from.endFree;
+        to.endMax = from.endMax;
+        to.onsetMinWhy = from.onsetMinWhy;
+        to.onsetMaxWhy = from.onsetMaxWhy;
+        to.endMinWhy = from.endMinWhy;
+        to.endMaxWhy = from.endMaxWhy;
+        to.frontMin = from.frontMin;
+        to.frontMax = from.frontMax;
+        to.backMin = from.backMin;
+        to.backMax = from.backMax;
+        to.frontMinWhy = from.frontMinWhy;
+        to.frontMaxWhy = from.frontMaxWhy;
+        to.backMinWhy = from.backMinWhy;
+        to.backMaxWhy = from.backMaxWhy;
+    }
+
+    // the same note, the same protected area in another state of a view: a note is its event and the start of its input span
+    // (DESIGN_edit 5.3: it survives moves and edits), counted from the event's start (the track view's time 0 is its first
+    // event's start, which can change); its index is only its place in one state's list
+
+    constexpr double kSameTime = 1.0e-6;
+
+    uint64_t eventOf (const std::vector<uint64_t>& events, int i) noexcept
+    {
+        return i >= 0 && i < (int) events.size() ? events[(size_t) i] : 0;
+    }
+
+    double eventStart (const EditView& e, uint64_t event) noexcept
+    {
+        for (const auto& s : e.eventStarts)
+            if (s.first == event)
+                return s.second;
+        return 0.0;
+    }
+
+    /** The model's committed state as it is: no preview of a drag in it, and no newer commit still to be shown. */
+    bool isSettled (const EditView& e) noexcept { return e.previewSerial == 0 && ! e.pending; }
+
+    struct NoteKey
+    {
+        uint64_t event = 0;
+        double t0 = 0.0;
+        int index = -1;
+    };
+
+    std::vector<NoteKey> noteKeys (const EditView& e)
+    {
+        std::vector<NoteKey> keys;
+        keys.reserve (e.notes.size());
+        double start = 0.0;
+        for (int i = 0; i < (int) e.notes.size(); ++i)
+        {
+            const auto event = eventOf (e.noteEvents, i);
+            if (i == 0 || event != keys.back().event)
+                start = eventStart (e, event);
+            keys.push_back ({ event, e.notes[(size_t) i].t0 - start, i });
+        }
+        return keys;
+    }
+
+    /** Where each note of 'was' is in 'now', another state of the same view: its index there, -1 when it is gone. */
+    std::vector<int> notesIn (const EditView& was, const EditView& now)
+    {
+        auto before = [] (const NoteKey& a, const NoteKey& b) { return a.event != b.event ? a.event < b.event : a.t0 < b.t0; };
+        auto keys = noteKeys (now);
+        std::sort (keys.begin(), keys.end(), before);
+        std::vector<int> at;
+        at.reserve (was.notes.size());
+        for (const auto& k : noteKeys (was))
+        {
+            const auto it = std::lower_bound (keys.begin(), keys.end(), NoteKey { k.event, k.t0 - kSameTime, -1 }, before);
+            at.push_back (it != keys.end() && it->event == k.event && std::abs (it->t0 - k.t0) < kSameTime ? it->index : -1);
+        }
+        return at;
+    }
+
+    /** The protected area of 'event' that shares most time with [t0, t1] (input; -1: none). */
+    int areaWith (const EditView& e, uint64_t event, double t0, double t1)
+    {
+        int best = -1;
+        double shared = kSameTime;
+        for (int i = 0; i < (int) e.protectedAreas.size(); ++i)
+        {
+            const auto& a = e.protectedAreas[(size_t) i];
+            const double both = juce::jmin (a.t1, t1) - juce::jmax (a.t0, t0);
+            if (eventOf (e.areaEvents, i) == event && both > shared)
+            {
+                shared = both;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Where a protected area of 'was' is in 'now' (-1: gone). An edge moved, or the area beside it taken in, leave it the same. */
+    int areaIn (const EditView& was, int area, const EditView& now)
+    {
+        if (area < 0 || area >= (int) was.protectedAreas.size())
+            return -1;
+        const auto event = eventOf (was.areaEvents, area);
+        const auto& a = was.protectedAreas[(size_t) area];
+        const double off = eventStart (now, event) - eventStart (was, event);
+        return areaWith (now, event, a.t0 + off, a.t1 + off);
+    }
+
+    /** The track view's event whose span holds u, else the nearest (0 in an event's own view). */
+    uint64_t eventAt (const EditView& e, double u)
+    {
+        uint64_t best = 0;
+        double nearest = 1.0e18;
+        for (size_t i = 0; i < e.eventStarts.size() && i < e.eventSpans.size(); ++i)
+        {
+            const auto& sp = e.eventSpans[i];
+            const double dist = u < sp.first ? sp.first - u : u > sp.second ? u - sp.second : 0.0;
+            if (dist < nearest)
+            {
+                nearest = dist;
+                best = e.eventStarts[i].first;
+            }
+        }
+        return best;
+    }
+
+    /** The areas as the model keeps them: each event's in their order, those that overlap or touch as one
+        (TakeEdits::canonical). So an area of a drag's preview has the index there that it gets with the commit. */
+    void joinAreas (EditView& e)
+    {
+        struct Area { size_t event; EditArea a; };
+        std::vector<Area> all;
+        for (int i = 0; i < (int) e.protectedAreas.size(); ++i)
+        {
+            const auto event = eventOf (e.areaEvents, i);
+            size_t place = 0;
+            while (place < e.eventStarts.size() && e.eventStarts[place].first != event)
+                ++place;
+            all.push_back ({ place, e.protectedAreas[(size_t) i] });
+        }
+        std::stable_sort (all.begin(), all.end(), [] (const Area& x, const Area& y)
+                          { return x.event != y.event ? x.event < y.event : x.a.t0 < y.a.t0; });
+        const bool merged = ! e.areaEvents.empty();
+        e.protectedAreas.clear();
+        e.areaEvents.clear();
+        for (size_t i = 0; i < all.size(); ++i)
+        {
+            const auto& a = all[i].a;
+            if (i > 0 && all[i].event == all[i - 1].event && a.t0 <= e.protectedAreas.back().t1)
+            {
+                auto& b = e.protectedAreas.back();
+                b.t1 = juce::jmax (b.t1, a.t1);
+                b.u1 = juce::jmax (b.u1, a.u1);
+                continue;
+            }
+            e.protectedAreas.push_back (a);
+            if (merged)
+                e.areaEvents.push_back (all[i].event < e.eventStarts.size() ? e.eventStarts[all[i].event].first : 0);
+        }
+    }
+
+    /** The protected area a command is about: its event and its index there (in an event's own view: 0 and the index). */
+    void nameArea (EditCommand& c, const EditView& e, int area)
+    {
+        jassert (area >= 0 && area < (int) e.protectedAreas.size());
+        c.eventId = eventOf (e.areaEvents, area);
+        c.area = 0;
+        for (int i = 0; i < area; ++i)
+            if (eventOf (e.areaEvents, i) == c.eventId)
+                ++c.area;
+    }
+
     bool sameChange (const NoteChange& a, const NoteChange& b)
     {
         return a.index == b.index && a.set == b.set && a.reset == b.reset && a.centre == b.centre && a.driftPct == b.driftPct
@@ -528,16 +719,14 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
     if (e == base)
     {
         // the adapter polls: the same snapshot again; only an old preview after a commit may need dropping
-        if (awaiting && juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout)
-        {
-            awaiting = false;
-            preview.reset();
+        if (base != nullptr && modelCaughtUp())
             repaint();
-        }
         return;
     }
     const auto previous = base;
+    const std::shared_ptr<const EditView> shownBefore = preview != nullptr ? std::shared_ptr<const EditView> (preview) : base;
     base = std::move (e);
+    bool selectionMoved = false;
     roomed = roomedFrom = nullptr;          // rooms asked for the previous state are not this one's
     attackAsked.clear();
     attackRequests = 0;
@@ -545,7 +734,7 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
     {
         drag = {};
         preview.reset();
-        awaiting = false;
+        awaiting = dropping = false;
         selection.clear();
         selectedArea = anchorNote = -1;
         playhead.viewMoved();
@@ -562,7 +751,13 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         lastPreviewSerial = 0;
         drag = {};
         preview.reset();
+        ++externalChanges;
     }
+    modelCaughtUp();
+    // the same view with other notes (an undo, a split, another event of the track analysed): every note held here, the
+    // selection's and a drag's, is found again in the new list
+    if (previous != nullptr && previous->eventId == base->eventId)
+        selectionMoved = followNotes (*previous);
     if (base->eventId != fittedEvent || ! fitted)
     {
         // another event: its own view and selection
@@ -572,8 +767,9 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         fitted = false;
         opened.reset();
         selection.clear();
-        selectedArea = anchorNote = -1;
-        awaiting = false;
+        selectedArea = anchorNote = hoverNote = -1;
+        selectionMoved = false;             // (the panel shows the new event's anyway)
+        awaiting = dropping = false;
         preview.reset();
         askedFrom.reset();
         if (const auto place = places.find (fittedEvent); place != places.end())
@@ -590,29 +786,36 @@ void NoteEditorView::setEdit (std::shared_ptr<const EditView> e, const Context& 
         fitEvent();                         // the first notes of an event opened while it was analysed: a low voice lies
                                             // outside the range shown without notes
     }
-    else if (previous != nullptr && ! isDragging())
-        keepSelection (*previous, *base);
-
-    if (isDragging())
-    {
-        // the composed result of the newest preview of this drag replaces the local preview (DESIGN_edit 8.3)
-        if (lastPreviewSerial != 0 && base->previewSerial == lastPreviewSerial)
-            preview.reset();
-    }
-    else if (awaiting && ((base->revision != awaitRevision && ! base->pending)
-                          || juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout))
-    {
-        // the commit arrived (a newer revision), or the model did not take it: show the model's view
-        awaiting = false;
+    // the composed result of the newest preview of this drag replaces the local preview (DESIGN_edit 8.3)
+    if (isDragging() && lastPreviewSerial != 0 && base->previewSerial == lastPreviewSerial)
         preview.reset();
-    }
-    if (selectedArea >= (int) base->protectedAreas.size())
-        selectedArea = -1;
+    if (shownBefore != nullptr && shownBefore->eventId == base->eventId)
+        selectedArea = areaIn (*shownBefore, selectedArea, *shownEdit());
+    if (selectionMoved && onSelectionChanged)
+        onSelectionChanged();
     checkAsked();
     updateScrollBars();
     playhead.viewMoved();
     changed (false);
     repaint();
+}
+
+bool NoteEditorView::modelCaughtUp()
+{
+    if (! awaiting && ! dropping)
+        return false;
+    // the commit arrived (a newer revision), or the model did not take it; the dropped preview is out of the model's view
+    const bool late = juce::Time::getMillisecondCounter() - awaitSince > awaitTimeout;
+    if (late || (base->revision != awaitRevision && ! base->pending))
+        awaiting = false;
+    if (late || base->previewSerial == 0)
+        dropping = false;
+    if (awaiting || dropping || (isDragging() && drag.moved))
+        return false;                       // (a drag that runs has a preview of its own)
+    if (isDragging() && preview != nullptr)
+        drag.base = base;                   // (pressed on that preview, not moved yet)
+    preview.reset();
+    return true;
 }
 
 const EditScale& NoteEditorView::gridScale() const noexcept
@@ -1190,28 +1393,218 @@ void NoteEditorView::selectAll()
     setSelection (std::move (all));
 }
 
-void NoteEditorView::keepSelection (const EditView& previous, const EditView& now)
+std::vector<int> NoteEditorView::notesNow (const EditView& was, const std::vector<int>& notes) const
 {
-    // notes are identified by their input span's start (DESIGN_edit 5.3): it survives moves and edits
-    std::vector<int> kept;
-    for (int i : selection)
+    std::vector<int> found;
+    if (base == nullptr || was.eventId != base->eventId)
+        return found;
+    const auto at = notesIn (was, *base);
+    for (int i : notes)
+        if (i >= 0 && i < (int) at.size() && at[(size_t) i] >= 0)
+            found.push_back (at[(size_t) i]);
+    std::sort (found.begin(), found.end());
+    return found;
+}
+
+bool NoteEditorView::followNotes (const EditView& was)
+{
+    const auto at = notesIn (was, *base);
+    bool same = was.notes.size() == base->notes.size() && was.eventStarts == base->eventStarts;
+    for (int i = 0; same && i < (int) at.size(); ++i)
+        same = at[(size_t) i] == i;
+    if (! same)
     {
-        if (i < 0 || i >= (int) previous.notes.size())
+        auto now = [&at] (int i) { return i >= 0 && i < (int) at.size() ? at[(size_t) i] : -1; };
+        // the track view's time 0 is its first event's start: with another one the notes stay where they are on screen
+        const double origin = was.eventId == kTrackViewId ? was.songStart - base->songStart : 0.0;
+        if (origin != 0.0)
+        {
+            viewU0 += origin;
+            drag.startU += origin;
+            clampView();
+            followView();
+            askedFrom.reset();              // (its times are the old ones)
+        }
+        std::vector<std::pair<int, double>> asked;
+        for (const auto& a : askedTimes)
+            if (const int i = now (a.first); i >= 0)
+                asked.push_back ({ i, base->notes[(size_t) i].t0 });
+        askedTimes = std::move (asked);
+        anchorNote = now (anchorNote);
+        hoverNote = now (hoverNote);
+        const auto before = std::exchange (selection, notesNow (was, selection));
+        if (isDragging())
+        {
+            if (! followDrag (at))
+                endLostDrag();
+        }
+        else
+        {
+            if (preview != nullptr)
+                preview = withValuesOf (*preview, at);      // (a finished drag's: modelCaughtUp)
+            if (origin != 0.0 && autoFit)
+                fitEvent();
+        }
+        return selection != before;
+    }
+    // an edge of a protected area is dragged: the areas can be others too (in a state with neither the drag's preview in it nor a
+    // commit still to come)
+    if ((drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd) && isSettled (*base) && ! followDrag (at))
+        endLostDrag();
+    if (! isDragging() || drag.base == nullptr || ! isSettled (*base))
+        return false;
+    // an edit made outside the view (the inspector's, 음정 맞춤's) goes on from what an undo, or a commit that was on its way, made
+    if (drag.kind == DragKind::external && base->revision != drag.base->revision)
+    {
+        drag.base = base;
+        lastPreviewCommand = {};            // (the model dropped its preview with it)
+        ++externalChanges;
+        buildPreview();
+        sendPreview();
+    }
+    return false;
+}
+
+void NoteEditorView::endLostDrag()
+{
+    if (drag.kind == DragKind::external)
+        ++externalChanges;
+    cancelGesture();
+}
+
+bool NoteEditorView::followDrag (const std::vector<int>& at)
+{
+    const auto held = drag.base;
+    if (held == nullptr || held->notes.size() != at.size())
+        return false;
+    // the same note, as long as it was
+    auto now = [&] (int i)
+    {
+        if (i < 0 || i >= (int) at.size() || at[(size_t) i] < 0)
+            return -1;
+        const auto& a = held->notes[(size_t) i];
+        const auto& b = base->notes[(size_t) at[(size_t) i]];
+        return std::abs ((b.t1 - b.t0) - (a.t1 - a.t0)) < kSameTime ? at[(size_t) i] : -1;
+    };
+    auto d = drag;
+    for (int& i : d.notes)
+        if ((i = now (i)) < 0)
+            return false;
+    if (d.note >= 0 && (d.note = now (d.note)) < 0)
+        return false;
+    for (auto& ch : d.command.changes)
+    {
+        const int i = now (ch.index);
+        if (i < 0)
+            return false;
+        const double off = base->notes[(size_t) i].t0 - held->notes[(size_t) ch.index].t0;
+        for (double* v : { &ch.t0, &ch.t1, &ch.onsetOut, &ch.endOut })
+            *v += off;
+        for (auto& h : ch.timeHandles)
+        {
+            h.first += off;
+            h.second += off;
+        }
+        ch.index = i;
+    }
+    if ((d.kind == DragKind::areaStart || d.kind == DragKind::areaEnd) && isSettled (*base)
+        && (d.area = areaIn (*held, d.area, *base)) < 0)
+        return false;
+    std::vector<int> band;
+    for (int i : d.bandBase)
+        if (i >= 0 && i < (int) at.size() && at[(size_t) i] >= 0)
+            band.push_back (at[(size_t) i]);
+    d.bandBase = std::move (band);
+    d.base = withValuesOf (*held, at);
+    d.roomsAsked = false;                   // (asked again where the new state does not carry it)
+    drag = std::move (d);
+    if (drag.kind == DragKind::external)
+    {
+        ++externalChanges;
+        buildPreview();
+        sendPreview();
+    }
+    else if (drag.moved)
+        dragTo (drag.now, drag.mods, false);
+    else if (preview != nullptr)
+        preview = withValuesOf (*preview, at);
+    return true;
+}
+
+std::shared_ptr<EditView> NoteEditorView::withValuesOf (const EditView& was, const std::vector<int>& at) const
+{
+    auto out = std::make_shared<EditView> (*base);
+    struct Moved { int from, to; double off; };
+    std::vector<Moved> moved;               // the notes whose curve is another one now
+    auto next = [&at] (int i, int by) { return i + by >= 0 && i + by < (int) at.size() ? at[(size_t) (i + by)] : -1; };
+    for (int i = 0; i < (int) at.size() && i < (int) was.notes.size(); ++i)
+    {
+        const int j = at[(size_t) i];
+        if (j < 0)
             continue;
-        const double t0 = previous.notes[(size_t) i].t0;
-        auto it = std::lower_bound (now.notes.begin(), now.notes.end(), t0 - 1.0e-6,
-                                    [] (const EditNote& n, double t) { return n.t0 < t; });
-        if (it != now.notes.end() && std::abs (it->t0 - t0) < 1.0e-6)
-            kept.push_back ((int) (it - now.notes.begin()));
+        const auto& o = was.notes[(size_t) i];
+        const auto& n = base->notes[(size_t) j];
+        const double off = n.t0 - o.t0;
+        if (std::abs (n.t1 - o.t1 - off) >= kSameTime)
+            continue;                       // (another note begins there now)
+        auto& to = out->notes[(size_t) j];
+        to = o;
+        shiftNote (to, off);
+        // what it has with the notes beside it is as they are now
+        to.softBefore = n.softBefore;
+        to.softAfter = n.softAfter;
+        to.transitionWorks = n.transitionWorks;
+        if (next (i, -1) != j - 1 || (next (i, 1) != j + 1 && j + 1 < (int) base->notes.size()))
+            copyRoom (to, n);
+        if (to.u0 != n.u0 || to.u1 != n.u1 || to.centre != n.centre || to.driftPct != n.driftPct || to.vibratoPct != n.vibratoPct)
+            moved.push_back ({ i, j, off });
     }
-    if (kept != selection)
+    if (! isSettled (*base))
     {
-        selection = kept;
-        if (onSelectionChanged)
-            onSelectionChanged();
+        // (the new state shows the protected areas as dragged, or as they were before a commit)
+        out->protectedAreas = was.protectedAreas;
+        out->areaEvents = was.areaEvents;
+        for (int i = 0; i < (int) out->protectedAreas.size(); ++i)
+        {
+            const auto event = eventOf (out->areaEvents, i);
+            const double off = eventStart (*base, event) - eventStart (was, event);
+            auto& a = out->protectedAreas[(size_t) i];
+            for (double* v : { &a.t0, &a.t1, &a.u0, &a.u1 })
+                *v += off;
+        }
+        for (int i = 0; i < (int) base->areaEvents.size(); ++i)
+            if (std::none_of (was.eventStarts.begin(), was.eventStarts.end(), [&] (const auto& s) { return s.first == base->areaEvents[(size_t) i]; }))
+            {
+                out->protectedAreas.push_back (base->protectedAreas[(size_t) i]);
+                out->areaEvents.push_back (base->areaEvents[(size_t) i]);
+            }
     }
-    if (anchorNote >= (int) now.notes.size())
-        anchorNote = -1;
+    auto& cv = out->curves;
+    const auto& old = was.curves;
+    if (! (cv.step > 0.0 && old.step > 0.0))
+        return out;
+    auto points = [&cv] (double u0, double u1, const std::function<void (size_t)>& f)
+    {
+        const auto k0 = (size_t) juce::jmax (0.0, std::ceil ((u0 - cv.start) / cv.step));
+        const auto k1 = (size_t) juce::jmax (0.0, std::floor ((u1 - cv.start) / cv.step));
+        for (size_t k = k0; k <= k1 && k < cv.size(); ++k)
+            f (k);
+    };
+    auto put = [] (std::vector<float>& v, size_t k, float x) { if (k < v.size()) v[k] = x; };
+    for (const auto& m : moved)
+        points (base->notes[(size_t) m.to].u0, base->notes[(size_t) m.to].u1, [&] (size_t k)
+        {
+            put (cv.corrected, k, std::numeric_limits<float>::quiet_NaN());
+            put (cv.original, k, std::numeric_limits<float>::quiet_NaN());
+        });
+    for (const auto& m : moved)
+        points (was.notes[(size_t) m.from].u0 + m.off, was.notes[(size_t) m.from].u1 + m.off, [&] (size_t k)
+        {
+            const double x = (cv.start + (double) k * cv.step - m.off - old.start) / old.step;
+            put (cv.corrected, k, sampleAt (old.corrected, x));
+            put (cv.original, k, sampleAt (old.original, x));
+        });
+    return out;
 }
 
 void NoteEditorView::selectFromClick (int note, juce::ModifierKeys mods)
@@ -1393,24 +1786,7 @@ std::shared_ptr<const EditView> NoteEditorView::withRooms (std::shared_ptr<const
         if (copy == nullptr)
             copy = std::make_shared<EditView> (*e);
         auto& c = copy->notes[(size_t) i];
-        c.onsetMin = n.onsetMin;
-        c.onsetFree = n.onsetFree;
-        c.onsetMax = n.onsetMax;
-        c.endMin = n.endMin;
-        c.endFree = n.endFree;
-        c.endMax = n.endMax;
-        c.onsetMinWhy = n.onsetMinWhy;
-        c.onsetMaxWhy = n.onsetMaxWhy;
-        c.endMinWhy = n.endMinWhy;
-        c.endMaxWhy = n.endMaxWhy;
-        c.frontMin = n.frontMin;
-        c.frontMax = n.frontMax;
-        c.backMin = n.backMin;
-        c.backMax = n.backMax;
-        c.frontMinWhy = n.frontMinWhy;
-        c.frontMaxWhy = n.frontMaxWhy;
-        c.backMinWhy = n.backMinWhy;
-        c.backMaxWhy = n.backMaxWhy;
+        copyRoom (c, n);
     }
     return copy != nullptr ? std::shared_ptr<const EditView> (copy) : e;
 }
@@ -1845,7 +2221,7 @@ void NoteEditorView::beginGesture (juce::Point<float> pos, juce::ModifierKeys mo
     drag.startU = timeForX (pos.x);
     drag.startC = centsForY (pos.y);
     drag.mods = mods;
-    drag.base = (awaiting && preview != nullptr) ? std::shared_ptr<const EditView> (preview) : roomBase();
+    drag.base = preview != nullptr ? std::shared_ptr<const EditView> (preview) : roomBase();   // (a finished drag's: modelCaughtUp)
     drag.note = hit.note;
     drag.area = hit.area;
     const bool editing = canEdit();
@@ -2089,10 +2465,11 @@ void NoteEditorView::dragTo (juce::Point<float> pos, juce::ModifierKeys mods, bo
     {
         // back where it started: no change (DESIGN_edit 5.5: such a drag makes no undo step); the preview goes
         drag.command = {};
-        preview.reset();
+        showDragBase();
         neighbourPreview.clear();
         clamped = false;
         sendPreview();
+        lastPreviewSerial = 0;
         setFeedback ({}, false);
         repaint();
         return;
@@ -2246,7 +2623,8 @@ void NoteEditorView::dragTo (juce::Point<float> pos, juce::ModifierKeys mods, bo
             const double u0 = juce::jlimit (0.0, juce::jmax (0.0, e.length), juce::jmin (a, b));
             const double u1 = juce::jlimit (0.0, juce::jmax (0.0, e.length), juce::jmax (a, b));
             c.kind = drag.kind == DragKind::newArea ? EditCommand::Kind::protect : EditCommand::Kind::resizeArea;
-            c.area = drag.kind == DragKind::newArea ? -1 : drag.area;
+            if (drag.kind != DragKind::newArea)
+                nameArea (c, e, drag.area);
             c.u0 = u0;
             c.u1 = u1;
             // input time: through the notes' spans where the area touches them (the model maps it exactly)
@@ -2435,12 +2813,7 @@ void NoteEditorView::finishDrag()
     if (kind == DragKind::band || kind == DragKind::pending || ! drag.moved || drag.base == nullptr
         || drag.command.isEmpty() || changesNothing (drag.command, *drag.base))
     {
-        if (drag.previews > 0 && ! lastPreviewCommand.isEmpty())
-            dropPreview();
-        lastPreviewCommand = {};
-        preview.reset();
-        drag = {};
-        lastPreviewSerial = 0;
+        leaveDrag();
         changed();
         repaint();
         return;
@@ -2451,10 +2824,11 @@ void NoteEditorView::finishDrag()
     const uint32_t serial = drag.previews > 0 && ! lastPreviewCommand.isEmpty() && sameEdit (c, lastPreviewCommand)
                                 ? lastPreviewSerial : 0;
     lastPreviewCommand = {};                // the commit replaces the model's preview
-    awaitRevision = drag.base->revision;
+    awaitRevision = base->revision;
     awaitSince = juce::Time::getMillisecondCounter();
     awaitTimeout = 1500;
     awaiting = true;
+    dropping = false;                       // (the commit ends the model's preview)
     drag = {};
     lastPreviewSerial = 0;
     applyWithSerial (c, serial);
@@ -2467,14 +2841,56 @@ void NoteEditorView::cancelGesture()
     seeking = false;
     if (drag.kind == DragKind::none)
         return;
+    leaveDrag();
+    setFeedback ({}, false);
+    repaint();
+}
+
+void NoteEditorView::showDragBase()
+{
+    if (drag.base == nullptr)
+        return;
+    if (drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd)
+        selectedArea = drag.area;
+    preview = std::make_shared<EditView> (*drag.base);
+}
+
+void NoteEditorView::leaveDrag()
+{
     if (drag.previews > 0 && ! lastPreviewCommand.isEmpty())
         dropPreview();
     lastPreviewCommand = {};
-    drag = {};
-    preview.reset();
     lastPreviewSerial = 0;
-    setFeedback ({}, false);
-    repaint();
+    if (drag.moved && drag.base != nullptr && base != nullptr)
+    {
+        if (base->previewSerial != 0 && drag.base->previewSerial == 0 && ! dropping)
+        {
+            dropping = true;
+            if (! awaiting)
+            {
+                awaitSince = juce::Time::getMillisecondCounter();
+                awaitTimeout = 1500;
+            }
+        }
+        if (awaiting || dropping)
+            showDragBase();
+        else
+        {
+            if (drag.kind == DragKind::areaStart || drag.kind == DragKind::areaEnd)
+                selectedArea = areaIn (*drag.base, drag.area, *base);
+            preview.reset();
+        }
+    }
+    drag = {};
+}
+
+void NoteEditorView::beginExternal()
+{
+    if (isDragging())
+        cancelGesture();
+    drag = {};
+    drag.kind = DragKind::external;
+    drag.base = preview != nullptr ? std::shared_ptr<const EditView> (preview) : roomBase();
 }
 
 void NoteEditorView::previewExternal (const EditCommand& c)
@@ -2482,13 +2898,7 @@ void NoteEditorView::previewExternal (const EditCommand& c)
     if (! canEdit())
         return;
     if (drag.kind != DragKind::external)
-    {
-        if (isDragging())
-            cancelGesture();
-        drag = {};
-        drag.kind = DragKind::external;
-        drag.base = roomBase();
-    }
+        beginExternal();
     drag.moved = true;
     drag.command = c;
     buildPreview();
@@ -2523,9 +2933,10 @@ void NoteEditorView::doubleClick (juce::Point<float> pos, juce::ModifierKeys mod
     {
         if (hit.area >= 0)
         {
+            e = shownEdit();                // (a commit on its way: its areas are shown and are the model's, not those of 'base')
             EditCommand c;
             c.kind = EditCommand::Kind::unprotect;
-            c.area = hit.area;
+            nameArea (c, *e, hit.area);
             const auto& a = e->protectedAreas[(size_t) hit.area];
             c.t0 = a.t0;
             c.t1 = a.t1;
@@ -2772,6 +3183,19 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
                || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey
                || code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey;
     }
+    if (isDragging())
+    {
+        // the mouse button is down: an undo or redo ends the drag first (its notes can be gone with it); a press that has not moved
+        // is a click and over; what edits or selects does not run on the notes under a drag
+        const bool history = mods.isCommandDown() && (code == 'Z' || code == 'Y');
+        const bool edits = code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey || code == juce::KeyPress::upKey
+                           || code == juce::KeyPress::downKey || code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey
+                           || (mods.isCommandDown() && code == 'A');
+        if (history || (edits && ! drag.moved && drag.kind != DragKind::external))
+            cancelGesture();
+        else if (edits)
+            return true;
+    }
     if (mods.isCommandDown())
     {
         if (code == 'Z')
@@ -2825,7 +3249,7 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
         const auto* e = base.get();
         if (e == nullptr)
             return false;
-        if (tool == EditTool::protect && selectedArea >= 0 && selectedArea < (int) e->protectedAreas.size())
+        if (const auto* shown = shownEdit(); tool == EditTool::protect && selectedArea >= 0 && selectedArea < (int) shown->protectedAreas.size())
         {
             if (! canEdit())
             {
@@ -2834,8 +3258,8 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
             }
             EditCommand c;
             c.kind = EditCommand::Kind::unprotect;
-            c.area = selectedArea;
-            const auto& a = e->protectedAreas[(size_t) selectedArea];
+            nameArea (c, *shown, selectedArea);         // (as it is shown: 'base' can be the state before the last commit)
+            const auto& a = shown->protectedAreas[(size_t) selectedArea];
             c.t0 = a.t0;
             c.t1 = a.t1;
             c.u0 = a.u0;
@@ -3174,11 +3598,16 @@ void NoteEditorView::buildPreview()
     else if (cmd.kind == EditCommand::Kind::protect)
     {
         p->protectedAreas.push_back ({ cmd.t0, cmd.t1, cmd.u0, cmd.u1 });
-        std::sort (p->protectedAreas.begin(), p->protectedAreas.end(),
-                   [] (const EditArea& x, const EditArea& y) { return x.u0 < y.u0; });
+        if (! p->eventStarts.empty())
+            p->areaEvents.push_back (eventAt (*p, 0.5 * (cmd.u0 + cmd.u1)));
+        joinAreas (*p);
     }
-    else if (cmd.kind == EditCommand::Kind::resizeArea && cmd.area >= 0 && cmd.area < (int) p->protectedAreas.size())
-        p->protectedAreas[(size_t) cmd.area] = { cmd.t0, cmd.t1, cmd.u0, cmd.u1 };
+    else if (cmd.kind == EditCommand::Kind::resizeArea && drag.area >= 0 && drag.area < (int) p->protectedAreas.size())
+    {
+        p->protectedAreas[(size_t) drag.area] = { cmd.t0, cmd.t1, cmd.u0, cmd.u1 };
+        joinAreas (*p);
+        selectedArea = areaWith (*p, cmd.eventId, cmd.t0, cmd.t1);
+    }
     preview = std::move (p);
 }
 
@@ -4330,6 +4759,13 @@ juce::TextEditor* ValueField::createEditorComponent()
     return ed;
 }
 
+void ValueField::editorShown (juce::TextEditor* ed)
+{
+    juce::Label::editorShown (ed);
+    if (onOpened)
+        onOpened();
+}
+
 void ValueField::editorAboutToBeHidden (juce::TextEditor* ed)
 {
     juce::Label::editorAboutToBeHidden (ed);
@@ -4352,6 +4788,8 @@ void ValueField::textWasEdited()
 //==============================================================================
 namespace
 {
+    juce::String eventChangedText() { return ko (u8"메뉴를 연 사이에 다른 이벤트로 바뀌어 아무것도 바꾸지 않았습니다"); }
+
     enum Row { rowPitch = 0, rowTiming, rowLength, rowDrift, rowVibrato, rowPitchStrength, rowTimingStrength,
                rowGain, rowFormant, rowTransition, rowAttack, rowDetail, kNumRows, rowCents /* 음높이's second field */ };
     constexpr int kInspRowH = 22, kDenseRowH = 20, kLabelW = 74, kResetW = 22;
@@ -4414,6 +4852,7 @@ NoteInspector::NoteInspector (NoteEditorView& c)
         auto* f = fields[r];
         f->onDrag = [this, r] (float px, bool fine) { dragValue (r, px, fine); };
         f->onDragEnd = [this] { endDrag(); };
+        f->onOpened = [this, f] { boxOpened (*f); };
         f->onKeyEnd = [this] { canvas.takeKeyboard(); };
         f->onTyped = [this, r] (const juce::String& s) { typed (r, s); };
         if (r == rowTiming || r == rowLength)
@@ -4424,6 +4863,7 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     }
     centValue.onDrag = [this] (float px, bool fine) { dragValue (rowCents, px, fine); };
     centValue.onDragEnd = [this] { endDrag(); };
+    centValue.onOpened = [this] { boxOpened (centValue); };
     centValue.onKeyEnd = [this] { canvas.takeKeyboard(); };
     centValue.onTyped = [this] (const juce::String& s) { typed (rowCents, s); };
     centDown.onClick = [this] { canvas.nudgePitch (juce::ModifierKeys::currentModifiers.isShiftDown() ? -10.0 : -1.0); };
@@ -4508,7 +4948,14 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     refresh();
 }
 
-std::vector<int> NoteInspector::targets() const { return canvas.getSelection(); }
+std::vector<int> NoteInspector::targets() const { return typedFor != nullptr ? *typedFor : canvas.getSelection(); }
+
+void NoteInspector::boxOpened (ValueField& f)
+{
+    box = &f;
+    boxView = canvas.getEditPtr();
+    boxNotes = canvas.getSelection();
+}
 
 void NoteInspector::setLink (bool b)
 {
@@ -4588,9 +5035,11 @@ void NoteInspector::refresh()
 void NoteInspector::refreshValues()
 {
     const auto* e = canvas.shownEdit();
-    const auto sel = targets();
+    const auto sel = canvas.getSelection();
     const bool have = e != nullptr && ! sel.empty();
     const bool editable = canvas.canEdit();
+    if (box == nullptr || ! box->isBeingEdited())
+        boxView.reset();                    // (closed with nothing typed)
     if (! linkSet)
         setLink (canvas.getContext().link);
     // values: the same for every selected note, else "—" (a drag then changes each by the same amount)
@@ -4810,7 +5259,7 @@ void NoteInspector::refreshValues()
 juce::String NoteInspector::summary() const
 {
     const auto* e = canvas.shownEdit();
-    const auto sel = targets();
+    const auto sel = canvas.getSelection();
     if (e == nullptr || sel.empty())
         return {};
     juce::String s = (sel.size() == 1 ? ko (u8"1음") : juce::String ((int) sel.size()) + ko (u8"음")) + ": "
@@ -4926,7 +5375,7 @@ void NoteInspector::paint (juce::Graphics& g)
 void NoteInspector::sendChange (const std::function<void (NoteChange&, const EditNote&)>& fill, uint32_t bits,
                                 const juce::String& label, bool preview)
 {
-    const auto* e = preview && dragBase != nullptr ? dragBase.get() : canvas.shownEdit();
+    const auto* e = preview ? canvas.externalBase() : canvas.shownEdit();
     if (e == nullptr || ! canvas.canEdit())
         return;
     EditCommand c;
@@ -4959,10 +5408,7 @@ void NoteInspector::sendChange (const std::function<void (NoteChange&, const Edi
     canvas.showNotice (numLimited == 0 ? juce::String()                         // (what was said before is over)
                        : numLimited == (int) c.changes.size() ? limitReason : ko (u8"일부 음 — ") + limitReason);
     if (preview)
-    {
-        dragCommand = c;
         canvas.previewExternal (c);
-    }
     else
         canvas.apply (c);
 }
@@ -4988,12 +5434,15 @@ void NoteInspector::dragValue (int row, float pixels, bool fine)
 {
     if (! canvas.canEdit())
         return;
-    if (dragBase == nullptr)
+    if (! dragHeld)
     {
-        dragBase = canvas.getEditPtr();
+        dragHeld = true;
         if (row == rowTiming || row == rowLength)
             prepareOwnRooms();
+        canvas.beginExternal();
     }
+    else if (canvas.externalBase() == nullptr)
+        return;                             // Esc, an undo or another event ended it: the held button moves nothing any more
     const double scale = fine ? 0.25 : 1.0;
     const double steps = (double) juce::roundToInt ((double) pixels * scale);
     const bool linked = link;
@@ -5124,17 +5573,29 @@ void NoteInspector::dragValue (int row, float pixels, bool fine)
 
 void NoteInspector::endDrag()
 {
+    dragHeld = false;
     canvas.endExternal (true);
-    dragBase.reset();
-    dragCommand = {};
 }
 
 void NoteInspector::typed (int row, const juce::String& rawText)
 {
+    // a value typed is for the notes its box was opened on, wherever they are in the list by now
+    std::vector<int> notes = canvas.getSelection();
+    if (const auto openedOn = std::exchange (boxView, nullptr))
+    {
+        notes = canvas.notesNow (*openedOn, boxNotes);
+        if (notes.empty() && ! boxNotes.empty())
+        {
+            canvas.showNotice (ko (u8"입력하는 동안 그 음이 없어져 아무것도 바꾸지 않았습니다"));
+            refresh();
+            return;
+        }
+    }
     const auto text = rawText.trim().replace (ko (u8"−"), "-");
     const auto* e = canvas.shownEdit();
-    if (e == nullptr || targets().empty())
+    if (e == nullptr || notes.empty())
         return;
+    const juce::ScopedValueSetter<const std::vector<int>*> scope (typedFor, &notes, nullptr);
     const bool autoWord = text.isEmpty() || text == ko (u8"자동");
     const double number = text.retainCharacters ("0123456789.-+").getDoubleValue();
     const auto unread = [this, row]
@@ -5391,6 +5852,7 @@ void NoteInspector::setStrengths (double value, const juce::String& label)
 
 juce::PopupMenu NoteInspector::createResetMenu() const
 {
+    menuEvent = shownEvent();
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     const bool sel = ! targets().empty() && canvas.canEdit();
@@ -5459,8 +5921,10 @@ std::vector<NoteInspector::Run> NoteInspector::selectedRuns() const
         return runs;
     for (int i : targets())
     {
+        if (i < 0 || i >= (int) e->notes.size())
+            continue;
         const auto& n = e->notes[(size_t) i];
-        const uint64_t event = (size_t) i < e->noteEvents.size() ? e->noteEvents[(size_t) i] : 0;
+        const uint64_t event = eventOf (e->noteEvents, i);
         if (runs.empty() || runs.back().eventId != event)
             runs.push_back ({ event, n.t0, n.t1 });
         runs.back().t1 = n.t1;
@@ -5468,8 +5932,20 @@ std::vector<NoteInspector::Run> NoteInspector::selectedRuns() const
     return runs;
 }
 
+std::pair<uint64_t, uint64_t> NoteInspector::shownEvent() const
+{
+    const auto* e = canvas.shownEdit();
+    return e != nullptr ? std::make_pair (e->eventId, e->shownEvent) : std::make_pair ((uint64_t) 0, (uint64_t) 0);
+}
+
 void NoteInspector::resetMenuChosen (int r)
 {
+    const auto openedOn = std::exchange (menuEvent, {});
+    if (r > 0 && openedOn.first != 0 && openedOn != shownEvent())
+    {
+        canvas.showNotice (eventChangedText());
+        return;
+    }
     switch (r)
     {
         case 1: resetProps (prop::centre, ko (u8"음높이 되돌리기")); break;
@@ -5534,6 +6010,7 @@ PitchBox::PitchBox (NoteInspector& i) : down (IconButton::Icon::minus), up (Icon
         addAndMakeVisible (c);
     cents.onDrag = [this] (float px, bool fine) { inspector.centValue.onDrag (px, fine); };
     cents.onDragEnd = [this] { inspector.centValue.onDragEnd(); };
+    cents.onOpened = [this] { inspector.boxOpened (cents); };
     cents.onKeyEnd = [this] { inspector.centValue.onKeyEnd(); };
     cents.onTyped = [this] (const juce::String& s) { inspector.centValue.onTyped (s); };
     down.onClick = [this] { inspector.centDown.onClick(); };
@@ -5583,25 +6060,6 @@ void PitchBox::resized()
 //==============================================================================
 // the track view (F8)
 
-namespace
-{
-    /** A merged note: its input and output times shifted by the event's start against the first event's, so that the
-        notes of the whole track stay sorted on both axes (the editor finds a note again by its input start); the
-        sentinels and infinities of an unknown or unlimited room stay. */
-    void shiftNote (EditNote& n, double off)
-    {
-        auto sh = [off] (double& v) { if (std::isfinite (v) && std::abs (v) < 1.0e8) v += off; };
-        for (double* v : { &n.t0, &n.t1, &n.u0, &n.u1, &n.autoU0, &n.autoU1, &n.onsetMin, &n.onsetFree, &n.onsetMax, &n.endMin,
-                           &n.endFree, &n.endMax, &n.frontMin, &n.frontMax, &n.backMin, &n.backMax })
-            sh (*v);
-        for (auto& h : n.timeHandles)
-        {
-            h.first += off;
-            h.second += off;
-        }
-    }
-}
-
 bool TrackViewAdapter::currentSpan (double& u0, double& u1) const
 {
     for (size_t i = 0; view != nullptr && i < events.size(); ++i)
@@ -5627,7 +6085,6 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             events.push_back (e);
     currentEvent = current;
     notes.clear();
-    areas.clear();
     offsets.clear();
     view = nullptr;
     if (events.empty())
@@ -5644,6 +6101,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
         anyEditable = anyEditable || e->editable();
     }
     v->eventId = kTrackViewId;
+    v->shownEvent = current;
     v->songStart = origin;
     v->length = end;
     v->mode = anyEditable ? EditMode::editable : events.front()->mode;
@@ -5694,7 +6152,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             a.u0 += off;
             a.u1 += off;
             v->protectedAreas.push_back (a);
-            areas.push_back ({ e->eventId, i, off, e->editable() });
+            v->areaEvents.push_back (e->eventId);
         }
         if (e->eventId == current)
             for (auto o : e->orphans)          // (the shown event's: the banner and [목록] are about it)
@@ -5731,6 +6189,7 @@ void TrackViewAdapter::setEvents (const std::vector<std::shared_ptr<const EditVi
             v->eventCount = e->eventCount;
         }
     }
+    v->eventStarts = offsets;
     view = v;
 }
 
@@ -5756,22 +6215,6 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
                 return o.second;
         return 0.0;
     };
-    auto eventAt = [this] (double u) -> uint64_t      // the event whose span holds u (else the nearest)
-    {
-        uint64_t best = offsets.empty() ? 0 : offsets.front().first;
-        double bestDist = 1.0e18;
-        for (size_t i = 0; i < offsets.size() && i < view->eventSpans.size(); ++i)
-        {
-            const auto& sp = view->eventSpans[i];
-            const double dist = u < sp.first ? sp.first - u : u > sp.second ? u - sp.second : 0.0;
-            if (dist < bestDist)
-            {
-                bestDist = dist;
-                best = offsets[i].first;
-            }
-        }
-        return best;
-    };
     switch (c.kind)
     {
         case K::notes:
@@ -5786,8 +6229,9 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
             bool one = true;
             for (auto ch : c.changes)
             {
-                if (ch.index < 0 || ch.index >= (int) notes.size())
-                    continue;
+                if (ch.index < 0 || ch.index >= (int) notes.size()
+                    || std::abs (view->notes[(size_t) ch.index].t0 - ch.t0) > kSameTime)
+                    continue;                       // (not that note any more: never another one's edit)
                 const auto& src = notes[(size_t) ch.index];
                 if (! src.editable)
                     continue;                       // a note of an event that cannot be edited stays as it is
@@ -5824,7 +6268,7 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
         case K::protect:
         case K::resetBoundaries:            // (of the selected notes: their event is known)
         {
-            const uint64_t ev = c.eventId != 0 ? c.eventId : eventAt (0.5 * (c.u0 + c.u1));
+            const uint64_t ev = c.eventId != 0 ? c.eventId : eventAt (*view, 0.5 * (c.u0 + c.u1));
             const double off = offsetOf (ev);
             m.t0 -= off;
             m.t1 -= off;
@@ -5836,15 +6280,15 @@ EditCommand TrackViewAdapter::toModel (const EditCommand& c) const
         case K::resizeArea:
         case K::unprotect:
         {
-            if (c.area < 0 || c.area >= (int) areas.size() || ! areas[(size_t) c.area].editable)
+            // (its event and its index there: a preview can show fewer areas than there are, one joined with the next)
+            const auto of = std::find_if (events.begin(), events.end(), [&c] (const auto& e) { return e->eventId == c.eventId; });
+            if (of == events.end() || ! (*of)->editable())
                 return {};
-            const auto& src = areas[(size_t) c.area];
-            m.area = src.index;
-            m.t0 -= src.offset;
-            m.t1 -= src.offset;
-            m.u0 -= src.offset;
-            m.u1 -= src.offset;
-            m.eventId = src.eventId;
+            const double off = offsetOf (c.eventId);
+            m.t0 -= off;
+            m.t1 -= off;
+            m.u0 -= off;
+            m.u1 -= off;
             break;
         }
         case K::resetEvent:             // the selected notes' event (NoteInspector::selectedRuns), else the shown one
@@ -6024,10 +6468,17 @@ void PitchMacroPanel::open()
     update();
 }
 
+void PitchMacroPanel::refreshFromModel()
+{
+    if (isVisible() && canvas.externalChangeCount() != changesSeen)
+        update();
+}
+
 void PitchMacroPanel::update()
 {
     if (updating || ! isVisible())
         return;
+    changesSeen = canvas.externalChangeCount();
     const auto m = getMacro();
     centreValue.setText (juce::String (juce::roundToInt (m.centrePct)) + " %", juce::dontSendNotification);
     driftValue.setText (juce::String (juce::roundToInt (m.driftReductionPct)) + " %", juce::dontSendNotification);
@@ -6281,8 +6732,8 @@ juce::PopupMenu ScaleChooser::createTypeMenu() const
 
 void ScaleChooser::typeMenuChosen (int t)
 {
-    if (t <= 0 || t >= EditScale::kNumTypes)
-        return;
+    if (t <= 0 || t >= EditScale::kNumTypes || ! isVisible())
+        return;                                     // (the panel closed while its menu was open)
     const auto before = current.degrees();
     current.type = (EditScale::Type) t;
     if (current.type == EditScale::Type::custom && before != 0)
@@ -6812,8 +7263,9 @@ void NoteEditorPanel::showEdit()
                                    && trackAdapter.current() != currentBefore && trackAdapter.currentSpan (u0, u1))
         canvas.reveal (u0, u1);
     // the panels over the view belong to the event they were opened on
-    if (shown == nullptr || before == nullptr || shown->eventId != before->eventId)
+    if (shown == nullptr || before == nullptr || shown->eventId != before->eventId || shown->shownEvent != before->shownEvent)
         closeOverlays();
+    macroPanel.refreshFromModel();
 }
 
 bool NoteEditorPanel::hasInspectorPages() const noexcept
@@ -7417,6 +7869,7 @@ juce::PopupMenu NoteEditorPanel::createOrphanMenu() const
     juce::PopupMenu m;
     m.setLookAndFeel (&getLookAndFeel());
     const auto* e = state.edit.get();
+    listedEvent = e != nullptr ? e->eventId : 0;
     if (e == nullptr)
         return m;
     m.addSectionHeader (ko (u8"다시 붙이지 못한 편집 (적용되지 않음)"));
@@ -7443,8 +7896,14 @@ juce::PopupMenu NoteEditorPanel::createOrphanMenu() const
 
 void NoteEditorPanel::orphanMenuChosen (int r)
 {
+    const auto openedOn = std::exchange (listedEvent, 0);
     if (r != 1)
         return;
+    if (openedOn != 0 && (state.edit == nullptr || state.edit->eventId != openedOn))
+    {
+        canvas.showNotice (eventChangedText());
+        return;
+    }
     EditCommand c;
     c.kind = EditCommand::Kind::clearOrphans;
     c.label = ko (u8"붙지 못한 편집 지우기");

@@ -500,10 +500,13 @@ struct EditView
     EditScale scale;
     std::vector<KeySuggestion> suggestions; // the best first, at most three (empty: not asked, or none found)
     bool suggesting = false;                // asked, no answer yet
-    // the track view (F8; the editor's merged view of every event of the track): each event's output span in this view and
-    // the event (its eventId) of each note; both empty in an event's own view
+    // the track view (F8; the editor's merged view of every event of the track): each event's output span in this view, the
+    // event (its eventId) of each note and of each protected area, where each event begins in this view (its eventId, seconds)
+    // and the event the host shows (the banner, its list and 이 이벤트 are about it); all empty in an event's own view
     std::vector<std::pair<double, double>> eventSpans;
-    std::vector<uint64_t> noteEvents;
+    std::vector<uint64_t> noteEvents, areaEvents;
+    std::vector<std::pair<uint64_t, double>> eventStarts;
+    uint64_t shownEvent = 0;
 
     bool editable() const noexcept { return mode == EditMode::editable; }
 };
@@ -572,7 +575,7 @@ struct EditCommand
     std::vector<NoteChange> changes;
     double time = 0.0, outTime = 0.0;
     bool soft = false;
-    int area = -1;
+    int area = -1;                          // resizeArea, unprotect: its index in its event (in the track view too: eventId)
     double t0 = 0.0, t1 = 0.0, u0 = 0.0, u1 = 0.0;
     uint32_t serial = 0;                    // rising: each preview (a drop too) a new one; a drag's final command
                                             // carries its newest preview's serial (the model ends that preview)

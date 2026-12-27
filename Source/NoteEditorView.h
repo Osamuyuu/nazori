@@ -172,10 +172,18 @@ public:
     /** Sends a committed edit (fills serial and label) and remembers it. */
     /** (the answer: what the model did with it; 'refused' too when nothing was sent) */
     EditAnswer apply (EditCommand);
-    /** An edit made outside the note view (the inspector's value drags): previewed and shown like a drag of the view;
-        endExternal commits it (one undo step) or drops it. */
+    /** An edit made outside the note view (the inspector's value drags, 음정 맞춤): previewed and shown like a drag of the view;
+        endExternal commits it (one undo step) or drops it. beginExternal: from the state shown now (previewExternal begins one
+        too, when none runs). */
+    void beginExternal();
     void previewExternal (const EditCommand&);
     void endExternal (bool commit);
+    /** The state such an edit measures from (nullptr: none runs; Esc, an undo or another event can have ended it). */
+    const EditView* externalBase() const noexcept { return drag.kind == DragKind::external ? drag.base.get() : nullptr; }
+    /** Rises when the notes changed under such an edit (an undo, other notes): its maker makes it again. */
+    int externalChangeCount() const noexcept { return externalChanges; }
+    /** The notes 'notes' of 'was', an earlier state of the shown event(s), by their index now; the ones that are gone are left out. */
+    std::vector<int> notesNow (const EditView& was, const std::vector<int>& notes) const;
     /** Something outside changed what the hint shows (the inspector shown or hidden). */
     void changedFromOutside() { changed (false); }
     /** The model's answer to the edit just applied (the adapter calls it right after EditorActions::applyEdit):
@@ -370,7 +378,26 @@ private:
     void finishDrag();
     void doubleClick (juce::Point<float>, juce::ModifierKeys);
     void selectFromClick (int note, juce::ModifierKeys);
-    void keepSelection (const EditView& previous, const EditView& now);
+    /** After a new state came ('was': the one before it, of the same view): every index held here (the selection, the note under
+        the mouse, a drag's notes, a protected area) goes to its note's place in the new list, or goes with it. A drag goes on when
+        its notes are all there, else it is over. True when the selection's indices changed. */
+    bool followNotes (const EditView& was);
+    /** The drag on the notes of the new state (at: the new index of each note); false: one of its notes is gone. */
+    bool followDrag (const std::vector<int>& at);
+    /** Ends a drag whose notes (or area) are gone: nothing is applied. */
+    void endLostDrag();
+    /** The view shows what the drag began on: a value back where it started. (Not 'base': it can hold the drag's preview, or lack
+        a commit on its way.) */
+    void showDragBase();
+    /** The drag is over and nothing is applied: its preview is withdrawn, and what it began on is shown at once, until the model's
+        view has caught up. */
+    void leaveDrag();
+    /** After a finished drag its preview (or what a dropped one began on) stays until the model's view shows the commit, or no
+        longer shows the dropped preview, or it takes too long. True when it goes now. */
+    bool modelCaughtUp();
+    /** The new state with the values and curves 'was' had for its notes: what a drag measures from, or the preview of a commit on its
+        way, when the list of notes changed meanwhile (the new state can hold the drag's own preview). */
+    std::shared_ptr<EditView> withValuesOf (const EditView& was, const std::vector<int>& at) const;
     NoteChange changeFor (const EditView&, int note) const;
     double snapCentre (const EditView&, int note, double wanted, double startCentre, double delta, bool freeMode) const;
     int ghostFor (const EditView&, double u0, double u1) const;
@@ -404,11 +431,12 @@ private:
     uint32_t nextSerial = 1, lastPreviewSerial = 0;
     uint64_t awaitRevision = 0;                     // after a commit: keep the preview until a newer revision comes
     juce::uint32 awaitSince = 0, awaitTimeout = 1500;
-    bool awaiting = false;
+    bool awaiting = false;                          // a commit's composed state is still to come
+    bool dropping = false;                          // the model's view still shows the preview of a drag that was dropped
     std::vector<Span> neighbourPreview;             // the neighbours a drag moves (drawn dashed)
     RoomBar roomBar;
     EditCommand last, lastPreviewCommand;
-    int numApplied = 0, numPreviews = 0;
+    int numApplied = 0, numPreviews = 0, externalChanges = 0;
     juce::String feedback, hover, notice;
     double noticeSince = 0.0;                       // (on 'clock')
     bool feedbackIsLimit = false, clamped = false;
@@ -473,6 +501,8 @@ public:
     /** Pixels moved up since the press (fine: Shift held). */
     std::function<void (float pixels, bool fine)> onDrag;
     std::function<void()> onDragEnd;
+    /** The box to type in opened. */
+    std::function<void()> onOpened;
     std::function<void (const juce::String&)> onTyped;
     /** Enter or Esc ended the typing (not a click elsewhere). */
     std::function<void()> onKeyEnd;
@@ -490,6 +520,7 @@ private:
         bool ended = false;
     };
     juce::TextEditor* createEditorComponent() override;
+    void editorShown (juce::TextEditor*) override;
     void editorAboutToBeHidden (juce::TextEditor*) override;
     EndKeys endKeys;
     void textWasEdited() override;
@@ -546,9 +577,12 @@ public:
     IconButton gainReset, formantReset, transitionReset, attackReset, detailReset;
     juce::TextButton muteButton;
 
-    /** The menu 종류별로 되돌리기 (built and answered without a window, for the tests). */
+    /** The menu 종류별로 되돌리기 (built and answered without a window, for the tests). Its answer is for the event it was opened on. */
     juce::PopupMenu createResetMenu() const;
     void resetMenuChosen (int);
+    /** A field's box opened: what is typed there is for the notes selected now, whatever is selected or how many notes there are
+        when it comes. */
+    void boxOpened (ValueField&);
     /** Every manual edit of the event (of the selected notes' events; 'track': of the whole track) away, one undo step:
         Ctrl+Delete, Ctrl+Shift+Delete. The hint bar says what happened. */
     void resetEdits (bool track);
@@ -556,7 +590,7 @@ public:
     std::function<void()> onRefreshed;
     /** The name of the selected notes' pitch, where it is one ("A#4"; else empty). */
     juce::String noteNameShown() const { return nameShown; }
-    bool hasSelection() const { return canvas.shownEdit() != nullptr && ! targets().empty(); }
+    bool hasSelection() const { return canvas.shownEdit() != nullptr && ! canvas.getSelection().empty(); }
 
 private:
     void refreshValues();
@@ -579,13 +613,19 @@ private:
     void setStrengths (double value, const juce::String& label);
     void sendChange (const std::function<void (NoteChange&, const EditNote&)>&, uint32_t bits, const juce::String& label,
                      bool preview);
+    /** The notes an edit is for: the selection, or the notes the box of a typed value was opened on. */
     std::vector<int> targets() const;
+    std::pair<uint64_t, uint64_t> shownEvent() const;
 
     NoteEditorView& canvas;
     bool link = true, linkSet = false, dense = false;
     int page = 0;
-    EditCommand dragCommand;
-    std::shared_ptr<const EditView> dragBase;
+    bool dragHeld = false;                  // a field's drag runs (the button is down)
+    juce::Component::SafePointer<ValueField> box;       // the open box, and the notes it was opened on
+    std::shared_ptr<const EditView> boxView;
+    std::vector<int> boxNotes;
+    const std::vector<int>* typedFor = nullptr;         // during 'typed'
+    mutable std::pair<uint64_t, uint64_t> menuEvent;    // the event the menu was opened on (createResetMenu)
     std::vector<int> rows;
     juce::String limitReason;               // of the change being made: the first reason, how many notes were stopped
     int numLimited = 0;
@@ -643,7 +683,7 @@ private:
     bool active = false;
     uint64_t currentEvent = 0;
     std::vector<std::shared_ptr<const EditView>> events;
-    std::vector<Source> notes, areas;
+    std::vector<Source> notes;
     std::vector<std::pair<uint64_t, double>> offsets;      // per event: its id and its shift in the merged view
     std::shared_ptr<const EditView> view;
 };
@@ -660,6 +700,8 @@ public:
     void close (bool apply);
     PitchMacro getMacro() const;
     void setMacro (const PitchMacro&);
+    /** The model's state changed: when the notes did under the open panel, its result is made again from them. */
+    void refreshFromModel();
     /** The notes the macro changes now. */
     int changedNotes() const noexcept { return changed; }
     void resized() override;
@@ -680,7 +722,7 @@ public:
 private:
     void update();
     NoteEditorView& canvas;
-    int changed = 0;
+    int changed = 0, changesSeen = 0;
     bool updating = false, wide = false;
     double transition = std::numeric_limits<double>::quiet_NaN();     // PitchMacro::transition (setMacro)
 };
@@ -862,6 +904,7 @@ private:
     // what the toolbar had no room for: in the 더 보기 menu (the P2 tools, the scale, 음정 맞춤, the view switch)
     bool menuTools = false, menuScale = false, menuMacro = false, menuTrack = false;
     juce::Rectangle<int> toolbarArea, bannerArea;
+    mutable uint64_t listedEvent = 0;   // the event [목록] was opened on (createOrphanMenu)
 };
 
 } // namespace nazori::ui
