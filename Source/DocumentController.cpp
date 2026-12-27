@@ -1445,6 +1445,23 @@ bool NazoriDocumentController::hasReference()
     return t != nullptr && t->reference != nullptr;
 }
 
+std::optional<juce::String> NazoriDocumentController::emptyReference()
+{
+    auto* d = getDocument();
+    if (d == nullptr || hasReference())
+        return {};
+    for (auto* seq : d->getRegionSequences())
+    {
+        const auto known = trackRoles.find (seq);
+        if (known == trackRoles.end() || ! known->second.chosen || known->second.role != Role::reference)
+            continue;
+        const auto regions = seq->getPlaybackRegions<NazoriPlaybackRegion>();
+        if (std::none_of (regions.begin(), regions.end(), [] (const NazoriPlaybackRegion* r) { return isActive (*r); }))
+            return juce::String::fromUTF8 (trackName (*seq).c_str());
+    }
+    return {};
+}
+
 //==============================================================================
 // parameters, compare, rates
 

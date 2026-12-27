@@ -2464,7 +2464,7 @@ def check_uishot(build: Path, work: Path):
     shots.mkdir(exist_ok=True)
     # its parts are independent of each other (each has a window of its own): side by side
     with ThreadPoolExecutor(6) as pool:
-        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "play", "simple", "marks")}
+        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "play", "simple", "marks", "frame")}
     for p, job in parts.items():
         code, text = job.result()
         (work / f"uishot_{p}.log").write_text(text, encoding="utf-8")
@@ -4359,6 +4359,66 @@ def check_host_simple_view(build: Path, work: Path):
     check("H81 remembered in the settings file: the next window opens as the switch was left", 'name="view" val="simple"' in text_saved and w[8].get("view") == "simple", text_saved.replace("\n", " ")[:200])
 
 
+def check_host_panel_size(build: Path, work: Path):
+    print("H82 NazoriAraHost: a host that keeps the size of the window's panel, whatever the plug-in asks for: at every UI scale the window is as large "
+          "as the panel and nothing of it is outside", flush=True)
+    d = work / "h82"
+    d.mkdir(exist_ok=True)
+    ref, tgt, rl, rd = sung_document(d)
+    W, scales = "command ui window", (0.75, 1.0, 1.25, 1.5, 2.0)
+    panels = [(1902, 402), (1040, 640), (1040, 330), (700, 300)]
+    actions = ["open-editor E D1", "settle", "pump 300"]
+    for w, h in panels:
+        actions += [f"panel E {w} {h}", "pump 60"] + [x for s in scales for x in (f"command ui scale {s}", "pump 700", W)]
+    actions += ["panel E 2400 1000", "pump 700", W, "panel E", "command ui scale 0.75", "pump 700", W, "close-editor E"]
+    script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])], actions, extra=["all-roles 1"])
+    code, text, r = run_host(build, d / "spec.txt", env=dict(HOOKS, NAZORI_TEST_SETTINGS=str(fresh(d / "settings") / "Nazori.settings")))
+    (d / "log.txt").write_text(text, encoding="utf-8")
+    kv = [dict(p.split("=", 1) for p in x.split() if "=" in p) for x in ui_replies(text, "window")]
+    want = [(w, h, s) for w, h in panels for s in scales]
+    if not check("H82 host ran the script", code == 0 and r.get("ok") == "1" and len(kv) == len(want) + 2, f"exit {code}: {len(kv)}; {text[-300:] if code else ''}"):
+        return
+    pair = lambda x: tuple(int(v) for v in x.split("x"))
+    bad = []
+    for (w, h, s), x in zip(want, kv):
+        size, used = pair(x["size"]), float(x["used"])
+        fits = min(s, w / 900, h / 330)
+        if abs(size[0] - w) > 1 or abs(size[1] - h) > 1:
+            bad.append(f"{w}x{h} at {s:.0%}: the window is {size[0]}x{size[1]}")
+        for name in ("gear", "bar"):
+            x0, y0, x1, y1 = (int(v) for v in x[name].split(":"))
+            if x0 < 0 or y0 < 0 or x1 > w + 1 or y1 > h + 1 or x1 <= x0 or y1 <= y0:
+                bad.append(f"{w}x{h} at {s:.0%}: {name} at {x[name]}")
+        if abs(used - fits) > 0.004 or abs(float(x["chosen"]) - s) > 0.001:
+            bad.append(f"{w}x{h} at {s:.0%}: drawn at {used:.0%}, {fits:.0%} fits")
+    check("H82 1902x402, 1040x640, 1040x330 and 700x300 at 75 to 200 %: the window is the panel, the settings button and the hint bar are in it, it is drawn "
+          "at the chosen scale or at the largest one with room for its smallest view", not bad, "; ".join(bad[:4]))
+    check("H82 the choice stays: 200 % again in a panel that has the room", float(kv[-2]["used"]) == 2.0 and float(kv[-2]["chosen"]) == 2.0, f"{kv[-2]['used']}")
+    check("H82 a host that follows: the window has the size it asked for, 1040x640 at the chosen scale", pair(kv[-1]["size"]) == (780, 480) and float(kv[-1]["used"]) == 0.75, kv[-1]["size"])
+
+
+def check_host_empty_reference(build: Path, work: Path):
+    print("H83 NazoriAraHost: the window says so when the chosen reference track has no event left", flush=True)
+    d = work / "h83"
+    d.mkdir(exist_ok=True)
+    for i, k in enumerate(("L1", "D1")):
+        write_noise(d / f"{k}.wav", 48000, 3.0, 1, 830 + i)
+    S, one = ["settle", "pump 300", "command ui state"], (d / "L1.wav").as_posix()
+    out = {}
+    for name, chosen in (("chosen", ["command role Lead reference"]), ("automatic", [])):
+        # (automatic: no choice was made, the remaining track becomes the reference: nothing to say)
+        actions = ["open-editor E D1"] + chosen + S + ["remove L1"] + S + [f"add L2 {one} Lead 1.0 0 3.0"] + S + ["close-editor E"]
+        script_spec(d / f"{name}.txt", fresh(d / f"out_{name}"), [("Lead", 0, "-", [Region("L1", d / "L1.wav", 1.0)]), ("Double", 1, "-", [Region("D1", d / "D1.wav", 1.0)])],
+                    actions, extra=["all-roles 1"])
+        code, text, r = run_host(build, d / f"{name}.txt", env=HOOKS)
+        (d / f"{name}_log.txt").write_text(text, encoding="utf-8")
+        out[name] = [parse_kv(x).get("status", "") for x in ui_replies(text, "state")]
+        check(f"H83 host ran the script ({name})", code == 0 and r.get("ok") == "1" and len(out[name]) == 3, f"exit {code}: {text[-300:] if code else ''}")
+    said = [["비어" in x and "Lead" in x for x in v] for v in out.values()]
+    check("H83 its event deleted: the status line names the empty reference track; a new event on it: that is over; without a choice it is never said",
+          said == [[False, True, False], [False] * 3], f"{out}")
+
+
 def check_window(build: Path, work: Path):
     print("H65 the window in a VST3 host's panel (tests/check_window.py): it has the size the host told, before or after the view was attached", flush=True)
     code, text = run([sys.executable, Path(__file__).with_name("check_window.py"), build / "Nazori_artefacts/Release/VST3/Nazori.vst3"], timeout=120)
@@ -5172,6 +5232,8 @@ def main():
         ("check_host_many_events", lambda: check_host_many_events(build, work)),
         ("check_host_undo_gone", lambda: check_host_undo_gone(build, work)),
         ("check_host_simple_view", lambda: check_host_simple_view(build, work)),
+        ("check_host_panel_size", lambda: check_host_panel_size(build, work)),
+        ("check_host_empty_reference", lambda: check_host_empty_reference(build, work)),
         *([("check_window", lambda: check_window(build, work))] if sys.platform == "win32" else []),
         ("check_host_bounce_first", lambda: check_host_bounce_first(build, work)),
         ("check_host_saved_references", lambda: check_host_saved_references(build, work)),

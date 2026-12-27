@@ -17,15 +17,19 @@ NazoriAudioProcessorEditor::NazoriAudioProcessorEditor (NazoriAudioProcessor& p)
     setMouseClickGrabsKeyboardFocus (false);
     addMouseListener (this, true);              // a click anywhere in this window makes its event the edited one (poll)
     previewTimer.onTimer = [this] { sendWaitingPreview(); };
-    scale = theme->getScale();
     attach();
-    // Studio One embeds ARA editors and needs them resizable; any size at or above the minimum lays out
+    // Studio One embeds ARA editors and needs them resizable; every size lays out (resized). The smallest a user may drag a window
+    // to: the smallest view at the smallest scale, whichever scale is chosen
     setResizable (true, true);
-    applyScale (scale);
+    setResizeLimits (juce::roundToInt ((float) ui::kMinWidth * 0.75f), juce::roundToInt ((float) ui::kMinHeight * 0.75f), 8192, 8192);
+    applyScale (theme->getScale());
     // at the size of this document's last window: a host with a window per event (Studio One) shows the new one before it tells its size
     if (doc != nullptr)
         if (const auto& memory = doc->getWindowMemory(); memory.width > 0 && memory.height > 0)
-            setSize (juce::jmax (memory.width, juce::roundToInt ((float) ui::kMinWidth * scale)), juce::jmax (memory.height, juce::roundToInt ((float) ui::kMinHeight * scale)));
+        {
+            const auto size = ui::openingSize (memory.width, memory.height, workArea());
+            setSize (size.x, size.y);
+        }
     startTimerHz (15);
 }
 
@@ -139,13 +143,35 @@ void NazoriAudioProcessorEditor::chooseOpeningEvent()
 
 void NazoriAudioProcessorEditor::applyScale (float s)
 {
-    scale = juce::jlimit (0.75f, 2.0f, s);
-    setResizeLimits (juce::roundToInt ((float) ui::kMinWidth * scale), juce::roundToInt ((float) ui::kMinHeight * scale),
-                     8192, 8192);
-    if (auto* c = content())
-        c->setTransform (juce::AffineTransform::scale (scale));
-    setSize (juce::roundToInt ((float) ui::kDefaultWidth * scale), juce::roundToInt ((float) ui::kDefaultHeight * scale));
-    resized();
+    chosenScale = juce::jlimit (0.75f, 2.0f, s);
+    const auto size = ui::openingSize (juce::roundToInt ((float) ui::kDefaultWidth * chosenScale), juce::roundToInt ((float) ui::kDefaultHeight * chosenScale), workArea());
+    askedMs = getParentComponent() != nullptr ? juce::Time::getMillisecondCounterHiRes() : 0.0;
+    setSize (size.x, size.y);
+    resized();                                  // (it may be the size it had)
+}
+
+juce::Rectangle<int> NazoriAudioProcessorEditor::workArea() const
+{
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    const auto here = getScreenBounds();
+    const auto* d = getPeer() != nullptr ? displays.getDisplayForRect (here) : nullptr;
+    if (d == nullptr || ! d->logicalBounds.intersects (here.toFloat()))
+        d = displays.getDisplayForPoint (juce::Desktop::getMousePosition().toFloat());
+    if (d == nullptr)
+        d = displays.getPrimaryDisplay();
+    return d != nullptr ? d->userBounds.toNearestInt() : juce::Rectangle<int>();
+}
+
+void NazoriAudioProcessorEditor::takePanelSize()
+{
+    // A host that keeps its panel's size (Studio One's) when it is asked for another one tells no size either: the format's wrapper stays
+    // as large as the panel, and this editor, larger now, would be cut off at its edges.
+    auto* holder = getParentComponent();
+    if (holder == nullptr || holder->getWidth() <= 0 || holder->getHeight() <= 0)
+        return;
+    const auto panel = getLocalArea (holder, holder->getLocalBounds());
+    if (std::abs (panel.getWidth() - getWidth()) > 1 || std::abs (panel.getHeight() - getHeight()) > 1)
+        setSize (panel.getWidth(), panel.getHeight());
 }
 
 void NazoriAudioProcessorEditor::parentHierarchyChanged()
@@ -165,8 +191,13 @@ void NazoriAudioProcessorEditor::resized()
 {
     if (auto* c = content())
     {
+        scale = ui::fittingScale (chosenScale, getWidth(), getHeight());
         c->setTransform (juce::AffineTransform::scale (scale));
         c->setBounds (0, 0, juce::roundToInt ((float) getWidth() / scale), juce::roundToInt ((float) getHeight() / scale));
+        if (mainView != nullptr)
+            mainView->setShownScale (scale);
+        else if (notice != nullptr)
+            notice->shownScale = scale;
     }
 }
 
@@ -176,6 +207,11 @@ void NazoriAudioProcessorEditor::timerCallback()
 {
     if (doc == nullptr)
         attach();
+    if (askedMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - askedMs > kHostAnswersMs)
+    {
+        askedMs = 0.0;
+        takePanelSize();
+    }
     poll();
 }
 
@@ -277,6 +313,11 @@ void NazoriAudioProcessorEditor::poll()
     if (s.selectedTrack < 0)
         s.selectedTrack = firstTarget;
     s.hasReference = doc->hasReference();
+    if (const auto name = doc->emptyReference())
+    {
+        s.referenceIsEmpty = true;
+        s.emptyReference = *name;
+    }
     s.compare = doc->isComparing();
     s.compareMode = juce::jlimit (0, 2, doc->getCompareMode());
     s.bounceIncomplete = doc->bounceIncomplete.load();
@@ -647,6 +688,15 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
           << " top=" << num (canvas.topCents(), 1) << " lane=" << num (canvas.laneHeight(), 3) << " compare=" << vs.compareMode
           << " follow=" << (int) theme->getFollowPlayback() << " view=" << (mainView->isSimple() ? "simple" : "full")
           << " hidden=" << mainView->hiddenSettings().size();
+        // the window's size, that of what holds it, the scales, and where two controls at its edges are (in the window's pixels)
+        const auto* holder = getParentComponent();
+        s << " size=" << getWidth() << "x" << getHeight() << " holder=" << (holder != nullptr ? holder->getWidth() : 0) << "x" << (holder != nullptr ? holder->getHeight() : 0)
+          << " chosen=" << num (chosenScale, 3) << " used=" << num (scale, 3);
+        for (const auto& [name, c] : { std::pair<const char*, juce::Component*> { "gear", &mainView->gearButton }, { "bar", &mainView->hintLabel } })
+        {
+            const auto r = getLocalArea (c, c->getLocalBounds());
+            s << " " << name << "=" << r.getX() << ":" << r.getY() << ":" << r.getRight() << ":" << r.getBottom();
+        }
         return s;
     }
     if (k == "knob")                                // knob NAME V1 [V2 ...]: one drag through these values

@@ -223,6 +223,9 @@ public:
     void setParams (const Params&);
     void setComparing (bool);
     bool hasReference();
+    /** The name of the track that was chosen as the reference and has no event left (no track is the reference then, and nothing is
+        corrected); nullopt: that is not so. */
+    std::optional<juce::String> emptyReference();
     /** The corrected render the editor draws for this track: of 'preferred' when it is an active event of the track
         (the event selected in the host; only compared, never dereferenced, so a deleted one is harmless), else of
         the first of its events with a current render (nullptr if none yet). */

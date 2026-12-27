@@ -31,12 +31,16 @@ public:
     void resized() override;
     void parentHierarchyChanged() override;
     void paint (juce::Graphics&) override;
+    /** The UI scale the user chose. The window asks for the size of a new one at it, no larger than the screen; what it is drawn with
+        (getShownScale) is less where the host's panel has no room for the smallest view at it. The choice itself stays. */
     void applyScale (float scale);
+    float getShownScale() const noexcept { return scale; }
 
     bool isShowingNotice() const noexcept { return notice != nullptr; }
     nazori::ui::MainView* getMainView() noexcept { return mainView.get(); }
 
     static constexpr double kPreviewIntervalMs = 100.0;    // previews to the controller at most this often
+    static constexpr double kHostAnswersMs = 500.0;        // a host that resizes the window as asked has done so by then
 
 private:
     // EditorActions
@@ -69,6 +73,10 @@ private:
 
     void timerCallback() override;
     void attach();
+    /** The work area of the screen the window is on, or before it has one of the screen with the mouse (there it is being opened). */
+    juce::Rectangle<int> workArea() const;
+    /** The host did not go along with a size this window asked for: the window takes the size of its panel. */
+    void takePanelSize();
     /** The event a new window opens on. A host with an ARA editor per event (Studio One) opens the window of the event that
         was clicked: it is the one selected in the host that this instance plays; else the selected one; else (nothing is
         selected) this instance's own. */
@@ -111,7 +119,8 @@ private:
     PreviewTimer previewTimer;
     // the note editor asked for the track view (F8): the controller keeps it on while the editor shows an event
     bool trackViewWanted = false;
-    float scale = 1.0f;
+    float chosenScale = 1.0f, scale = 1.0f;     // the user's, and what the window is drawn with
+    double askedMs = 0.0;                       // when the open window asked its host for another size (0: answered)
     juce::Point<float> testStart, testNow;      // uiTest's gesture
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NazoriAudioProcessorEditor)
