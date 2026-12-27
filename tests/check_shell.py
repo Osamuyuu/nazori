@@ -5165,7 +5165,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=1, help="that many check functions side by side, each in a process and a folder of its own; "
                                                         "the ones that measure time follow alone")
     a = ap.parse_args()
-    build = Path(a.build)
+    build = Path(a.build).resolve()     # (the host and the plug-in get whole paths, wherever this was started from)
+    a.build = str(build)
     # a directory of this run's own: nothing of an earlier run is replaced (side by side: every check has one)
     work = fresh(build / "test_shell") if a.jobs <= 1 else build
     print(f"work: {work}", flush=True)

@@ -734,6 +734,49 @@ juce::String NazoriAudioProcessorEditor::uiTest (const juce::StringArray& t)
         }
         return s;
     }
+    if (k == "harmony")                             // harmony ROW [CHOICE]: the row's button and its menu's choice (TrackRow::kHarmony...)
+    {
+        auto* row = mainView->trackList.rows[t[2].getIntValue()];
+        if (row == nullptr)
+            return "error: no such row";
+        if (t.size() > 3)
+            row->harmonyMenuChosen (t[3].getIntValue());
+        return "ok " + word (row->harmonyButton.getButtonText()) + " shown=" + juce::String ((int) row->harmonyButton.isVisible()) + " status="
+               + word (row->statusLabel.getText()) + " hint=" + word (mainView->hintFor (&row->harmonyButton));
+    }
+    if (k == "song-keys")                           // song-keys [CHOICE]: the header's key button and its menu's choice (MainView::kKey...)
+    {
+        if (t.size() > 2)
+        {
+            (void) mainView->createKeyMenu();
+            mainView->keyMenuChosen (t[2].getIntValue());
+        }
+        return "ok " + word (mainView->keyButton.getButtonText()) + " shown=" + juce::String ((int) mainView->keyButton.isVisible()) + " lines="
+               + juce::String (mainView->curveView.lastKeyLines) + " hint=" + word (mainView->hintFor (&mainView->keyButton));
+    }
+    if (k == "harmony-notes")                       // the shown event's notes: interval (alone: "-"), "?" where in doubt; the keys of the view
+    {
+        const auto* e = canvas.shownEdit();
+        if (e == nullptr)
+            return "none";
+        juce::String s ("ok n=");
+        s << (int) e->notes.size() << " list=";
+        for (const auto& n : e->notes)
+            s << (! n.harmony ? juce::String ("d") : n.harmonyAlone ? juce::String ("-") : juce::String (n.harmonySteps)) << (isUnsure (n) ? "?" : "") << ",";
+        s << " keys=";
+        for (const auto& key : e->songKeys)
+            s << num (key.first, 2) << ":" << key.second.key << (key.second.type == EditScale::Type::naturalMinor ? "m" : "") << ":" << num (key.second.tuningCents, 1) << ",";
+        return s;
+    }
+    if (k == "macro")                               // macro CENTRE TARGET: the open macro panel at these values, for every note (ui::PitchMacro::Target)
+    {
+        ui::PitchMacro m;
+        m.centrePct = t[2].getDoubleValue();
+        m.target = (ui::PitchMacro::Target) juce::jlimit (0, 2, t[3].getIntValue());
+        m.selectionOnly = false;
+        panel.macroPanel.setMacro (m);
+        return "ok " + word (panel.macroPanel.countLabel.getText()) + " target=" + juce::String ((int) panel.macroPanel.getMacro().target);
+    }
     if (k == "knob")                                // knob NAME V1 [V2 ...]: one drag through these values
     {
         struct { const char* name; Knob& knob; } const knobs[] = {

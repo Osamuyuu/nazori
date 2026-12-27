@@ -150,8 +150,9 @@ juce::File ThemeManager::getSettingsFile()
         return settingsFileOverride();
    #if NAZORI_TEST_HOOKS
     // (tests/check_shell.py: the window a scripted host opens neither reads nor writes what is saved on this computer)
-    if (const auto f = juce::SystemStats::getEnvironmentVariable ("NAZORI_TEST_SETTINGS", {}); juce::File::isAbsolutePath (f))
-        return juce::File (f);
+    // (a relative path, too: never the saved settings of the person at this computer when a test named a file of its own)
+    if (const auto f = juce::SystemStats::getEnvironmentVariable ("NAZORI_TEST_SETTINGS", {}); f.isNotEmpty())
+        return juce::File::getCurrentWorkingDirectory().getChildFile (f);
    #endif
     return settingsOptions().getDefaultFile();
 }

@@ -49,8 +49,9 @@ struct KeySpan
     }
 };
 
-/** KeySpan::margin below this: another scale would do nearly as well. */
-constexpr double kUnsureKey = 3.0;
+/** KeySpan::margin below this: worth a look, another scale would do nearly as well (pieces of 80 s of pop songs, half of them with a
+    change: 1 in 3 of these is another scale, mostly one a fifth away, and 1 in 9 of the others). */
+constexpr double kUnsureKey = 6.0;
 
 struct KeyMap
 {
