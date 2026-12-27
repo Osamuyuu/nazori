@@ -3924,7 +3924,7 @@ static void noteEditorP2Tests (const String& prefix, Component& frame, MainView&
         refresh();
         panel.toolMenuChosen (NoteEditorPanel::kMenuMacro);
         refresh();
-        const bool wide = mp.isVisible() && mp.isWide() && mp.getHeight() == PitchMacroPanel::kWideHeight
+        const bool wide = mp.isVisible() && mp.isWide() && mp.getHeight() == mp.wideHeight() && mp.getWidth() == mp.wideWidth()
                           && panel.getLocalBounds().contains (mp.getBounds()) && panel.shade.isVisible();
         checkLayoutNow ("음정 맞춤 open 900x330");
         png ("note_p2_macro_compact");
@@ -7400,7 +7400,6 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
     {
         return panel.macroPanel.isVisible() ? (Component*) &panel.macroPanel : panel.scaleChooser.isVisible() ? (Component*) &panel.scaleChooser : nullptr;
     };
-    auto isLow = [] (NoteEditorPanel& panel) { return panel.macroPanel.isVisible() ? panel.macroPanel.isWide() : panel.scaleChooser.isWide(); };
     /** The texts of the panel over the notes, or all of the editor's (those under the panel are painted, too). */
     auto textsOf = [&] (NoteEditorPanel& panel, const Reading& r)
     {
@@ -7445,7 +7444,7 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
         };
         if (over (panel) != nullptr)
         {
-            if (! simple || isLow (panel))
+            if (! simple)
                 return { "the panels over the notes", 14.0f, false };
             auto &m = panel.macroPanel;
             if (in (m.countLabel) || in (panel.scaleChooser.suggestionLabel))
@@ -7485,7 +7484,7 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
             std::map<String, Least> least;
             StringArray small, faint;
             int texts = 0;
-            for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight }, { 1600, 1000 } })
+            for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight }, { kMinWidth, 440 }, { 1902, 402 }, { 1600, 1000 } })
                 for (int scene = 0; scene < numScenes; ++scene)
                 {
                     applySize (w, h, 1.0f);
@@ -7512,7 +7511,7 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                 }
             const String where = String (themeName (themeId)) + (simple ? ", Simple" : ", Full");
             check (where + ": the note editor's letters are large enough, in em px: "
-                       + (simple ? "tools 18 bold, the chosen note and the value beside a drag 20 bold, messages 15, everything else 13"
+                       + (simple ? "tools and the names in the panels over the notes 18 bold, the chosen note, the panels' values and the value beside a drag 20 bold, messages 15, everything else 13"
                                  : "names, values, buttons and messages 14, scales and remarks 12.5"),
                    small.isEmpty() && texts > 300, String (small.size()) + " too small of " + String (texts) + ": " + small.joinIntoString ("; ").substring (0, 900));
             check (where + ": every text of the note editor stands out 4.5 : 1, switched off 3 : 1", faint.isEmpty(), faint.joinIntoString ("; ").substring (0, 900));
@@ -7597,6 +7596,8 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                         for (const auto& problem : problemsOf (panel, texts))
                             wrong.addIfNotAlreadyThere (problem + at);
                         looked += texts + (int) panel.canvas.lastPaint().texts.size();
+                        if (const auto* top = over (panel); top != nullptr && ! panel.getLocalBounds().contains (top->getBounds()))
+                            wrong.addIfNotAlreadyThere ("the panel over the notes is larger than the editor" + at);
                         if (mode == ViewMode::full && h >= 440 && ! panel.isInspectorShown())
                             wrong.addIfNotAlreadyThere ("no room for the inspector" + at);
                         if (mode == ViewMode::simple && scene == noteChosen && ! panel.pitchBox.isVisible())

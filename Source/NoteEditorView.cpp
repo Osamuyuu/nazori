@@ -6498,6 +6498,22 @@ namespace
     int labelWidth (const juce::Label& l) { return (int) std::ceil (textWidth (l.getText(), l.getFont())) + 8; }
     /** [적용] and [취소]. */
     int answerWidth (const juce::TextButton& b, float em) { return juce::jmax (64, buttonWidth (b.getButtonText(), em) + 8); }
+
+    // the wide, low form of a panel: three rows (with the Simple view's letters they just fit the smallest window's note editor)
+    constexpr int kLowMargin = 9;
+    int lowRow (float em) { return lineOf (em) + 7; }
+    int lowHeight (float em) { return 2 * kLowMargin + 3 * lowRow (em) + 2 * 4; }
+    /** A panel's letters: the view's; in the low form the largest up to them with which it fits the room. */
+    template <typename Panel>
+    void fitLetters (Panel& panel, float& em, bool wide, juce::Rectangle<int> room, const std::function<void()>& setLetters)
+    {
+        setLetters();
+        while (wide && em > kEm && (panel.wideWidth() > room.getWidth() || panel.wideHeight() > room.getHeight()))
+        {
+            em -= 1.0f;
+            setLetters();
+        }
+    }
 }
 
 PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
@@ -6558,23 +6574,22 @@ PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
 void PitchMacroPanel::setLarge (bool b)
 {
     large = b;
+    em = large ? kToolEm : kEm;
     setLetters();
     if (! isVisible())                          // (a hidden one keeps its own size: its parts always fit their texts)
-        setSize (wide ? wideWidth() : idealWidth(), wide ? kWideHeight : idealHeight());
+        setSize (wide ? wideWidth() : idealWidth(), wide ? wideHeight() : idealHeight());
     resized();
 }
 
 void PitchMacroPanel::setLetters()
 {
-    // (the wide form is there for a low view: its three rows have the smaller letters)
-    const bool big = large && ! wide;
-    em = big ? kToolEm : kEm;
+    // (the values are larger than the names by as much as in the rest of the Simple view)
     title.setFont (frameFont (em, true));
     for (auto* l : { &centreLabel, &driftLabel, &targetLabel, &scopeLabel })
-        l->setFont (frameFont (em, big));
+        l->setFont (frameFont (em, large));
     for (auto* l : { &centreValue, &driftValue })
-        l->setFont (frameFont (big ? kNoteEm : kEm, big));
-    countLabel.setFont (frameFont (big ? kMessageEm : kEm));
+        l->setFont (frameFont (large ? em * kNoteEm / kToolEm : em, large));
+    countLabel.setFont (frameFont (large ? juce::jmin (kMessageEm, em) : em));
     targetChoice.setChoiceEm (em);
     scopeChoice.setChoiceEm (em);
     for (auto* b : { &includeEdited, &applyButton, &cancelButton })
@@ -6590,7 +6605,7 @@ int PitchMacroPanel::idealWidth() const
 
 int PitchMacroPanel::idealHeight() const { return 20 + rowHeight() + 5 * (rowHeight() + 4) + 4 + rowHeight(); }
 
-int PitchMacroPanel::rowHeight() const { return lineOf (large && ! wide ? kNoteEm : kEm) + 7; }
+int PitchMacroPanel::rowHeight() const { return lineOf (large ? kNoteEm : kEm) + 7; }
 
 int PitchMacroPanel::labelColumn() const
 {
@@ -6682,38 +6697,50 @@ void PitchMacroPanel::close (bool apply)
         onClosed();
 }
 
-void PitchMacroPanel::setWide (bool w)
+void PitchMacroPanel::setWide (bool w, juce::Rectangle<int> room)
 {
-    if (w == wide)
-        return;
     wide = w;
-    setLetters();
+    em = large ? kToolEm : kEm;
+    fitLetters (*this, em, wide, room, [this] { setLetters(); });
     resized();
 }
 
+int PitchMacroPanel::wideHeight() const { return lowHeight (em); }
+
 int PitchMacroPanel::wideWidth() const
 {
+    // (large letters: the toggle stands in the first row, between the count and the answers)
+    const int toggle = buttonWidth (includeEdited.getButtonText(), em);
+    const int count = (int) std::ceil (textWidth (ko (u8"바뀌는 음이 없습니다"), countLabel.getFont())) + 8;
+    const int head = labelWidth (title) + 8 + count + 8 + 2 * answerWidth (applyButton, em) + 6 + (large ? toggle + 14 : 0);
     const int sliders = 2 * (labelColumn() + 110 + valueColumn()) + 16;
     const int choices = labelWidth (targetLabel) + targetChoice.getIdealWidth() + 16 + labelWidth (scopeLabel)
-                        + scopeChoice.getIdealWidth() + 16 + buttonWidth (includeEdited.getButtonText(), em);
-    return 28 + juce::jmax (sliders, choices);
+                        + scopeChoice.getIdealWidth() + (large ? 0 : 16 + toggle);
+    return 28 + juce::jmax (head, sliders, choices);
 }
 
 void PitchMacroPanel::resized()
 {
-    auto r = getLocalBounds().reduced (14, 10);
+    auto r = getLocalBounds().reduced (14, wide ? kLowMargin : 10);
     const int labelW = labelColumn(), valueW = valueColumn(), answerW = answerWidth (applyButton, em);
     if (wide)
     {
-        // three rows: the title, the count, [적용] [취소] / the two amounts / the target, the scope, the toggle
-        auto row1 = r.removeFromTop (26);
+        // three rows: the title, the count, [적용] [취소] / the two amounts / the target, the scope, the toggle (with large letters it has
+        // its place in the first row)
+        const int rowH = lowRow (em), toggleW = buttonWidth (includeEdited.getButtonText(), em);
+        auto row1 = r.removeFromTop (rowH);
         r.removeFromTop (4);
-        auto row2 = r.removeFromTop (26);
+        auto row2 = r.removeFromTop (rowH);
         r.removeFromTop (4);
-        auto row3 = r.removeFromTop (26);
+        auto row3 = r.removeFromTop (rowH);
         cancelButton.setBounds (row1.removeFromRight (answerW));
         row1.removeFromRight (6);
         applyButton.setBounds (row1.removeFromRight (answerW));
+        if (large)
+        {
+            row1.removeFromRight (14);
+            includeEdited.setBounds (row1.removeFromRight (toggleW));
+        }
         title.setBounds (row1.removeFromLeft (labelWidth (title) + 8));
         countLabel.setBounds (row1.withTrimmedRight (8));
         const int colW = (row2.getWidth() - 16) / 2;
@@ -6732,7 +6759,8 @@ void PitchMacroPanel::resized()
         scopeLabel.setBounds (row3.removeFromLeft (labelWidth (scopeLabel)));
         scopeChoice.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), scopeChoice.getIdealWidth())));
         row3.removeFromLeft (16);
-        includeEdited.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), buttonWidth (includeEdited.getButtonText(), em))));
+        if (! large)
+            includeEdited.setBounds (row3.removeFromLeft (juce::jmin (row3.getWidth(), toggleW)));
         return;
     }
     const int rowH = rowHeight();
@@ -6875,21 +6903,19 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
 void ScaleChooser::setLarge (bool b)
 {
     large = b;
+    em = large ? kToolEm : kEm;
     setLetters();
     if (! isVisible())                          // (as the 음정 맞춤 panel)
-        setSize (wide ? wideWidth() : idealWidth(), wide ? kWideHeight : idealHeight());
+        setSize (wide ? wideWidth() : idealWidth(), wide ? wideHeight() : idealHeight());
     resized();
 }
 
 void ScaleChooser::setLetters()
 {
-    // (the wide form is there for a low view: its three rows have the smaller letters)
-    const bool big = large && ! wide;
-    em = big ? kToolEm : kEm;
     title.setFont (frameFont (em, true));
     for (auto* l : { &keyLabel, &typeLabel, &degreesLabel })
-        l->setFont (frameFont (em, big));
-    suggestionLabel.setFont (frameFont (big ? kMessageEm : kEm));
+        l->setFont (frameFont (em, large));
+    suggestionLabel.setFont (frameFont (large ? juce::jmin (kMessageEm, em) : em));
     for (auto* set : { &keyButtons, &degreeButtons, &suggestionButtons })
         for (auto* b : *set)
             setTextEm (*b, em);
@@ -6898,7 +6924,7 @@ void ScaleChooser::setLetters()
 }
 
 int ScaleChooser::rowHeight() const { return lineOf (em) + 7; }
-int ScaleChooser::keyWidth() const { return juce::jmax (30, (int) std::ceil (textWidth ("A#", frameFont (em, true))) + 12); }
+int ScaleChooser::keyWidth() const { return juce::jmax (30, (int) std::ceil (textWidth ("A#", frameFont (em, true))) + (wide ? 9 : 12)); }
 int ScaleChooser::labelColumn() const { return juce::jmax (labelWidth (keyLabel), juce::jmax (labelWidth (typeLabel), labelWidth (degreesLabel))) + 6; }
 
 int ScaleChooser::typeWidth() const
@@ -7071,15 +7097,16 @@ void ScaleChooser::refreshFromModel()
     resized();
 }
 
-void ScaleChooser::setWide (bool w)
+void ScaleChooser::setWide (bool w, juce::Rectangle<int> room)
 {
-    if (w == wide)
-        return;
     wide = w;
-    setLetters();
+    em = large ? kToolEm : kEm;
+    fitLetters (*this, em, wide, room, [this] { setLetters(); });
     updateVisibility();
     resized();
 }
+
+int ScaleChooser::wideHeight() const { return lowHeight (em); }
 
 void ScaleChooser::updateVisibility()
 {
@@ -7098,14 +7125,14 @@ void ScaleChooser::updateVisibility()
 int ScaleChooser::wideWidth() const
 {
     const int keys = labelWidth (keyLabel) + 12 * (keyWidth() + 2) + 16 + labelWidth (typeLabel) + typeWidth();
-    const int head = 260 + 6 + buttonWidth (noneButton.getButtonText(), em) + 2 * (6 + answerWidth (applyButton, em));
+    const int head = (int) (260.0f * em / kEm) + 6 + buttonWidth (noneButton.getButtonText(), em) + 2 * (6 + answerWidth (applyButton, em));
     const int suggest = buttonWidth (suggestButton.getButtonText(), em) + 8 + 3 * suggestionWidth() + 2 * 4;
     return 28 + juce::jmax (keys, juce::jmax (head, suggest));
 }
 
 void ScaleChooser::resized()
 {
-    auto r = getLocalBounds().reduced (14, 10);
+    auto r = getLocalBounds().reduced (14, wide ? kLowMargin : 10);
     auto placeSuggestions = [this] (juce::Rectangle<int> l)
     {
         suggestButton.setBounds (l.removeFromLeft (buttonWidth (suggestButton.getButtonText(), em)));
@@ -7122,7 +7149,7 @@ void ScaleChooser::resized()
     if (wide)
     {
         // the title, [스케일 없음] [적용] [취소] / the keys, the type / 기준에서 찾기 and its answers, or the custom degrees
-        auto row = [&r] { auto l = r.removeFromTop (26); r.removeFromTop (4); return l; };
+        auto row = [&r, rowH = lowRow (em)] { auto l = r.removeFromTop (rowH); r.removeFromTop (4); return l; };
         auto row1 = row(), row2 = row(), row3 = row();
         auto row4 = row3;
         cancelButton.setBounds (row1.removeFromRight (answerW));
@@ -7676,17 +7703,18 @@ void NoteEditorPanel::placeOverlays()
     {
         macroPanel.setWide (false);
         const bool tall = over.getHeight() >= macroPanel.idealHeight() && over.getWidth() >= macroPanel.idealWidth();
-        macroPanel.setWide (! tall);
-        place (macroPanel, tall, tall ? macroPanel.idealWidth() : macroPanel.wideWidth(),
-               tall ? macroPanel.idealHeight() : PitchMacroPanel::kWideHeight);
+        if (! tall)
+            macroPanel.setWide (true, all);
+        place (macroPanel, tall, tall ? macroPanel.idealWidth() : macroPanel.wideWidth(), tall ? macroPanel.idealHeight() : macroPanel.wideHeight());
     }
     if (scaleChooser.isVisible())
     {
         scaleChooser.setWide (false);
         const bool tall = over.getHeight() >= scaleChooser.heightWith (true) && over.getWidth() >= scaleChooser.idealWidth();
-        scaleChooser.setWide (! tall);
+        if (! tall)
+            scaleChooser.setWide (true, all);
         place (scaleChooser, tall, tall ? scaleChooser.idealWidth() : scaleChooser.wideWidth(),
-               tall ? scaleChooser.idealHeight() : ScaleChooser::kWideHeight);
+               tall ? scaleChooser.idealHeight() : scaleChooser.wideHeight());
     }
 }
 

@@ -452,7 +452,8 @@ The final full `check_shell.py` run on `build_e4s`: 499 checks, 0 failed (the 42
 
 - **Letters**, in em px at a UI scale of 100 % (`shell.md`, "The window"). Simple: tools 18 bold, the chosen note with its cents and the value beside
   a drag 20 bold, messages 15. Full: tools, names, values and messages 14. Both: the numbers at the scales and the small remarks 13. In Simple 음정 맞춤 and
-  스케일 have names of 18 and values of 20 where the note view is high enough for their tall form; the low form (three rows, over the toolbar) has 14 in both views.
+  스케일 have names of 18 and values of 20, in their tall form (over the note view) and in the low one (three rows, over the toolbar and the view, where the view is too
+  low), which just fits the smallest window. With another system's wider letters the low form takes the largest letters that fit, never less than 14.
 - **A short row** of tools: first every button gives up to 8 px of its width away, then the five kinds of snap close up, then they become a menu, then 음정 맞춤,
   트랙 보기 and 스케일 go into 더 보기. The zoom buttons and the one that shows the whole event (a picture beside the magnifiers: the word 전체 names the view in the
   header right above) are left out where there is no room (Ctrl + wheel and H do the same). The inspector is there from a window of 900 x 440 on. Simple has the chosen note's name and cents on its row from the smallest window on, Full only where there is no inspector (a window lower than 440 px) and

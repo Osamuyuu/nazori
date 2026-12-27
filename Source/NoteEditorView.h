@@ -733,15 +733,16 @@ public:
     int changedNotes() const noexcept { return changed; }
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
-    void setWide (bool);
+    /** Tall (the default), or wide and low (three rows) for a view lower than the tall form: with the view's letters, or with the largest
+        below them for which 'room' has the place (another system's letters may be wider). */
+    void setWide (bool, juce::Rectangle<int> room = {});
     bool isWide() const noexcept { return wide; }
-    /** The Simple view's letters (in the tall form). */
+    /** The Simple view's letters. */
     void setLarge (bool);
     int idealWidth() const;
     int idealHeight() const;
     int wideWidth() const;
-    static constexpr int kWideHeight = 106;
+    int wideHeight() const;
 
     juce::Label title, centreLabel, centreValue, driftLabel, driftValue, targetLabel, scopeLabel, countLabel;
     mouse::FineSlider centreSlider, driftSlider;
@@ -758,7 +759,7 @@ private:
     NoteEditorView& canvas;
     int changed = 0, changesSeen = 0;
     bool updating = false, wide = false, large = false;
-    float em = 14.0f;                   // the names' and the buttons' letters now
+    float em = 14.0f;                   // the names' and the buttons' letters now (setWide, setLarge)
     double transition = std::numeric_limits<double>::quiet_NaN();     // PitchMacro::transition (setMacro)
 };
 
@@ -780,17 +781,17 @@ public:
     void typeMenuChosen (int);
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
-    void setWide (bool);
+    /** As the 음정 맞춤 panel: tall, or wide and low with the largest letters that 'room' has the place for. */
+    void setWide (bool, juce::Rectangle<int> room = {});
     bool isWide() const noexcept { return wide; }
-    /** The Simple view's letters (in the tall form). */
+    /** The Simple view's letters. */
     void setLarge (bool);
     int idealWidth() const;
     int wideWidth() const;
+    int wideHeight() const;
     /** The tall form's height, with the custom degrees' row or not. */
     int heightWith (bool degreesRow) const;
     int idealHeight() const;
-    static constexpr int kWideHeight = 106;
 
     juce::Label title, keyLabel, typeLabel, suggestionLabel, degreesLabel;
     juce::OwnedArray<mouse::PushButton> keyButtons, degreeButtons, suggestionButtons;
