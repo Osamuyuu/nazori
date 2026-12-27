@@ -107,6 +107,8 @@
 //     do first-sound LABEL TIMEOUT_MS             one real-time block at the loudest place of every event, again and
 //                                                 again, until each gives sound: "SOUND LABEL silent=N ID:MS,..." (ms
 //                                                 since the last command or edit)
+//     do panel NAME [W H]     the host gives that window this size and keeps it, whatever size the plug-in asks for (no size: it
+//                             follows the plug-in again)
 //     do open-editor NAME [ID] | do close-editor NAME   the editor window of the document's editor instance / of ID's own
 //                                                 (all-roles), off the screen and without taking the keyboard focus
 //     do select-in-host EDITORID|- ID             the host selects event ID (the editor view of that instance is told)
@@ -658,6 +660,17 @@ struct Document
     };
     std::vector<std::unique_ptr<Clone>> clones;
     std::map<String, std::unique_ptr<AudioProcessorEditor>> editors;
+    struct Panel : ComponentListener                        // 'do panel': a window whose size is the host's alone
+    {
+        Panel (Component& c, int w, int h) : window (c), width (w), height (h) { window.setSize (w, h); window.addComponentListener (this); }
+        ~Panel() override { window.removeComponentListener (this); }
+        void componentMovedOrResized (Component&, bool, bool resized) override { if (resized) window.setSize (width, height); }
+        Component& window;
+        const int width, height;
+    };
+    std::map<String, std::unique_ptr<Panel>> panels;
+
+    void closeEditor (const String& name) { panels.erase (name); editors.erase (name); }
 
     void stopPlayer()
     {
@@ -679,6 +692,7 @@ struct Document
         // deleting every instance first can unload the plug-in while its document controller still exists.
         auto trace = [] (const char* what) { if (std::getenv ("NAZORI_HOST_TRACE") != nullptr) std::cout << "TRACE " << what << std::endl; };
         stopPlayer();
+        panels.clear();
         editors.clear();
         for (auto& r : regions)
         {
@@ -2216,6 +2230,14 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             say ("INFO editor " + a[1] + " open " + String (ed->getWidth()) + "x" + String (ed->getHeight()));
             doc.editors[a[1]] = std::move (ed);
         }
+        else if (k == "panel")
+        {
+            const auto it = doc.editors.find (a[1]);
+            if (it == doc.editors.end()) { error = "panel: no such window"; return false; }
+            doc.panels.erase (a[1]);
+            if (a.size() > 3)
+                doc.panels[a[1]] = std::make_unique<Document::Panel> (*it->second, a[2].getIntValue(), a[3].getIntValue());
+        }
         else if (k == "drop-keyboard")
         {
             // what a window of another program does that comes up (Windows only)
@@ -2225,7 +2247,7 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
         }
         else if (k == "close-editor")
         {
-            doc.editors.erase (a[1]);
+            doc.closeEditor (a[1]);
             MessageManager::getInstance()->runDispatchLoopUntil (20);
             say ("INFO editor " + a[1] + " closed");
         }
@@ -2263,7 +2285,7 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             };
             tellAll();
             pump (doc, 15);
-            doc.editors.erase (a[1]);
+            doc.closeEditor (a[1]);
             if (sel != nullptr)
             {
                 tellAll();

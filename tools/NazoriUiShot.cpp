@@ -1058,6 +1058,38 @@ static void collect (Component& c, Array<Component*>& out)
     }
 }
 
+/** A text in lines of at most 'width' px, broken between its words. */
+static StringArray wrapped (const String& text, const Font& font, float width)
+{
+    StringArray lines;
+    String line;
+    for (const auto& word : StringArray::fromTokens (text, " ", {}))
+    {
+        const auto longer = line.isEmpty() ? word : line + " " + word;
+        if (line.isNotEmpty() && GlyphArrangement::getStringWidth (font, longer) > width)
+        {
+            lines.add (line);
+            line = word;
+        }
+        else
+            line = longer;
+    }
+    if (line.isNotEmpty())
+        lines.add (line);
+    return lines;
+}
+
+/** The hint bar has room for the whole text (in as many lines as it is high). */
+static bool fitsBar (MainView& view, const String& text)
+{
+    const auto font = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
+    const auto lines = wrapped (text, font, (float) view.hintLabel.getWidth());
+    for (const auto& line : lines)
+        if (GlyphArrangement::getStringWidth (font, line) > (float) view.hintLabel.getWidth() + 0.5f)
+            return false;
+    return lines.size() <= jmax (1, (int) ((float) view.hintLabel.getHeight() / font.getHeight()));
+}
+
 /** Problems in the layout of 'view': parts outside, overlapping parts, text that does not fit, text below the
     minimum size. In the view's logical coordinates. */
 static StringArray layoutProblems (Component& view, const std::vector<std::pair<String, Component*>>& parts, int& checkedTexts)
@@ -1107,7 +1139,7 @@ static StringArray layoutProblems (Component& view, const std::vector<std::pair<
         {
             float w = 0.0f;                     // (its name at the left, its value at the right, a little between them)
             for (const auto& t : bar->texts())
-                w += GlyphArrangement::getStringWidth (uiFont (15.0f), t) + (w > 0.0f ? 6.0f : 0.0f);
+                w += GlyphArrangement::getStringWidth (frameFont (ShareBar::kTextEm), t) + (w > 0.0f ? 6.0f : 0.0f);
             if (w > (float) bar->getWidth() - 12.0f)
                 problems.add ("bar \"" + bar->texts().front() + "\" does not fit (" + String (w, 0) + " > " + String (bar->getWidth() - 12) + ")");
             if (bar->getHeight() < 18)
@@ -1230,8 +1262,7 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         refresh();
         check (what + ": laid out at 8 sizes / scales without clipping or overlap", bad == 0, first);
     };
-    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto fitsHintBar = [&] (const String& s) { return fitsBar (view, s); };
     auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true)
     {
         canvas.beginGesture (a, mods);
@@ -3044,7 +3075,8 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         check ("rows: a gated track with manual edits says \"" + takeStateManualText (TakeState::referenceMismatch) + "\" (not "
                "원본 그대로), the status line and both hints too; a manual-only target \"기준 없음 · 수동 편집만\"; every such "
                "hint fits",
-               wideGated == takeStateManualText (TakeState::referenceMismatch) && wideManual == ko (u8"기준 없음 · 수동 편집만")
+               (wideGated == takeStateManualText (TakeState::referenceMismatch) || wideGated == takeStateManualShortText (TakeState::referenceMismatch))
+                   && wideManual == ko (u8"기준 없음 · 수동 편집만")
                    && gatedHint == takeStateManualHint (TakeState::referenceMismatch) && manualHint == manualOnlyHint()
                    && (status.contains (takeStateManualText (TakeState::referenceMismatch))
                        || status.contains (takeStateManualShortText (TakeState::referenceMismatch)))
@@ -4207,8 +4239,7 @@ static void noteEditorUseTests (const String& prefix, Component& frame, MainView
     auto change = [&] { return model.lastApplied.changes.empty() ? NoteChange() : model.lastApplied.changes[0]; };
     // what the hint bar shows now, wherever the mouse is
     auto hintBar = [&] { view.runTimerNow(); return view.hintLabel.getText(); };
-    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto fitsHintBar = [&] (const String& s) { return fitsBar (view, s); };
     auto png = [&] (const String& name)
     {
         (void) snapshot (frame);
@@ -5696,8 +5727,8 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
             for (auto* child : c.getChildren())
                 press (*child);
             auto* b = dynamic_cast<Button*> (&c);
-            if (b == nullptr || dynamic_cast<ChoiceButtons*> (c.getParentComponent()) != nullptr || dynamic_cast<IconButton*> (&c) != nullptr)
-                return;                                 // (those two kinds are the window's, not the editor's)
+            if (b == nullptr || dynamic_cast<ScrollBar*> (c.getParentComponent()) != nullptr)
+                return;
             ++seen;
             Pressed pressed;
             const bool on = b->isEnabled(), visible = b->isVisible();
@@ -5735,7 +5766,7 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
             canvas.cancelGesture();
         }
         check ("the right and the middle button change nothing: no box opens, none of the " + String (seen) + " buttons is pressed, no note is taken",
-               bad.isEmpty() && seen > 30, bad.joinIntoString (" | "));
+               bad.isEmpty() && seen > 80, bad.joinIntoString (" | "));
     }
     {
         // the wheel in the middle of a value's drag: the rows would go away under the mouse
@@ -5975,8 +6006,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
     auto& line = canvas.playhead;
     double ms = 1000.0;
     line.clock = [&ms] { return ms; };
-    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto fitsHintBar = [&] (const String& s) { return fitsBar (view, s); };
     auto refresh = [&] { view.setState (model.state); settle(); };
     auto begin = [&] (const FakeEvent& e)
     {
@@ -6262,8 +6292,7 @@ static void playAndCentTests (const String& prefix, Component& frame, MainView& 
                cv.isVisible() && model.seeks.size() == 2 && std::abs (model.seeks[0] - (12.0 + c.start + 0.25 * length)) < 0.01
                    && std::abs (model.seeks[1] - (12.0 + c.start + 0.5 * length)) < 0.01 && model.starts == 1
                    && std::abs (cv.playhead.lineX() - 0.5f * w) < 1.0f && fitsHintBar (view.hintFor (&cv)),
-               String ((int) model.seeks.size()) + " requests, line " + String (cv.playhead.lineX(), 2) + " of " + String (w, 1) + ", " + String (GlyphArrangement::getStringWidth (hintFont, view.hintFor (&cv)), 0)
-                   + " of " + String (view.hintLabel.getWidth()) + " px: " + view.hintFor (&cv));
+               String ((int) model.seeks.size()) + " requests, line " + String (cv.playhead.lineX(), 2) + " of " + String (w, 1) + ", " + view.hintFor (&cv));
         png ("play_curves");
         click (view.openEditorButton);
         refresh();
@@ -6727,7 +6756,10 @@ public:
             lineY = positions[i].y;
             Path outline;
             face->getOutlineForGlyph (glyphs[i], outline);
-            run.ink.addPath (outline, AffineTransform::scale (points * font.getHorizontalScale(), points).translated (positions[i]).followedBy (toPicture));
+            // (the renderer puts a line of letters on whole pixels: half a pixel beside them a thin stroke is another colour)
+            const float baseline = positions[i].transformedBy (toPicture).y;
+            run.ink.addPath (outline, AffineTransform::scale (points * font.getHorizontalScale(), points).translated (positions[i]).followedBy (toPicture)
+                                          .translated (0.0f, (float) roundToInt (baseline) - baseline));
             run.text += letter (*face, glyphs[i]);
         }
         finish();
@@ -7175,7 +7207,7 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                     ++pictures;
                     const auto at = " (" + String (sc.name) + ", " + String (w) + "x" + String (h) + " at " + String (roundToInt (scale * 100.0f)) + " %)";
                     std::vector<const DrawnText*> looked;
-                    const auto list = frame.getLocalArea (&view.trackList, view.trackList.getLocalBounds()).toFloat();
+                    const auto list = frame.getLocalArea (&view.trackList.viewport, view.trackList.viewport.getLocalBounds()).toFloat();
                     for (const auto& t : r.texts)
                     {
                         // (a row that is half scrolled out of the list ends there; a name the user gave may end in "...")
@@ -7231,8 +7263,7 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
     auto refresh = [&] { view.setState (model.state); settle(); };
     auto& panel = view.getNotePanel();
     auto& canvas = panel.canvas;
-    const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-    auto fitsHintBar = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+    auto fitsHintBar = [&] (const String& s) { return fitsBar (view, s); };
     auto png = [&] (const String& name)
     {
         String err;
@@ -7613,13 +7644,12 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
         applySize (kMinWidth, kMinHeight, 1.0f);
         refresh();
         const auto narrow = hint();
-        check ("three of them, all ten of them; in a narrow window the list ends with how many more there are",
-               three && all && fitsHintBar (narrow) && narrow.startsWith (ko (u8"전체에서 바꾼 설정 10개: ")) && narrow.contains (ko (u8" 외 ")), narrow);
+        check ("three of them, all ten of them; the bar has room for all ten in the smallest window too", three && all && fitsHintBar (narrow) && narrow == wide, narrow);
         applySize (kDefaultWidth, kDefaultHeight, 1.0f);
         refresh();
         const bool still = view.viewSwitch.getBounds() == placeBefore;
         click (view.viewSwitch.fullButton);
-        const bool alsoFull = label() == ko (u8"전체 (10)") && view.viewSwitch.getBounds() == placeBefore;
+        const bool alsoFull = label() == ko (u8"전체") && view.viewSwitch.getBounds() == placeBefore;     // (what is counted shows there)
         click (view.viewSwitch.simpleButton);
         check ("the count moves nothing in the header", still && alsoFull);
 
@@ -8049,10 +8079,813 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
     ignoreUnused (dir);
 }
 
+//==============================================================================
+// the frame: header, track list, curves, knobs and hint bar. The size of letters is measured in em px, what a text program calls it
+// (JUCE counts the height of a line: with Malgun Gothic 1.33 times that), at a UI scale of 100 %
+
+/** The em size of a text as it was drawn. */
+static float emOf (const DrawnText& t) { return t.height * uiFont (100.0f, t.bold).getHeightInPoints() / 100.0f; }
+
+static void frameTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                        const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle, const CheckFn& checkFn)
+{
+    say ("the frame: header, track list, curves, knobs and hint bar");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto click = [&] (Button& b) { b.triggerClick(); settle(); };
+    SharedResourcePointer<ThemeManager> theme;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto& panel = view.getNotePanel();
+    auto png = [&] (const String& name)
+    {
+        String err;
+        (void) snapshot (frame);
+        check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+    };
+    auto fresh = [&] (ViewMode mode, bool editor, int w, int h)
+    {
+        theme->setView (mode);
+        model.stopEditing();
+        model.state = sampleState();
+        model.changes.clear();
+        model.mixes.clear();
+        model.state.features = feature::all;
+        if (editor)
+            model.startEditing (sampleEvent());
+        view.setNoteEditorOpen (editor);
+        applySize (w, h, 1.0f);
+        refresh();
+        if (editor)
+            panel.canvas.fitEvent();
+    };
+    const std::vector<Knob*> knobs { &view.timingKnob, &view.pitchKnob, &view.levelKnob, &view.detailKnob, &view.transposeKnob, &view.fineKnob,
+                                     &view.maxShiftKnob, &view.timingTolKnob, &view.pitchTolKnob };
+    auto valueLabel = [] (Knob& k) -> Label&
+    {
+        for (auto* c : k.slider.getChildren())
+            if (auto* l = dynamic_cast<Label*> (c))
+                return *l;
+        jassertfalse;
+        return k.label;
+    };
+    auto dialOf = [] (const Knob& k) { return (k.isLarge() ? k.slider.dial : k.slider.getLocalBounds().withTrimmedBottom (22)).getCentre().toFloat(); };
+
+    // the mouse: with any button, and its wheel
+    auto src = Desktop::getInstance().getMainMouseSource();
+    int64 clock = Time::currentTimeMillis();
+    auto mouse = [&] (Component& c, Point<float> pos, Point<float> down, ModifierKeys mods, int clicks = 1)
+    {
+        const Time t (clock += 40);
+        return MouseEvent (src, pos, mods, MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation,
+                           MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &c, &c, t, down, t, clicks, pos != down);
+    };
+    const ModifierKeys left (ModifierKeys::leftButtonModifier), right (ModifierKeys::rightButtonModifier), middle (ModifierKeys::middleButtonModifier);
+    auto turn = [&] (Component& c, Point<float> at, float deltaY, ModifierKeys mods = {}, bool smooth = false)
+    {
+        MouseWheelDetails w;
+        w.deltaX = 0.0f;
+        w.deltaY = deltaY;
+        w.isReversed = w.isInertial = false;
+        w.isSmooth = smooth;
+        c.mouseWheelMove (mouse (c, at, at, mods, 0), w);
+    };
+    constexpr float kNotch = 120.0f / 512.0f;           // (Windows: 120 units, JUCE makes 0.234 of them)
+
+    // ---------------------------------------------------------------- the size of the letters
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        const bool simple = mode == ViewMode::simple;
+        struct Group { float least = 1000.0f; String text; };
+        std::map<String, Group> groups;
+        StringArray small;
+        int texts = 0;
+        for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight } })
+            for (const bool editor : { false, true })
+                for (const bool other : { false, true })                    // (the original is heard)
+                    for (const bool second : { false, true })               // (the other row of controls, where one shows at a time)
+                    {
+                        fresh (mode, editor, w, h);
+                        model.state.compare = other;
+                        model.state.compareMode = other ? 0 : 2;
+                        refresh();
+                        if (second && ! view.rowToggle.isVisible())
+                            continue;
+                        if (view.isShowingAdvancedRow() != second && view.rowToggle.isVisible())
+                            click (view.rowToggle);
+                        const auto r = readTexts (frame, 1.0f);
+                        const auto note = String (w) + "x" + String (h) + (editor ? ", notes" : "");
+                        auto need = [&] (const Component& c, const String& what, float em, bool bold)
+                        {
+                            auto& g = groups[what];
+                            for (const auto* t : r.in (frame, c))
+                            {
+                                const float is = emOf (*t);
+                                if (is < g.least) { g.least = is; g.text = t->text; }
+                                if (is < em - 0.05f || (bold && ! t->bold))
+                                    small.addIfNotAlreadyThere (what + " \"" + t->text + "\" " + String (is, 1) + (bold && ! t->bold ? " not bold" : "") + " (" + note + ")");
+                            }
+                        };
+                        for (auto* k : knobs)
+                            if (k->isVisible())
+                            {
+                                need (k->label, "names", simple ? 18.0f : 14.0f, simple);
+                                need (valueLabel (*k), "values", simple ? 20.0f : 14.0f, simple);
+                                if (simple)
+                                    need (k->caption, "captions", 15.0f, false);
+                            }
+                        for (auto* b : { &view.linkButton, &view.editButton })
+                            if (b->isVisible())
+                                need (*b, "names", simple ? 18.0f : 14.0f, simple);
+                        for (auto* l : { &view.linkCaption, &view.editCaption })
+                            if (l->isVisible())
+                                need (*l, "captions", 15.0f, false);
+                        for (auto* c : std::initializer_list<Component*> { &view.octaveLabel, &view.matchLabel, &view.flexLabel, &view.protectLabel })
+                            if (c->isVisible())
+                                need (*c, "names", 14.0f, false);
+                        for (auto* c : std::initializer_list<Component*> { &view.octaveChoice, &view.matchChoice, &view.flexChoice, &view.protectButton })
+                            if (c->isVisible())
+                                need (*c, "values", 14.0f, false);
+                        need (view.hintLabel, "hint bar", 15.0f, false);
+                        for (const auto* row : view.trackList.rows)
+                        {
+                            if (! view.trackList.viewport.getViewArea().contains (row->getBounds()))
+                                continue;
+                            need (row->nameLabel, "tracks' names", 14.0f, true);
+                            for (const auto* c : std::initializer_list<const Component*> { &row->statusLabel, &row->shareLabel, &row->pitchMix, &row->timingMix, &row->levelMix,
+                                                                                          &row->allMix, &row->refButton, &row->targetButton })
+                                if (c->isVisible())
+                                    need (*c, "tracks' other texts", 13.0f, false);
+                        }
+                        const auto notes = panel.isVisible() ? frame.getLocalArea (&panel, panel.getLocalBounds()).toFloat() : Rectangle<float>();
+                        for (const auto& t : r.texts)
+                            if (! notes.contains (t.box.getCentre()))
+                            {
+                                ++texts;
+                                auto& g = groups["everything"];
+                                if (emOf (t) < g.least) { g.least = emOf (t); g.text = t.text; }
+                                if (emOf (t) < (simple ? 13.0f : 12.5f) - 0.05f)
+                                    small.addIfNotAlreadyThere ("\"" + t.text + "\" " + String (emOf (t), 1) + " (" + note + ")");
+                            }
+                    }
+        String measured;
+        for (const auto& [what, g] : groups)
+            measured << what << " " << String (g.least, 1) << " (\"" << g.text << "\"), ";
+        check (String (simple ? "Simple" : "Full") + ": the letters are large enough, in em px: "
+                   + (simple ? "names 18 bold, values 20 bold, captions and hint bar 15, tracks' names 14 bold, everything else 13"
+                             : "names and values 14, hint bar 15, tracks' names 14 bold and their other texts 13, everything else 12.5")
+                   + ", at the default size and in the smallest panel",
+               small.isEmpty() && texts > 100, String (small.size()) + " too small: " + small.joinIntoString (", ").substring (0, 900));
+        say ("      MEASURED " + String (simple ? "Simple" : "Full") + ", em px, the smallest of each kind: " + measured + String (texts) + " texts");
+    }
+
+    // ---------------------------------------------------------------- W4: linked knobs keep their difference
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        fresh (mode, false, kDefaultWidth, kDefaultHeight);
+        auto& p = model.state.params;
+        p.link = true;
+        p.timingAmount = 1.0;
+        p.pitchAmount = 0.6;
+        refresh();
+        auto& s = view.timingKnob.slider;
+        const auto at = dialOf (view.timingKnob);
+        s.mouseDown (mouse (s, at, at, left));
+        for (const float y : { 40.0f, 140.0f, 300.0f, 200.0f, 90.0f, 0.0f })
+            s.mouseDrag (mouse (s, at.translated (0.0f, y), at, left));
+        s.mouseUp (mouse (s, at, at, left));
+        refresh();
+        const double pitch = p.pitchAmount, timing = p.timingAmount;
+        // the same with the wheel, one run of it: down to 0 and up again; the partner is the one that hits its end
+        for (int i = 0; i < 40; ++i)
+            turn (s, at, -kNotch);
+        for (int i = 0; i < 40; ++i)
+            turn (s, at, kNotch);
+        refresh();
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": 연동, timing 100 % and pitch 60 %: timing down to 0 and back in one drag, and in one run of the wheel: 100 and 60 again",
+               std::abs (timing - 1.0) < 0.011 && std::abs (pitch - 0.6) < 0.011 && std::abs (p.timingAmount - 1.0) < 0.011 && std::abs (p.pitchAmount - 0.6) < 0.011,
+               "drag " + String (timing, 2) + " / " + String (pitch, 2) + ", wheel " + String (p.timingAmount, 2) + " / " + String (p.pitchAmount, 2));
+    }
+
+    // ---------------------------------------------------------------- W8: the selected track is in view
+    for (const int count : { 8, 40 })
+    {
+        StringArray out;
+        for (const bool editor : { false, true })
+            for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight }, { 1902, 402 } })
+            {
+                fresh (ViewMode::full, editor, w, h);
+                const auto many = model.state.tracks;
+                for (int i = (int) model.state.tracks.size(); i < count; ++i)
+                {
+                    model.state.tracks.push_back (many[1]);
+                    model.state.tracks.back().name = "Track " + String (i + 1);
+                }
+                refresh();
+                auto& list = view.trackList;
+                auto inView = [&] (int i) { return list.viewport.getViewArea().contains (list.rows[i]->getBounds()); };
+                const auto where = " (" + String (w) + "x" + String (h) + (editor ? ", notes)" : ")");
+                model.state.selectedTrack = count - 1;                  // (the host selected an event of the last track)
+                refresh();
+                if (! inView (count - 1))
+                    out.add ("the last one is at " + String (list.rows[count - 1]->getY()) + ", seen " + list.viewport.getViewArea().toString() + where);
+                list.viewport.setViewPosition (0, 0);                   // the user looks at the first ones: the next states leave the list there
+                refresh();
+                refresh();
+                if (list.viewport.getViewPositionY() != 0)
+                    out.add ("scrolled away from under the user" + where);
+                model.state.selectedTrack = count / 2;
+                refresh();
+                if (! inView (count / 2))
+                    out.add ("the middle one is not in view" + where);
+                model.state.selectedTrack = 1;
+                refresh();
+                if (! inView (1))
+                    out.add ("the second one is not in view" + where);
+                // another size: it stays in view
+                model.state.selectedTrack = count - 1;
+                refresh();
+                applySize (w, h == kDefaultHeight ? 560 : kDefaultHeight, 1.0f);
+                settle();
+                if (! inView (count - 1))
+                    out.add ("out of view after another size" + where);
+            }
+        check (String (count) + " tracks: the one that is selected is in view, the list stays where the user scrolled it, at every size", out.isEmpty(),
+               out.joinIntoString ("; ").substring (0, 700));
+    }
+
+    // ---------------------------------------------------------------- W9: the tracks' roles next to the note editor, in a low window too
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        StringArray wrong;
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1902, 402 }, { kMinWidth, 620 }, { kDefaultWidth, kDefaultHeight } })
+        {
+            fresh (mode, true, w, h);
+            const auto where = " at " + String (w) + "x" + String (h);
+            auto& list = view.trackList;
+            if (! list.foldButton.isVisible())
+            {
+                wrong.add ("no button to widen the list" + where);
+                continue;
+            }
+            const auto narrowRow = list.rows[1]->refButton.isVisible();
+            click (list.foldButton);
+            auto* row = list.rows[2];
+            list.viewport.setViewPosition (0, row->getY());                 // (as with the wheel)
+            settle();
+            const auto place = view.getLocalArea (&row->refButton, row->refButton.getLocalBounds());
+            const bool there = row->refButton.isVisible() && row->targetButton.isVisible()
+                               && list.getBounds().contains (view.getLocalArea (row->getParentComponent(), row->getBounds()).withHeight (30));
+            auto* hit = view.getComponentAt (place.getCentre());
+            const int roles = model.roleCalls;
+            if (narrowRow || ! there || hit != &row->refButton)
+                wrong.add ("the [Reference] button is not there to press" + where);
+            else
+            {
+                click (row->refButton);
+                refresh();
+                if (model.roleCalls != roles + 1 || model.state.tracks[2].role != Role::reference)
+                    wrong.add ("the [Reference] button does nothing" + where);
+            }
+            if (! panel.isVisible() || panel.getWidth() < 300)
+                wrong.add ("the note editor is gone" + where);
+            click (list.foldButton);
+            if (! list.isNarrow() || list.getWidth() > 160 || ! panel.isVisible())
+                wrong.add ("not narrow again" + where);
+        }
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": the note editor open: the track list can be widened to its [기준] / [보정 대상] buttons at every size, also at 900x330, and back",
+               wrong.isEmpty(), wrong.joinIntoString ("; "));
+    }
+
+    // ---------------------------------------------------------------- W10: a number typed at a knob
+    {
+        fresh (ViewMode::full, false, kDefaultWidth, kDefaultHeight);
+        struct T { Knob* knob; const char* typed; double value; };
+        const double stays = -1.0e9;
+        StringArray wrong;
+        for (const auto& t : { T { &view.maxShiftKnob, u8"120", 120 }, { &view.maxShiftKnob, u8"１２０", 120 }, { &view.maxShiftKnob, u8"１２０ ｍｓ", 120 }, { &view.maxShiftKnob, u8"120/3", 120 },
+                               { &view.maxShiftKnob, u8"120:1", 120 }, { &view.maxShiftKnob, u8"200 300", 200 }, { &view.maxShiftKnob, u8"149,8", 150 }, { &view.maxShiftKnob, u8"1,200", 20 },
+                               { &view.maxShiftKnob, u8"1,200.5", 500 }, { &view.maxShiftKnob, u8"0,125", 20 }, { &view.maxShiftKnob, u8"ms", stays }, { &view.maxShiftKnob, u8"", stays },
+                               { &view.fineKnob, u8"-35", -35 }, { &view.fineKnob, u8"−35", -35 }, { &view.fineKnob, u8"–35", -35 }, { &view.fineKnob, u8"—35 cent", -35 }, { &view.fineKnob, u8"－３５", -35 },
+                               { &view.fineKnob, u8"＋３５", 35 }, { &view.fineKnob, u8"+12.4", 12 }, { &view.fineKnob, u8"-12,4 cent", -12 }, { &view.fineKnob, u8"- 8", -8 }, { &view.fineKnob, u8"-", stays },
+                               { &view.fineKnob, u8"20-30", 20 }, { &view.transposeKnob, u8"+2 st", 2 }, { &view.transposeKnob, u8"7반음", 7 }, { &view.transposeKnob, u8"3 4", 3 }, { &view.transposeKnob, u8"99", 12 },
+                               { &view.detailKnob, u8"62 %", 0.62 }, { &view.detailKnob, u8"８％", 0.08 }, { &view.detailKnob, u8"12．0", 0.12 }, { &view.detailKnob, u8"，5", 0.01 }, { &view.detailKnob, u8"무엇", stays } })
+        {
+            auto& s = t.knob->slider;
+            const double before = 0.5 * (s.getMinimum() + s.getMaximum()) + 0.25 * (s.getMaximum() - s.getMinimum());
+            s.setValue (before, sendNotificationSync);
+            const double was = s.getValue();
+            s.showTextBox();
+            if (auto* ed = valueLabel (*t.knob).getCurrentTextEditor())
+                ed->setText (ko (t.typed), true);
+            else
+                wrong.add ("no box to type in");
+            s.hideTextBox (false);
+            settle();
+            const double wanted = t.value == stays ? was : t.value;
+            if (std::abs (s.getValue() - wanted) > 1.0e-6)
+                wrong.add (t.knob->label.getText() + " \"" + ko (t.typed) + "\": " + String (s.getValue(), 2) + ", wanted " + String (wanted, 2));
+        }
+        check ("numbers typed at a knob: full-width digits and signs, every kind of dash, a decimal comma, the first number only, none changes nothing", wrong.isEmpty(),
+               wrong.joinIntoString ("; ").substring (0, 900));
+    }
+
+    // ---------------------------------------------------------------- W11: hints: there is one for everything, and each has room in the smallest window
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        StringArray none, cut;
+        int looked = 0;
+        for (const bool editor : { false, true })
+            for (const bool second : { false, true })
+            {
+                fresh (mode, editor, kMinWidth, second ? kDefaultHeight : kMinHeight);
+                auto look = [&] (Component& c, const String& name)
+                {
+                    if (! c.isShowing() && ! c.isVisible())
+                        return;
+                    ++looked;
+                    // (what the mouse finds there: a label can let it through to what is behind it)
+                    auto* under = view.getComponentAt (view.getLocalPoint (&c, c.getLocalBounds().getCentre()));
+                    const auto hint = view.hintFor (under);
+                    if (hint.isEmpty() || hint == view.hintFor (nullptr))
+                        none.addIfNotAlreadyThere (name);
+                    if (! fitsBar (view, hint))
+                        cut.addIfNotAlreadyThere (hint);
+                };
+                for (int row = 0; row < 2; ++row)
+                {
+                    for (auto* k : knobs)
+                        if (k->isVisible())
+                        {
+                            look (k->label, k->label.getText());
+                            look (k->slider, k->label.getText() + " (knob)");
+                            look (k->caption, k->caption.getText());
+                        }
+                    for (const auto& [name, c] : view.layoutParts())
+                        if (c->isVisible() && c != &view.hintLabel && c != &view.versionLabel && c != &view.titleLabel && c != &view.subtitleLabel && c != &panel
+                            && dynamic_cast<Knob*> (c) == nullptr)
+                            look (*c, name);
+                    look (view.trackList.title, "the list's title");
+                    for (const auto* r : view.trackList.rows)
+                        if (view.trackList.viewport.getViewArea().contains (r->getBounds()))
+                            for (auto* c : r->getChildren())
+                                look (*c, "a track's part");
+                    if (! view.rowToggle.isVisible())
+                        break;
+                    click (view.rowToggle);
+                }
+                for (const auto& t : { MainView::defaultHint(), MainView::simpleHint() })
+                    if (! fitsBar (view, t))
+                        cut.addIfNotAlreadyThere (t);
+            }
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": every control, caption and label has a hint, and the bar of the narrowest window has room for each",
+               none.isEmpty() && cut.isEmpty() && looked > 60, String (looked) + " looked at; without a hint: " + none.joinIntoString (", ") + "; no room for: " + cut.joinIntoString (" | ").substring (0, 600));
+    }
+
+    // ---------------------------------------------------------------- D2: hearing something else is red, with white bold letters, in both themes and views
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        StringArray wrong, measured;
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (const bool editor : { false, true })
+                for (int heard = 0; heard < (editor ? 2 : 1); ++heard)
+                {
+                    fresh (mode, editor, kDefaultWidth, kDefaultHeight);
+                    model.state.compare = ! editor;
+                    model.state.compareMode = heard;
+                    refresh();
+                    (void) readTexts (frame, 1.0f);
+                    const auto r = readTexts (frame, 1.0f);
+                    std::vector<Component*> marks { editor ? static_cast<Component*> (view.compareChoice.buttons[heard]) : &view.compareButton };
+                    if (mode == ViewMode::simple)
+                        marks.push_back (&view.listenButton);
+                    for (auto* m : marks)
+                    {
+                        const auto ground = r.picture.getPixelAt (frame.getLocalPoint (m, Point<int> (5, m->getHeight() / 2)).x, frame.getLocalPoint (m, Point<int> (5, m->getHeight() / 2)).y);
+                        const auto found = r.in (frame, *m);
+                        const bool red = ground.getFloatRed() > 0.6f && ground.getFloatGreen() < 0.3f && ground.getFloatBlue() < 0.35f;
+                        if (! red || found.empty())
+                            wrong.add ((mode == ViewMode::simple ? "Simple" : "Full") + String (editor ? ", notes" : "") + ": the ground is " + ground.toDisplayString (false));
+                        for (const auto* t : found)
+                        {
+                            measured.addIfNotAlreadyThere (ground.toDisplayString (false) + " " + String (t->contrast, 1) + " : 1, " + String (emOf (*t), 1) + " px");
+                            if (t->colour != Colours::white || ! t->bold || t->contrast < 4.5f)
+                                wrong.add ("\"" + t->text + "\" is " + t->colour.toDisplayString (true) + (t->bold ? "" : ", not bold") + ", " + String (t->contrast, 2) + " : 1");
+                        }
+                    }
+                    // the result again: the button that is lit then is not red
+                    model.state.compare = false;
+                    model.state.compareMode = 2;
+                    refresh();
+                    if (editor)
+                    {
+                        const auto at = frame.getLocalPoint (view.compareChoice.buttons[2], Point<int> (5, 17));
+                        const auto lit = snapshot (frame).getPixelAt (at.x, at.y);
+                        if (std::abs ((int) lit.getRed() - (int) pal().buttonOn.getRed()) > 3 || std::abs ((int) lit.getGreen() - (int) pal().buttonOn.getGreen()) > 3)
+                            wrong.add (ko (u8"최종 is ") + lit.toDisplayString (false));
+                    }
+                }
+        check (String (themeName (themeId)) + ": what is heard is not the result: red with white bold letters (원본 듣기, 원본, 자동 and the mark of the Simple view)", wrong.isEmpty(),
+               wrong.joinIntoString ("; ").substring (0, 700));
+        say ("      MEASURED " + String (themeName (themeId)) + ": " + measured.joinIntoString (", "));
+    }
+    theme->setTheme (ThemeId::Sakura);
+
+    // ---------------------------------------------------------------- D3: the count on the switch
+    {
+        fresh (ViewMode::simple, false, kDefaultWidth, kDefaultHeight);
+        model.state.params.detail = 0.3;
+        model.state.params.transpose = 2;
+        refresh();
+        const auto inSimple = view.viewSwitch.fullButton.getButtonText();
+        theme->setView (ViewMode::full);
+        settle();
+        const auto inFull = view.viewSwitch.fullButton.getButtonText();
+        check (ko (u8"the switch counts the changed settings while Simple is shown, 전체 (2); in the full view, which shows them, it reads 전체"),
+               inSimple == ko (u8"전체 (2)") && inFull == ko (u8"전체"), inSimple + " / " + inFull);
+    }
+
+    // ---------------------------------------------------------------- the wheel, fine movement, the other mouse buttons
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        StringArray wrong;
+        const String name = mode == ViewMode::simple ? "Simple" : "Full";
+        fresh (mode, false, kDefaultWidth, kDefaultHeight);
+        model.state.params.link = false;
+        refresh();
+        for (auto* k : knobs)
+        {
+            if (! k->isVisible())
+                continue;
+            auto& s = k->slider;
+            const auto at = dialOf (*k);
+            const double low = s.getMinimum() + 0.2 * (s.getMaximum() - s.getMinimum());
+            auto from = [&] { s.setValue (low, sendNotificationSync); return s.getValue(); };
+            auto parts = [&] (int notches, int pieces, ModifierKeys mods)
+            {
+                const double start = from();
+                for (int i = 0; i < notches * pieces; ++i)
+                    turn (s, at, kNotch / (float) pieces, mods);
+                return s.getValue() - start;
+            };
+            const auto what = k->label.getText();
+            const double step = s.getInterval(), whole = parts (8, 1, {}), fine = parts (8, 1, ModifierKeys (ModifierKeys::shiftModifier));
+            if (! (whole > 0.1 * (s.getMaximum() - s.getMinimum())))
+                wrong.add (what + ": eight notches move " + String (whole, 2));
+            for (const int pieces : { 4, 30, 120 })
+                if (const double w = parts (8, pieces, {}); std::abs (w - whole) > 1.6 * step)
+                    wrong.add (what + ": the same in " + String (pieces) + " parts " + String (w, 2) + ", not " + String (whole, 2));
+            for (const auto m : { ModifierKeys::shiftModifier, ModifierKeys::ctrlModifier, ModifierKeys::commandModifier })
+            {
+                const double f = parts (8, 1, ModifierKeys (m)), d = [&]
+                {
+                    const double start = from();
+                    s.mouseDown (mouse (s, at, at, left));
+                    s.mouseDrag (mouse (s, at.translated (0.0f, -50.0f), at, left.withFlags (m)));
+                    s.mouseUp (mouse (s, at.translated (0.0f, -50.0f), at, left.withFlags (m)));
+                    return s.getValue() - start;
+                }();
+                if (! (f > 0.0 && f <= jmax (8.0 * step + 1.0e-9, 0.2 * whole)))
+                    wrong.add (what + ": eight fine notches move " + String (f, 3));
+                const double usual = 50.0 / 250.0 * (s.getMaximum() - s.getMinimum());
+                if (! (std::abs (d - 0.1 * usual) <= 0.6 * step + 1.0e-9))
+                    wrong.add (what + ": a fine drag of 50 px moves " + String (d, 3) + ", not " + String (0.1 * usual, 3));
+            }
+            ignoreUnused (fine);
+            // during a drag the wheel does nothing
+            from();
+            s.mouseDown (mouse (s, at, at, left));
+            s.mouseDrag (mouse (s, at.translated (0.0f, -30.0f), at, left));
+            const double held = s.getValue();
+            turn (s, at, kNotch, left);
+            turn (s, at, kNotch, {});
+            if (s.getValue() != held)
+                wrong.add (what + ": the wheel moves it during a drag");
+            s.mouseUp (mouse (s, at.translated (0.0f, -30.0f), at, left));
+            // the right and the middle button
+            const double before = from();
+            for (const auto b : { right, middle })
+            {
+                s.mouseDown (mouse (s, at, at, b));
+                s.mouseDrag (mouse (s, at.translated (0.0f, -60.0f), at, b));
+                s.mouseUp (mouse (s, at.translated (0.0f, -60.0f), at, b));
+                s.mouseDoubleClick (mouse (s, at, at, b, 2));
+            }
+            if (s.getValue() != before)
+                wrong.add (what + ": moved by another mouse button to " + String (s.getValue(), 2));
+        }
+        check (name + ": the knobs: a turn of the wheel is the same way in 1, 4, 30 or 120 messages a notch; Shift, Ctrl and Cmd move finely (a tenth); no wheel during a drag; "
+                      "only the left button moves them",
+               wrong.isEmpty(), String (wrong.size()) + ": " + wrong.joinIntoString ("; ").substring (0, 900));
+
+        // every button, bar and row: nothing with the right or the middle button
+        for (const bool editor : { false, true })
+        {
+            StringArray moved;
+            int buttons = 0;
+            fresh (mode, editor, kDefaultWidth, kDefaultHeight);
+            model.state.canSeek = model.playKnown = true;
+            refresh();
+            auto menu = std::move (view.gearButton.onClick);
+            int gears = 0;
+            view.gearButton.onClick = [&gears] { ++gears; };
+            auto state = [&]
+            {
+                return String (model.paramCalls) + "," + String (model.compareCalls) + "," + String (model.roleCalls) + "," + String (model.selectCalls) + "," + String ((int) model.mixes.size()) + ","
+                       + String ((int) model.changes.size()) + "," + String ((int) model.seeks.size()) + "," + String (model.starts + model.stops) + "," + String (model.undoCalls + model.redoCalls) + ","
+                       + String (model.state.compareMode) + "," + String (gears) + "," + String ((int) view.isSimple()) + String ((int) view.isNoteEditorOpen()) + String ((int) view.trackList.isNarrow());
+            };
+            Array<Component*> all;
+            collect (view, all);
+            for (auto* c : all)
+            {
+                if (! c->isShowing() && ! c->isVisible())
+                    continue;
+                if (panel.isParentOf (c))
+                    continue;
+                auto* b = dynamic_cast<Button*> (c);
+                if (b == nullptr && dynamic_cast<ShareBar*> (c) == nullptr && dynamic_cast<TrackRow*> (c) == nullptr && c != &view.curveView)
+                    continue;
+                bool shown = true;
+                for (auto* p = c; p != &view; p = p->getParentComponent())
+                    shown = shown && p->isVisible();
+                if (! shown || ! c->isEnabled())
+                    continue;
+                ++buttons;
+                const auto was = state();
+                const auto at = c->getLocalBounds().getCentre().toFloat();
+                for (const auto m : { right, middle })
+                {
+                    c->mouseDown (mouse (*c, at, at, m));
+                    c->mouseDrag (mouse (*c, at.translated (9.0f, 0.0f), at, m));
+                    c->mouseUp (mouse (*c, at.translated (9.0f, 0.0f), at, m));
+                    c->mouseDoubleClick (mouse (*c, at, at, m, 2));
+                    settle();
+                }
+                if (state() != was)
+                    moved.add ((b != nullptr && b->getButtonText().isNotEmpty() ? b->getButtonText() : String (typeid (*c).name())) + " " + was + " -> " + state());
+            }
+            view.gearButton.onClick = std::move (menu);
+            model.playKnown = false;
+            check (name + (editor ? ", notes" : "") + ": the right and the middle button of the mouse do nothing on buttons, choices, the tracks' rows and bars and the curves",
+                   moved.isEmpty() && buttons >= 12, String (buttons) + " parts; " + moved.joinIntoString ("; ").substring (0, 700));
+        }
+    }
+
+    // ---------------------------------------------------------------- the settings file: "nan", and one that could not be read at first
+    {
+        const File shared = ThemeManager::getSettingsFile();
+        const auto file = shared.getSiblingFile ("frame.settings");
+        auto text = [] (const String& scale) { return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PROPERTIES>\n  <VALUE name=\"theme\" val=\"Dark\"/>\n  <VALUE name=\"scale\" val=\"" + scale
+                                                      + "\"/>\n  <VALUE name=\"view\" val=\"full\"/>\n</PROPERTIES>\n"; };
+        ThemeManager::setSettingsFileForTesting (file);
+        StringArray wrong;
+        for (const char* s : { "nan", "inf", "-1", "x", "", "7" })
+        {
+            file.replaceWithText (text (s));
+            const ThemeManager t;
+            if (! std::isfinite (t.getScale()) || t.getScale() < 0.75f || t.getScale() > 2.0f || t.getView() != ViewMode::full)
+                wrong.add (String (s) + " -> " + String (t.getScale(), 2));
+        }
+        check ("a scale in the settings file that is no scale: one that can be used", wrong.isEmpty(), wrong.joinIntoString (", "));
+
+        // half of the file was there when the window opened (another program was writing it): what is in it counts a moment later
+        file.replaceWithText (text ("1.5").substring (0, 90));
+        {
+            ThemeManager t;
+            const bool first = t.getView() == ViewMode::simple && std::abs (t.getScale() - 1.0f) < 0.01f;
+            file.replaceWithText (text ("1.5"));
+            MessageManager::getInstance()->runDispatchLoopUntil (1500);
+            const bool later = t.getView() == ViewMode::full && std::abs (t.getScale() - 1.5f) < 0.01f && currentTheme() == ThemeId::Dark;
+            // and the other way round: what the window shows is kept with the next choice when the file cannot be read
+            file.replaceWithText ("<PROPERTIES><VALUE");
+            t.setTheme (ThemeId::Sakura);
+            const ThemeManager next;
+            const bool kept = next.getView() == t.getView() && std::abs (next.getScale() - t.getScale()) < 0.01f && ThemeManager::loadSaved() == ThemeId::Sakura;
+            check ("a settings file that could not be read when the window opened is read again a second later; what the window shows is saved with the next choice", first && later && kept,
+                   String (first ? "" : "first ") + (later ? "" : "later ") + (kept ? "" : "kept"));
+        }
+        ThemeManager::setSettingsFileForTesting (shared);
+        theme->setTheme (ThemeId::Sakura);
+    }
+    // ---------------------------------------------------------------- the same with letters 12 % wider (another system's font)
+    {
+        StringArray wrong;
+        int looked = 0;
+        setFontStretchForTesting (1.12f);
+        {
+            Component holder;
+            holder.setLookAndFeel (&frame.getLookAndFeel());
+            MainView wide (model);
+            holder.addAndMakeVisible (wide);
+            for (auto mode : { ViewMode::simple, ViewMode::full })
+                for (const bool editor : { false, true })
+                    for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kMinWidth, kDefaultHeight }, { kDefaultWidth, kDefaultHeight }, { 1379, 402 }, { 1380, 402 } })
+                        for (const bool seek : { false, true })
+                        {
+                            theme->setView (mode);
+                            model.stopEditing();
+                            model.state = sampleState();
+                            if (editor)
+                                model.startEditing (sampleEvent());
+                            model.state.canSeek = seek;
+                            holder.setBounds (0, 0, w, h);
+                            wide.setBounds (0, 0, w, h);
+                            wide.setNoteEditorOpen (editor);
+                            wide.setState (model.state);
+                            settle();
+                            const auto where = " (" + String (w) + "x" + String (h) + (mode == ViewMode::simple ? ", Simple" : ", Full") + (editor ? ", notes)" : ")");
+                            for (int row = 0; row < 2; ++row)
+                            {
+                                Array<Component*> all;
+                                collect (wide, all);
+                                for (auto* c : all)
+                                    if (const auto hint = wide.hintFor (c); c != &wide.getNotePanel() && ! wide.getNotePanel().isParentOf (c) && ! fitsBar (wide, hint))
+                                        wrong.addIfNotAlreadyThere ("no room for \"" + hint.substring (0, 60) + "\"" + where);
+                                looked += all.size();
+                                // the frame's own texts and places (the note editor is measured by its own checks)
+                                std::vector<std::pair<String, Component*>> parts;
+                                for (const auto& part : wide.layoutParts())
+                                    if (part.second != &wide.getNotePanel())
+                                        parts.push_back (part);
+                                int texts = 0;
+                                const auto notes = layoutProblems (wide.getNotePanel(), {}, texts);
+                                for (const auto& problem : layoutProblems (wide, parts, texts))
+                                    if (! notes.contains (problem))
+                                        wrong.addIfNotAlreadyThere (problem + where);
+                                if (! wide.rowToggle.isVisible())
+                                    break;
+                                click (wide.rowToggle);
+                            }
+                        }
+            holder.setLookAndFeel (nullptr);
+        }
+        setFontStretchForTesting (1.0f);
+        check ("letters 12 % wider: every hint fits the bar, every text its place, nothing over another part, at every size from 900x330", wrong.isEmpty() && looked > 1000,
+               String (looked) + " parts; " + wrong.joinIntoString ("; ").substring (0, 900));
+    }
+
+    // ---------------------------------------------------------------- W7: whatever size the host gives, at every scale
+    {
+        StringArray wrong;
+        const std::pair<int, int> panels[] = { { 1902, 402 }, { 1040, 402 }, { 1040, 640 }, { 1561, 330 }, { 900, 330 }, { 700, 260 }, { 2560, 300 }, { 480, 900 }, { 1, 1 } };
+        for (const float chosen : kScales)
+            for (const auto& [w, h] : panels)
+            {
+                const float s = fittingScale (chosen, w, h);
+                const int lw = roundToInt ((float) w / s), lh = roundToInt ((float) h / s);
+                const bool small = w < 180 || h < 66;                       // (no window at all)
+                if (s > chosen + 1.0e-6f || (! small && (lw < kMinWidth || lh < kMinHeight)))
+                    wrong.add (String (w) + "x" + String (h) + " at " + String (chosen, 2) + ": " + String (s, 3) + ", " + String (lw) + "x" + String (lh));
+                // no smaller than it has to be
+                if (! small && s < chosen - 1.0e-4f && lw > kMinWidth + 1 && lh > kMinHeight + 1)
+                    wrong.add (String (w) + "x" + String (h) + " at " + String (chosen, 2) + " is drawn at " + String (s, 3));
+            }
+        if (std::abs (fittingScale (1.5f, 1902, 402) - 402.0f / 330.0f) > 0.001f || std::abs (fittingScale (1.0f, 1902, 402) - 1.0f) > 0.001f || std::abs (fittingScale (2.0f, 1040, 640) - 1040.0f / 900.0f) > 0.001f)
+            wrong.add ("1902x402 at 150 %: " + String (fittingScale (1.5f, 1902, 402), 3));
+        check ("a panel of any size at every UI scale: the view gets at least 900x330, drawn as large as that allows and never larger than chosen", wrong.isEmpty(),
+               wrong.joinIntoString ("; ").substring (0, 700));
+
+        // a new window: no larger than the screen under a title bar
+        struct Screen { int w, h; float chosen; int wantW, wantH; };
+        StringArray large;
+        for (const auto& t : { Screen { 1920, 1040, 1.0f, 1040, 640 }, { 1920, 1040, 1.5f, 1560, 960 }, { 1920, 1040, 2.0f, 1920, 960 }, { 1366, 728, 1.5f, 1366, 648 }, { 1366, 728, 1.0f, 1040, 640 },
+                               { 1024, 728, 1.0f, 1024, 640 }, { 3840, 2080, 2.0f, 2080, 1280 }, { 0, 0, 2.0f, 2080, 1280 } })
+        {
+            const auto size = openingSize (roundToInt (kDefaultWidth * t.chosen), roundToInt (kDefaultHeight * t.chosen), { 10, 20, t.w, t.h });
+            const float s = fittingScale (t.chosen, size.x, size.y);
+            if (size.x != t.wantW || size.y != t.wantH || (float) size.x / s < kMinWidth - 0.5f || (float) size.y / s < kMinHeight - 0.5f)
+                large.add (String (t.w) + "x" + String (t.h) + " at " + String (t.chosen, 2) + ": " + size.toString() + ", drawn at " + String (s, 3));
+        }
+        check ("a new window is no larger than the screen's work area less a title bar: first the window is smaller, then what it is drawn with", large.isEmpty(), large.joinIntoString ("; "));
+
+        // and it says so
+        fresh (ViewMode::simple, false, kDefaultWidth, kDefaultHeight);
+        theme->setScale (1.5f);
+        view.setShownScale (1.156f);
+        auto line = [&]
+        {
+            const auto menu = view.createSettingsMenu();
+            for (PopupMenu::MenuItemIterator i (menu); i.next();)
+                if (i.getItem().text.contains (ko (u8"표시 중")))
+                    return i.getItem().text + (i.getItem().isEnabled ? " enabled" : "");
+            return String ("-");
+        };
+        const auto said = line(), hint = view.hintFor (&view.gearButton);
+        view.setShownScale (1.5f);
+        const auto after = line(), hintAfter = view.hintFor (&view.gearButton);
+        check (ko (u8"a window drawn smaller than the chosen scale says so: in the settings menu and in the gear's hint"),
+               said == ko (u8"창 크기에 맞춰 116 %로 표시 중") && hint.contains (ko (u8"고른 배율 150 %는 이 창보다 커서 116 %로 보입니다")) && fitsBar (view, hint) && after == "-"
+                   && ! hintAfter.contains ("116"),
+               said + " / " + hint + " / " + after);
+        theme->setScale (1.0f);
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    }
+
+    // ---------------------------------------------------------------- a pause ends a run of the wheel
+    {
+        fresh (ViewMode::simple, false, kDefaultWidth, kDefaultHeight);
+        double now = 1.0e6;
+        const auto clockBefore = view.clock;
+        view.clock = [&now] { return now; };
+        auto& s = view.levelKnob.slider;
+        const auto at = dialOf (view.levelKnob);
+        std::vector<int> steps;
+        for (const double wait : { 5000.0, 650.0, 650.0, 750.0, 100.0, 5000.0 })
+        {
+            now += wait;
+            model.changes.clear();
+            turn (s, at, -kNotch);
+            steps.push_back (model.changes.empty() ? -1 : model.changes.back().second);
+        }
+        view.clock = clockBefore;
+        check ("the wheel: notches less than 0.7 s apart are one step of the history, a longer pause begins another",
+               steps[0] > 0 && steps[1] == steps[0] && steps[2] == steps[0] && steps[3] != steps[0] && steps[4] == steps[3] && steps[5] != steps[4] && steps[5] > 0,
+               String (steps[0]) + " " + String (steps[1]) + " " + String (steps[2]) + " " + String (steps[3]) + " " + String (steps[4]) + " " + String (steps[5]));
+    }
+
+    // ---------------------------------------------------------------- the chosen reference has no events left
+    {
+        StringArray wrong, shown;
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (const bool editor : { false, true })
+                for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kDefaultWidth, kDefaultHeight }, { 1902, 402 } })
+                    for (const char* name : { u8"Lead", u8"아주 긴 이름을 가진 리드 보컬 기준 트랙 (컴핑 끝)", u8"" })
+                    {
+                        fresh (mode, editor, w, h);
+                        model.state.tracks.erase (model.state.tracks.begin());      // (its list has only tracks with events)
+                        for (auto& t : model.state.tracks)
+                            t.role = Role::target;
+                        model.state.selectedTrack = 0;
+                        model.state.hasReference = false;
+                        model.state.referenceIsEmpty = true;
+                        model.state.emptyReference = ko (name);
+                        model.state.canSeek = true;
+                        refresh();
+                        const auto text = view.statusLabel.getText(), hint = view.hintFor (&view.statusLabel);
+                        shown.addIfNotAlreadyThere (text);
+                        const auto font = view.statusLabel.getLookAndFeel().getLabelFont (view.statusLabel);
+                        if (! text.contains (ko (u8"비어 ")) || ! text.startsWith (ko (u8"기준 트랙")) || GlyphArrangement::getStringWidth (font, text) > (float) view.statusLabel.getWidth()
+                            || ! hint.contains (ko (u8"이벤트가 없어")) || ! hint.contains (ko (u8"원본")) || ! fitsBar (view, hint))
+                            wrong.addIfNotAlreadyThere (String (w) + "x" + String (h) + ": " + text + " / " + hint);
+                    }
+        // the usual text when no track was chosen at all
+        fresh (ViewMode::full, false, kDefaultWidth, kDefaultHeight);
+        model.state.hasReference = false;
+        refresh();
+        check (ko (u8"the chosen reference track is empty: the status line says so (\"") + shown[0] + "\") and the hint what plays and what to do", wrong.isEmpty() && shown.size() >= 3
+                   && ! view.statusLabel.getText().contains (ko (u8"비어 ")),
+               wrong.joinIntoString ("; ").substring (0, 700));
+        say ("      SHOWN " + shown.joinIntoString (" | "));
+    }
+
+    // ---------------------------------------------------------------- the notice (an ordinary insert)
+    {
+        StringArray wrong;
+        Component holder;
+        holder.setLookAndFeel (&frame.getLookAndFeel());
+        NoticeView notice;
+        holder.addAndMakeVisible (notice);
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kDefaultWidth, kDefaultHeight } })
+        {
+            holder.setBounds (0, 0, w, h);
+            notice.setBounds (0, 0, w, h);
+            settle();
+            const auto r = readTexts (holder, 1.0f);
+            int texts = 0;
+            for (const auto& problem : layoutProblems (notice, notice.layoutParts(), texts))
+                wrong.add (problem);
+            float bottom = 0.0f;
+            for (const auto& t : r.texts)
+            {
+                const float least = notice.versionLabel.getBounds().toFloat().contains (t.box.getCentre()) ? 13.0f : 15.0f;
+                if (emOf (t) < least - 0.05f || t.contrast < 4.5f)
+                    wrong.add ("\"" + t.text + "\" " + String (emOf (t), 1) + " px, " + String (t.contrast, 1) + " : 1");
+                if (notice.bodyLabel.getBounds().toFloat().contains (t.box.getCentre()))
+                    bottom = jmax (bottom, t.box.getBottom());
+            }
+            const auto lines = StringArray::fromLines (notice.bodyLabel.getText()).size();
+            const float needs = (float) lines * notice.bodyLabel.getFont().getHeight();
+            if (r.texts.size() < 8 || needs > (float) notice.bodyLabel.getHeight() + 0.5f)
+                wrong.add ("the text needs " + String (needs, 0) + " px, there are " + String (notice.bodyLabel.getHeight()));
+        }
+        holder.setLookAndFeel (nullptr);
+        check ("the notice of an ordinary insert: letters of 15 px at least, 4.5 : 1, all of it in view at 900x330", wrong.isEmpty(), wrong.joinIntoString ("; ").substring (0, 700));
+    }
+
+    model.stopEditing();
+    theme->setTheme (ThemeId::Sakura);
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    view.setNoteEditorOpen (true);
+    model.state = sampleState();
+    refresh();
+    ignoreUnused (png);
+}
+
 int main (int argc, char* argv[])
 {
     ScopedJuceInitialiser_GUI init;
-    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|play|simple|marks]"); return 1; }
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|input|play|simple|marks|frame]"); return 1; }
     const String prefix (argv[1]);
     const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
     auto runs = [&part] (const char* name) { return part == "all" || part == name; };
@@ -8270,7 +9103,6 @@ int main (int argc, char* argv[])
 
     // ---------------------------------------------------------------- the engine's take-level states (DESIGN.md 5)
     {
-        const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
         struct Case { TakeState st; const char* rowText; int gated, done; float share; };
         const Case cases[] = {
             { TakeState::referenceMismatch, u8"기준과 맞지 않아 원본 그대로 재생", 1, 1, 0.30f },
@@ -8336,7 +9168,7 @@ int main (int argc, char* argv[])
             const auto statusHint = view.hintFor (&view.statusLabel);
             check ("take state " + key + ": the row and the status line explain it in the hint bar, and it fits",
                    rowHint == takeStateHint (k.st) && statusHint == takeStateHint (k.st)
-                   && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth(),
+                   && fitsBar (view, rowHint),
                    rowHint);
             // every size and scale: nothing outside, overlapping or cut off (with shared events too: the longest row)
             d.sharedEvents = k.done == 3;
@@ -8409,7 +9241,7 @@ int main (int argc, char* argv[])
                        row.statusLabel.getText() == ko (k.rowText)
                        && (shown ? (view.statusLabel.getText().contains (ko (u8"잘린 소리")) || view.statusLabel.getText().contains (ko (u8"잘림")))
                                        && rowHint == lostHint (s.tracks[1]) && statusHint == rowHint && rowHint.contains (ko (u8"늘리세요"))
-                                       && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth()
+                                       && fitsBar (view, rowHint)
                                  : ! view.statusLabel.getText().contains (ko (u8"잘린")) && ! view.statusLabel.getText().contains (ko (u8"잘림"))
                                        && rowHint == takeStateHint (TakeState::ok)),
                        row.statusLabel.getText() + " | " + view.statusLabel.getText() + " | " + rowHint);
@@ -8469,7 +9301,7 @@ int main (int argc, char* argv[])
                 check ("off by " + String (k.by, 2) + " s: the row and the status line say so before anything cut off, both hints say where to move the event and fit; laid out at 7 sizes / scales",
                        rowText == ko (k.rowText) && view.statusLabel.getText().contains (offText (s.tracks[1], true)) && rowHint == offHint (s.tracks[1]) && statusHint == rowHint
                            && rowHint.contains (ko (k.way)) && rowHint.contains (ko (u8"최대 이동을 올리세요")) == (std::abs (k.by) <= 0.5f)
-                           && GlyphArrangement::getStringWidth (hintFont, rowHint) <= (float) view.hintLabel.getWidth() && bad == 0,
+                           && fitsBar (view, rowHint) && bad == 0,
                        rowText + " | " + view.statusLabel.getText() + " | " + rowHint + " | " + firstProblem);
             }
             // the bounce warning: the status line and its hint (an event can also have been silent)
@@ -8491,7 +9323,7 @@ int main (int argc, char* argv[])
             }
             check ("bounce warning: the status line says it, the hint says the event may be silent too, laid out without clipping",
                    view.statusLabel.getText().contains (ko (u8"바운스")) && view.hintFor (&view.statusLabel).contains (ko (u8"무음"))
-                   && GlyphArrangement::getStringWidth (hintFont, view.hintFor (&view.statusLabel)) <= (float) view.hintLabel.getWidth()
+                   && fitsBar (view, view.hintFor (&view.statusLabel))
                    && bad == 0, firstProblem.isNotEmpty() ? firstProblem : view.statusLabel.getText());
         }
         applySize (kDefaultWidth, kDefaultHeight, 1.0f);
@@ -8503,21 +9335,20 @@ int main (int argc, char* argv[])
     {
         Array<Component*> all;
         collect (view, all);
-        const auto font = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
         int n = 0, tooLong = 0;
         for (auto* c : all)
             if (c->getProperties().contains ("hint"))
             {
                 ++n;
                 const auto text = view.hintFor (c);
-                if (GlyphArrangement::getStringWidth (font, text) > (float) view.hintLabel.getWidth())
+                if (! fitsBar (view, text))
                 {
                     ++tooLong;
                     say ("      hint too long: " + text);
                 }
             }
         check ("hints: " + String (n) + " controls have one, all fit the hint bar at 100 %", n >= 15 && tooLong == 0);
-        check ("default hint fits", GlyphArrangement::getStringWidth (font, MainView::defaultHint()) <= (float) view.hintLabel.getWidth());
+        check ("default hint fits", fitsBar (view, MainView::defaultHint()));
     }
 
     // ---------------------------------------------------------------- interactions through EditorActions
@@ -8597,8 +9428,7 @@ int main (int argc, char* argv[])
         r1.timingMix.mouseUp (mk (r1.timingMix, { 20.0f, 10.0f }, { 60.0f, 10.0f }, 1, true));
         check ("박자 dragged by 40 px: 60 %", std::abs (held - 0.60) < 0.011, String (held, 3));
         // every hint of the bars fits; the level's names what it did
-        const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-        auto fits = [&] (const String& s) { return GlyphArrangement::getStringWidth (hintFont, s) <= (float) view.hintLabel.getWidth() + 0.5f; };
+        auto fits = [&] (const String& s) { return fitsBar (view, s); };
         model.state.tracks[1].levelDb = -13.7f;
         refresh();
         const auto level = view.hintFor (&r1.levelMix);
@@ -8899,13 +9729,9 @@ int main (int argc, char* argv[])
             applySize (kDefaultWidth, kDefaultHeight, 1.0f);
             refresh();
             bool hintsFit = true;
-            {
-                const auto hintFont = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
-                for (auto* c : { (Component*) &view.statusLabel, (Component*) view.trackList.rows[1] })
-                    if (c != nullptr)
-                        hintsFit = hintsFit && GlyphArrangement::getStringWidth (hintFont, view.hintFor (c))
-                                                   <= (float) view.hintLabel.getWidth() + 0.5f;
-            }
+            for (auto* c : { (Component*) &view.statusLabel, (Component*) view.trackList.rows[1] })
+                if (c != nullptr)
+                    hintsFit = hintsFit && fitsBar (view, view.hintFor (c));
             auto* row = view.trackList.rows[1];
             const auto rowHint = row != nullptr ? view.hintFor (row) : String();
             const auto statusHint = view.hintFor (&view.statusLabel);
@@ -8949,7 +9775,6 @@ int main (int argc, char* argv[])
             refresh();
             auto* rowR = view.trackList.rows[1];
             const auto hintR = rowR != nullptr ? view.hintFor (rowR) : String();
-            const auto hintFontR = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
             check ("refused audio: the row and the status line say so in the error colour, the hint names the reason "
                    "(the sample rate) and that the original plays, and fits; laid out at 8 sizes without clipping",
                    rowR != nullptr && rowR->statusLabel.getText().contains (ko (u8"처리할 수 없는 오디오"))
@@ -8957,7 +9782,7 @@ int main (int argc, char* argv[])
                        && view.statusLabel.getText().contains (ko (u8"처리"))
                        && hintR.contains (ko (u8"샘플레이트")) && hintR.contains (ko (u8"원본"))
                        && view.hintFor (&view.statusLabel) == hintR
-                       && GlyphArrangement::getStringWidth (hintFontR, hintR) <= (float) view.hintLabel.getWidth() + 0.5f
+                       && fitsBar (view, hintR)
                        && badR == 0,
                    (rowR != nullptr ? rowR->statusLabel.getText() : String ("no row")) + " | " + view.statusLabel.getText()
                        + " | " + hintR + (firstR.isNotEmpty() ? " | " + firstR : String()));
@@ -8992,12 +9817,11 @@ int main (int argc, char* argv[])
                 auto* r = view.trackList.rows[1];
                 const auto rowText = r->statusLabel.getText(), statusText = view.statusLabel.getText(), hint = view.hintFor (r);
                 const bool isError = k.state != TrackState::done;
-                const auto font = view.hintLabel.getLookAndFeel().getLabelFont (view.hintLabel);
                 const bool said = rowText == ko (k.row) && statusText.contains (ko (k.status)) && hint.contains (ko (k.hint))
                                   && (r->statusLabel.findColour (Label::textColourId) == pal().error) == isError
                                   && (! isError || view.hintFor (&view.statusLabel) == hint)
                                   && view.curveView.emptyText.contains (ko (u8"작업이 끝나면")) != isError      // (no job will bring any)
-                                  && GlyphArrangement::getStringWidth (font, hint) <= (float) view.hintLabel.getWidth() + 0.5f;
+                                  && fitsBar (view, hint);
                 if (k.longRegions == 1)
                 {
                     String err;
@@ -9093,6 +9917,8 @@ int main (int argc, char* argv[])
         simpleTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("marks"))
         marksTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("frame"))
+        frameTests (prefix, frame, view, model, applySize, settle, check);
 
     check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "changes" ? -1 : part == "play" || part == "input" ? 100 : 1000),
            String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));

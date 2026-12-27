@@ -64,6 +64,8 @@ namespace
         p.popupHighlight = c (0xfff9d6e2);
         p.popupHighlightText = c (0xff4a2633);
         p.editorBg = c (0xffffffff);
+        p.listenOn = c (0xffc22c4a);
+        p.listenOnText = juce::Colours::white;
         return p;
     }
 
@@ -99,6 +101,8 @@ namespace
         p.popupHighlight = c (0xff2a3040);
         p.popupHighlightText = juce::Colours::white;
         p.editorBg = c (0xff151924);
+        p.listenOn = c (0xffb3322a);
+        p.listenOnText = juce::Colours::white;
         return p;
     }
 }
@@ -165,55 +169,81 @@ ThemeId ThemeManager::loadSaved()
 
 ThemeManager::ThemeManager()
 {
-    gTheme = (int) loadSaved();
-    const auto file = getSettingsFile();
-    if (file.existsAsFile())
+    gTheme = (int) ThemeId::Sakura;
+    if (! readFile() && getSettingsFile().existsAsFile())
     {
-        juce::PropertiesFile props (file, settingsOptions());
-        scale = juce::jlimit (0.75f, 2.0f, (float) props.getDoubleValue ("scale", 1.0));
-        followPlayback = props.getBoolValue ("followPlayback", true);
-        view = props.getValue ("view") == viewName (ViewMode::full) ? ViewMode::full : ViewMode::simple;
+        readsLeft = 5;
+        startTimer (1000);
     }
+}
+
+bool ThemeManager::readFile()
+{
+    const auto file = getSettingsFile();
+    if (! file.existsAsFile())
+        return false;
+    juce::PropertiesFile props (file, settingsOptions());
+    if (! props.isValidFile())
+        return false;
+    gTheme = (int) (props.getValue ("theme") == themeName (ThemeId::Dark) ? ThemeId::Dark : ThemeId::Sakura);
+    const double saved = props.getDoubleValue ("scale", 1.0);           // ("nan" and "x" are no scale)
+    scale = std::isfinite (saved) && saved > 0.0 ? juce::jlimit (0.75f, 2.0f, (float) saved) : 1.0f;
+    followPlayback = props.getBoolValue ("followPlayback", true);
+    view = props.getValue ("view") == viewName (ViewMode::full) ? ViewMode::full : ViewMode::simple;
+    return true;
+}
+
+void ThemeManager::timerCallback()
+{
+    const bool read = readFile();
+    if (read || --readsLeft <= 0)
+        stopTimer();
+    if (read)
+        sendSynchronousChangeMessage();
+}
+
+void ThemeManager::save (const juce::String& key, const juce::var& value)
+{
+    stopTimer();
+    const auto file = getSettingsFile();
+    if (file.existsAsFile() && ! file.hasWriteAccess())     // (JUCE tries for half a second to replace a write-protected file)
+        return;
+    juce::PropertiesFile props (file, settingsOptions());
+    if (! file.existsAsFile() || ! props.isValidFile())     // nothing to read in it: all of it, as the windows show it
+    {
+        props.setValue ("theme", themeName (currentTheme()));
+        props.setValue ("scale", (double) scale);
+        props.setValue ("followPlayback", followPlayback);
+        props.setValue ("view", viewName (view));
+    }
+    props.setValue (key, value);
+    props.saveIfNeeded();
 }
 
 void ThemeManager::setScale (float s)
 {
     scale = juce::jlimit (0.75f, 2.0f, s);
-    {
-        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
-        props.setValue ("scale", (double) scale);
-        props.saveIfNeeded();
-    }
+    save ("scale", (double) scale);
     sendSynchronousChangeMessage();
 }
 
 void ThemeManager::setFollowPlayback (bool b)
 {
     followPlayback = b;
-    juce::PropertiesFile props (getSettingsFile(), settingsOptions());
-    props.setValue ("followPlayback", b);
-    props.saveIfNeeded();
+    save ("followPlayback", b);
 }
 
 void ThemeManager::setView (ViewMode v)
 {
     view = v;
-    {
-        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
-        props.setValue ("view", viewName (v));
-        props.saveIfNeeded();
-    }
+    save ("view", viewName (v));
     sendSynchronousChangeMessage();
 }
 
 void ThemeManager::setTheme (ThemeId id)
 {
     gTheme = (int) id;
-    {
-        juce::PropertiesFile props (getSettingsFile(), settingsOptions());
-        props.setValue ("theme", themeName (id));
-        props.saveIfNeeded();
-    }
+    save ("theme", themeName (id));
     sendSynchronousChangeMessage();
 }
 

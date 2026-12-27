@@ -3797,7 +3797,7 @@ void NoteEditorView::changed (bool fb)
 
 void NoteEditorView::mouseDown (const juce::MouseEvent& e)
 {
-    if (e.mods.isPopupMenu() || isOtherButton (e))
+    if (e.mods.isPopupMenu() || mouse::isOther (e))
         return;
     beginGesture (e.position, e.mods, e.getNumberOfClicks());
     // while the button is held, drag events keep coming without a mouse move: the auto-scroll at an edge goes on
@@ -4818,7 +4818,7 @@ ValueField::ValueField()
 
 void ValueField::mouseDown (const juce::MouseEvent& e)
 {
-    held = ! isOtherButton (e);
+    held = ! mouse::isOther (e);
     lastY = e.position.y;
     moved = 0.0f;
     dragging = false;
@@ -4834,14 +4834,14 @@ void ValueField::mouseDrag (const juce::MouseEvent& e)
     dragging = true;
     // each movement counts by the keys held during it: one pressed or let go of in the middle of a drag makes no jump
     lastY = e.position.y;
-    moved += dy * (isFineKeyDown (e) ? kFine : 1.0f);
+    moved += dy * (mouse::isFine (e) ? kFine : 1.0f);
     if (onDrag)
         onDrag (moved, false);
 }
 
 void ValueField::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (! isOtherButton (e))
+    if (! mouse::isOther (e))
         juce::Label::mouseDoubleClick (e);
 }
 
@@ -6520,48 +6520,6 @@ namespace
     }
 }
 
-AmountSlider::AmountSlider()
-{
-    setVelocityModeParameters (1.0, 1, 0.0, false);         // (no mode of JUCE's own for a drag with Ctrl)
-}
-
-void AmountSlider::mouseDown (const juce::MouseEvent& e)
-{
-    held = ! isOtherButton (e);
-    if (! held)
-        return;
-    last = fed = e.position;
-    juce::Slider::mouseDown (e);
-}
-
-void AmountSlider::mouseDrag (const juce::MouseEvent& e)
-{
-    if (! held)
-        return;
-    fed += (e.position - last) * (isFineKeyDown (e) ? ValueField::kFine : 1.0f);
-    last = e.position;
-    juce::Slider::mouseDrag (e.withNewPosition (fed));
-}
-
-void AmountSlider::mouseUp (const juce::MouseEvent& e)
-{
-    if (std::exchange (held, false))
-        juce::Slider::mouseUp (e);
-}
-
-void AmountSlider::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
-{
-    if (held || e.mods.isAnyMouseButtonDown() || ! isEnabled())
-        return;
-    const float turned = (std::abs (w.deltaX) > std::abs (w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f);
-    if (! juce::exactlyEqual (getValue(), leftAt))          // (moved in another way since)
-        place = getValue();
-    const double range = getMaximum() - getMinimum();
-    place = juce::jlimit (getMinimum(), getMaximum(), place + 0.15 * range * (double) (turned * (isFineKeyDown (e) ? ValueField::kFine : 1.0f)));
-    setValue (place, juce::sendNotificationSync);
-    leftAt = getValue();
-}
-
 PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
     : targetChoice ({ ko (u8"반음"), ko (u8"스케일"), ko (u8"기준 음") }), scopeChoice ({ ko (u8"선택한 음"), ko (u8"모든 음") }),
       canvas (c)
@@ -6814,7 +6772,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     styleText (suggestionLabel, 15.0f);
     for (int k = 0; k < 12; ++k)
     {
-        auto* b = keyButtons.add (new EditorButton (keyName (k)));
+        auto* b = keyButtons.add (new mouse::PushButton (keyName (k)));
         b->onClick = [this, k]
         {
             current.key = k;
@@ -6823,7 +6781,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
             refresh();
         };
         addAndMakeVisible (b);
-        auto* d = degreeButtons.add (new EditorButton (juce::String (k + 1)));
+        auto* d = degreeButtons.add (new mouse::PushButton (juce::String (k + 1)));
         d->onClick = [this, k]
         {
             if (k == 0)
@@ -6835,7 +6793,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     }
     for (int i = 0; i < 3; ++i)
     {
-        auto* b = suggestionButtons.add (new EditorButton());
+        auto* b = suggestionButtons.add (new mouse::PushButton());
         b->onClick = [this, i]
         {
             if (i < (int) seen.size())
@@ -7240,7 +7198,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
 {
     for (int i = 0; i < kNumEditTools; ++i)
     {
-        auto* b = toolButtons.add (new EditorButton (toolName ((EditTool) i)));
+        auto* b = toolButtons.add (new mouse::PushButton (toolName ((EditTool) i)));
         b->setClickingTogglesState (false);
         b->onClick = [this, i] { canvas.setTool ((EditTool) i); };
         setHint (*b, toolHint ((EditTool) i));
