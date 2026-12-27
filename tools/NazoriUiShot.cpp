@@ -7303,9 +7303,9 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
 
     // everything the editor can show; in this window or in another one of the same model
     enum Scene { noteChosen, secondPage, nothingChosen, orphaned, readOnly, noReference, pitchDrag, timeDrag, correctPitch, keyPanel, customKey, noNotes,
-                 analysing, wholeTrack, numScenes };
+                 analysing, wholeTrack, manyEvents, numScenes };
     const char* const sceneNames[] = { "a note chosen", "its second page", "nothing chosen", "orphans", "read only", "no reference", "a pitch drag",
-                                       "a time drag", "correct pitch", "key", "own key", "no notes", "analysing", "the track" };
+                                       "a time drag", "correct pitch", "key", "own key", "no notes", "analysing", "the track", "300 events" };
     auto make = [&] (MainView& v, int scene)
     {
         auto& panel = v.getNotePanel();
@@ -7321,7 +7321,8 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
         model.state = sampleState();
         model.state.features = feature::all;
         auto e = scene == secondPage ? p2Event() : sampleEvent();
-        e.count = 3;
+        e.count = scene == manyEvents ? 300 : 3;
+        e.index = scene == manyEvents ? 119 : 1;
         e.scale.type = EditScale::Type::naturalMinor;
         e.scale.key = 10;                                       // (a long name on its button)
         if (scene == orphaned)
@@ -7618,6 +7619,23 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
         const bool zoom = panel.pitchBox.isVisible() && panel.zoomInButton.isVisible() && panel.zoomOutButton.isVisible() && panel.fitButton.isVisible();
         check ("Simple in 900x330: the chosen note's name and cents are on the row, with the arrows between a track's events, and with the zoom where there is one event",
                several && note && zoom, String ((int) several) + (note ? " note" : " no note") + (zoom ? " zoom" : " no zoom"));
+        // the same event once the track has another number of them (one is cut in the host, or put on the track)
+        StringArray late;
+        for (int count : { 3, 1, 12, 300, 2 })
+        {
+            auto fresh = std::make_shared<EditView> (*model.state.edit);
+            fresh->eventCount = count;
+            fresh->eventIndex = count - 1;
+            auto s = model.state;
+            s.edit = fresh;
+            view.setState (s);
+            const auto text = panel.eventLabel.getText();
+            const bool there = panel.prevButton.isVisible() && panel.eventLabel.isVisible() && panel.nextButton.isVisible();
+            const float needs = GlyphArrangement::getStringWidth (panel.eventLabel.getFont(), text);
+            if (there != (count > 1) || (there && needs > (float) panel.eventLabel.getWidth()))
+                late.add (String (count) + (there ? " there" : " not there") + ", \"" + text + "\" needs " + String (needs, 0) + " of " + String (panel.eventLabel.getWidth()));
+        }
+        check ("Simple: the arrows and the number of events come and go with the events on the track, and the number has its room", late.isEmpty(), late.joinIntoString ("; "));
         // (the full view in a low window has no inspector: from which width on its row has them)
         theme->setView (ViewMode::full);
         int from = 0;

@@ -7321,8 +7321,19 @@ namespace
         return (int) std::ceil (sum * share) + 4 * juce::jmax (0, shown - 1) + 2;
     }
 
-    /** The event's place in the track ("2/5"). */
-    int eventWidth (const juce::Label& l) { return (int) std::ceil (textWidth ("88/88", l.getFont())) + 8; }
+    /** The event's place in the track ("2/5"): room for as many digits as the track's events need, for two at least. */
+    int eventDigits (const EditView* e) { return juce::jmax (2, juce::String (e != nullptr ? e->eventCount : 0).length()); }
+    int eventWidth (const juce::Label& l, const EditView* e)
+    {
+        const auto n = juce::String::repeatedString ("8", eventDigits (e));
+        return (int) std::ceil (textWidth (n + "/" + n, l.getFont())) + 8;
+    }
+    /** The number of events changed so that the row is another one: other digits, or the arrows of the Simple view come or go. */
+    bool otherEventRow (const EditView* a, const EditView* b)
+    {
+        const auto several = [] (const EditView* e) { return e != nullptr && e->eventCount > 1; };
+        return several (a) != several (b) || eventDigits (a) != eventDigits (b);
+    }
 }
 
 bool NoteEditorPanel::isInMenu (int tool) const noexcept { return simple ? ! isSimpleTool (tool) : isP2Tool (tool) && menuTools; }
@@ -7514,6 +7525,7 @@ void ModalShade::paint (juce::Graphics& g)
 void NoteEditorPanel::setState (const ViewState& s)
 {
     const uint32_t featuresBefore = state.features;
+    const bool otherRow = otherEventRow (state.edit.get(), s.edit.get());
     state = s;
     hasState = true;
     if (trackAdapter.isActive() && (s.features & feature::trackView) == 0)
@@ -7536,7 +7548,7 @@ void NoteEditorPanel::setState (const ViewState& s)
     refreshInspectorTitle();
     scaleChooser.refreshFromModel();
     if (bannerBefore != bannerLabel.isVisible() || listBefore != bannerButton.isVisible() || featuresBefore != s.features
-        || scaleTextBefore != scaleButton.getButtonText())
+        || scaleTextBefore != scaleButton.getButtonText() || otherRow)
         resized();
     else
         fitInspector();
@@ -7912,7 +7924,7 @@ int NoteEditorPanel::toolbarMinWidth() const
     int snapMenuW = 0;
     for (const char* s : kSnapNames)
         snapMenuW = juce::jmax (snapMenuW, buttonWidth (ko (s)) - kSqueeze);
-    return tools + more + 10 + snapMenuW + 10 + 26 + 2 + eventWidth (eventLabel) + 2 + 26 + 6 + 26;
+    return tools + more + 10 + snapMenuW + 10 + 26 + 2 + eventWidth (eventLabel, state.edit.get()) + 2 + 26 + 6 + 26;
 }
 
 void NoteEditorPanel::resized()
@@ -8039,7 +8051,7 @@ void NoteEditorPanel::resized()
     const bool fScale = canvas.hasFeature (feature::scale), fMacro = canvas.hasFeature (feature::correctPitch),
                fTrack = canvas.hasFeature (feature::trackView);
     const int snapW = snapChoice.getIdealWidth();
-    const int eventW = eventWidth (eventLabel);
+    const int eventW = eventWidth (eventLabel, state.edit.get());
     const int originalW = buttonWidth (originalButton.getButtonText()), fitW = buttonWidth (fitButton.getButtonText());
     const int moreW = moreButtonWidth(), scaleW = buttonWidth (scaleButton.getButtonText());
     const int viewW = buttonWidth (trackViewButton.getButtonText()), macroW = buttonWidth (macroButton.getButtonText());
