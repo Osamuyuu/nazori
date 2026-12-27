@@ -675,6 +675,9 @@ struct ViewState
     // selected track in song order (empty: no track view); the event of 'edit' is one of them
     uint32_t features = 0;
     std::vector<std::shared_ptr<const EditView>> trackEdits;
+    // the track that was chosen as the reference has no event left (then hasReference is false), and its name
+    bool referenceIsEmpty = false;
+    juce::String emptyReference;
 };
 
 /** What the model did with a committed edit. */

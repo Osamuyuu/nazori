@@ -21,6 +21,14 @@ constexpr int kWideControls = 1000;                        // narrower: the main
 constexpr int kCompactBelowHeight = 440;                    // lower than this: one row of controls at a time
 constexpr int kEditorBothRowsHeight = kDefaultHeight;       // with the note editor: both rows of controls from this height
                                                             // (lower: one row at a time, the editor gets the room)
+constexpr int kOneLineHints = 1380;                         // the hint bar: one line from this width, else two
+
+/** The scale a window of this size is drawn with: the one that was chosen, or as much of it as leaves room for the smallest view. A
+    host decides the size of its panel (Studio One), and every control has to stay in it. */
+float fittingScale (float chosen, int width, int height) noexcept;
+/** The size a window opens with: the one it would like, as far as the work area of the screen has room for it under the host's title
+    bar (an empty area: not known, everything fits). */
+juce::Point<int> openingSize (int width, int height, juce::Rectangle<int> workArea) noexcept;
 
 /** Keyboard focus (DESIGN_edit 8.5): the buttons, viewports and labels under 'root' neither take the focus nor move it
     on a click, so the note view is the one part of the window that takes it (a click in it) and every other click
@@ -30,16 +38,16 @@ void noKeyboardFocus (juce::Component& root);
 class NoteEditorPanel;
 
 //==============================================================================
-class GearButton : public juce::Button
+class GearButton : public mouse::LeftOnly<juce::Button>
 {
 public:
-    GearButton() : juce::Button ("settings") {}
+    GearButton() : mouse::LeftOnly<juce::Button> ("settings") {}
     void paintButton (juce::Graphics&, bool over, bool down) override;
 };
 
 /** A small button with a drawn icon (arrows and the like are drawn, not typed: font coverage varies); what it does is
     in its hint. */
-class IconButton : public juce::Button
+class IconButton : public mouse::LeftOnly<juce::Button>
 {
 public:
     enum class Icon { undo, redo, reset, previous, next, zoomIn, zoomOut, close, foldLeft, foldRight, menu, play, stop, minus, plus };
@@ -56,8 +64,9 @@ public:
     void setSelected (int index);
     int getSelected() const noexcept { return selected; }
     int getIdealWidth() const;
-    /** The height of the choices' text (15 unless set). */
+    /** The height of the choices' text (15 unless set), or its em size. */
     void setChoiceHeight (float);
+    void setChoiceEm (float);
     void resized() override;
 
     std::function<void (int)> onChange;
@@ -67,8 +76,8 @@ private:
     int selected = 0;
 };
 
-/** 간단히 | 전체: a two-part button, the chosen half in the on colour. The right half also says how many of the settings that only
-    the full view shows are away from their defaults and act now ("전체 (3)"). */
+/** 간단히 | 전체: a two-part button, the chosen half in the on colour. While the Simple view is shown the right half also says how many
+    of the settings that only the full view shows are away from their defaults and act now ("전체 (3)"). */
 class ViewSwitch : public juce::Component
 {
 public:
@@ -79,7 +88,8 @@ public:
     void resized() override;
 
     static constexpr int kMostHidden = 10;
-    juce::TextButton simpleButton, fullButton;
+    static constexpr float kTextEm = 14.0f;
+    mouse::PushButton simpleButton, fullButton;
     std::function<void (ViewMode)> onChange;
 
 private:
@@ -101,9 +111,10 @@ public:
     struct Large
     {
         int dial, boxW, boxH;
-        float name, value, caption;         // text heights
+        float name, value, caption;         // the letters' em sizes
         int height() const noexcept { return dial + 4 + captionRow(); }
-        int captionRow() const noexcept { return juce::roundToInt (caption) + 6; }
+        int nameRow() const noexcept { return lineOf (name) + 4; }
+        int captionRow() const noexcept { return lineOf (caption) + 6; }
         bool operator== (const Large& o) const noexcept
         {
             return dial == o.dial && boxW == o.boxW && boxH == o.boxH && name == o.name && value == o.value && caption == o.caption;
@@ -122,10 +133,11 @@ private:
 };
 
 /** A share (0 .. 100 %) as a bar, filled as far as its value, with its name and the value on it. A drag moves it (1 % a
-    pixel; with Ctrl / Cmd finely), a double-click sets 100 %. */
-class ShareBar : public juce::Slider
+    pixel; with Ctrl, Cmd or Shift a tenth), a double-click sets 100 %. */
+class ShareBar : public mouse::FineSlider
 {
 public:
+    static constexpr float kTextEm = 13.0f;
     explicit ShareBar (const juce::String& name);
     /** The value, and another text for it than "80 %" (empty: that), unless the user holds the bar. */
     void show (double share, const juce::String& text = {});
@@ -150,11 +162,12 @@ public:
     int idealHeight() const noexcept { return ! hasMix() ? kRowHeight : narrow ? kNarrowMixRowHeight : kMixRowHeight; }
     bool hasMix() const noexcept { return view.role == Role::target; }
     static constexpr int kRowHeight = 58, kMixRowHeight = 80, kNarrowMixRowHeight = 76;
+    static constexpr float kNameEm = 14.0f, kTextEm = 13.0f;
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
 
-    juce::TextButton refButton, targetButton;
+    mouse::PushButton refButton, targetButton;
     juce::Label nameLabel, statusLabel;
     juce::Label shareLabel;             // "일치도 94%": the engine's weighted matched share (targets with one)
     /** The track's own share of 음정 강도, 박자 강도 and 레벨 맞춤; in a narrow row one bar for the three (a drag keeps their
@@ -187,10 +200,13 @@ class TrackList : public juce::Component
 {
 public:
     TrackList();
+    /** A track that is newly selected is scrolled into view; after that the list stays where the user scrolls it. */
     void setTracks (const std::vector<TrackView>&, int selected);
-    /** Next to the note editor (DESIGN_edit 8.1): narrow (the strip) or not, with the button that switches it. */
-    void setEditorMode (bool foldable, bool narrow);
+    /** Next to the note editor (DESIGN_edit 8.1): narrow (the strip) or not, with the button that switches it. 'over': wide where
+        there is no room for it beside the editor, lying over the editor's left part. */
+    void setEditorMode (bool foldable, bool narrow, bool over = false);
     bool isNarrow() const noexcept { return narrow; }
+    bool isOver() const noexcept { return over; }
     void paint (juce::Graphics&) override;
     void resized() override;
 
@@ -205,7 +221,11 @@ public:
     std::function<void()> onFold;
 
 private:
-    bool narrow = false, foldable = false;
+    bool isInView (int row) const;
+    bool narrow = false, foldable = false, over = false;
+    int selectedRow = -1;
+    bool toShow = false;                // the selected row has yet to be scrolled into view (the list had no size)
+    int restTop = 0, placedTop = 0;     // where the user scrolled the list to, and where the last layout put it
 };
 
 /** Reference, original and corrected pitch over time, and the timing shift (min / max per pixel column). */
@@ -272,8 +292,8 @@ public:
     void resized() override;
     PlayheadLine playhead;
     void paint (juce::Graphics&) override;
-    void mouseDown (const juce::MouseEvent& e) override { seekTo (e.position.x, e.getNumberOfClicks() >= 2); }
-    void mouseDrag (const juce::MouseEvent& e) override { seekTo (e.position.x, false); }
+    void mouseDown (const juce::MouseEvent& e) override { if (! mouse::isOther (e)) seekTo (e.position.x, e.getNumberOfClicks() >= 2); }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! mouse::isOther (e)) seekTo (e.position.x, false); }
     /** The host takes a play position: a press or a drag moves it there, a double click also starts the playback. */
     void setCanSeek (bool);
     void seekTo (float x, bool play);
@@ -314,6 +334,19 @@ public:
     bool keyPressed (const juce::KeyPress& k) override { return onKey != nullptr && onKey (k); }
 };
 
+/** The text of the hint bar, in as many lines as it is high, broken between the words. */
+class HintBar : public juce::Label
+{
+public:
+    juce::StringArray linesOf (const juce::String&) const;
+    /** The bar has room for the whole text. */
+    bool fits (const juce::String&) const;
+    void paint (juce::Graphics&) override;
+
+private:
+    int maxLines() const;
+};
+
 class MainView : public juce::Component,
                  private juce::Timer,
                  private juce::ChangeListener
@@ -335,29 +368,36 @@ public:
     /** The hint bar's text with the mouse over nothing: in the full view, and in the Simple one (what the plug-in does). */
     static juce::String defaultHint();
     static juce::String simpleHint();
+    bool hintFits (const juce::String& text) const { return hintLabel.fits (text); }
     void runTimerNow() { timerCallback(); }
+    /** The scale the window is drawn with: smaller than the one that was chosen where the host's panel has no room for that
+        (the settings menu says so). */
+    void setShownScale (float);
+    /** Milliseconds (tests set their own). */
+    std::function<double()> clock = [] { return juce::Time::getMillisecondCounterHiRes(); };
     /** Every control and text with a name, for the layout tests. */
     std::vector<std::pair<juce::String, juce::Component*>> layoutParts();
 
     juce::Label titleLabel, subtitleLabel, statusLabel;
-    juce::TextButton compareButton;
+    mouse::PushButton compareButton;
     GearButton gearButton;
     TrackList trackList;
     CurveView curveView;
     juce::Label legendRef, legendTarget, legendCorrected;
     juce::Label mainTitle, advancedTitle;
     Knob timingKnob, pitchKnob, levelKnob, detailKnob, transposeKnob, fineKnob, maxShiftKnob, timingTolKnob, pitchTolKnob;
-    juce::TextButton linkButton, protectButton;
+    mouse::PushButton linkButton, protectButton;
     juce::Label octaveLabel, matchLabel, flexLabel, protectLabel;
     ChoiceButtons octaveChoice, matchChoice, flexChoice;
-    juce::Label hintLabel, versionLabel;
-    juce::TextButton rowToggle;         // compact layout: switches between the main and the advanced row
+    HintBar hintLabel;
+    juce::Label versionLabel;
+    mouse::PushButton rowToggle;        // compact layout: switches between the main and the advanced row
 
     // the Simple view (ThemeManager::getView): one row with 박자 강도, 연동, 음정 강도, 레벨 맞춤, large and each with a few words
     // on what it does, and 음 편집; the tracks, the curves and the note editor as in the full view
     ViewSwitch viewSwitch;
-    juce::TextButton editButton;        // 음 편집: opens the note editor and closes it (lit while it is open)
-    juce::TextButton listenButton;      // "원본 듣는 중 — 누르면 끕니다": while something else than the result is heard
+    mouse::PushButton editButton;       // 음 편집: opens the note editor and closes it (lit while it is open)
+    mouse::PushButton listenButton;     // "원본 듣는 중 — 누르면 끕니다": while something else than the result is heard
     juce::Label linkCaption, editCaption;
     bool isSimple() const noexcept { return simple; }
     /** Every setting that only the full view shows, is away from its default and acts now: "조옮김 +2 st" ... */
@@ -373,7 +413,7 @@ public:
     HistoryKeys historyKeys;
     /** Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, and the keys that take every edit back; false: not one of them. */
     bool historyKey (const juce::KeyPress&);
-    juce::TextButton openEditorButton;  // the curve view's layout with an event to edit: back to the note editor
+    mouse::PushButton openEditorButton; // the curve view's layout with an event to edit: back to the note editor
     NoteEditorPanel& getNotePanel() noexcept { return *notePanel; }
     bool showsNoteEditor() const noexcept;
     void setNoteEditorOpen (bool);
@@ -422,19 +462,23 @@ private:
     ViewState state;
     Params shown;                       // what the controls show (the user's last edit wins until the model agrees)
     juce::SharedResourcePointer<ThemeManager> theme;
-    float lastScale = 0.0f;
+    float lastScale = 0.0f, shownScale = 0.0f;
+    void refreshGearHint();
     juce::Rectangle<int> headerArea, controlsArea, barArea;
     bool compact = false, showAdvanced = false, oneRow = false;
     bool simple = false, simpleTall = false;
     juce::Rectangle<int> linkLines[2];  // from 연동 to the two knobs it ties together
     std::unique_ptr<NoteEditorPanel> notePanel;
     bool editorOpen = true, listExpanded = false;
+    bool listOver = false;              // the wide list lies over the note editor (no room beside it), until it is folded again
+    bool listHasRoom = false;
     bool hasState = false;              // the model's first state came
     // the knob being turned: its values are one step (a wheel's notches too, less than kGestureMs apart)
     int gesture = 0;
     const void* gestureKnob = nullptr;
     double gestureMs = 0.0;
-    static constexpr double kGestureMs = 600.0;
+    Params gestureStart;                // the settings when that step began: linked knobs keep the difference they had then
+    static constexpr double kGestureMs = 700.0;
 };
 
 //==============================================================================
@@ -452,7 +496,7 @@ public:
     juce::Label titleLabel, bodyLabel, hintLabel, versionLabel;
     GearButton gearButton;
     std::function<void (float)> onScaleChanged;
-    std::function<juce::PopupMenu()> makeMenu;        // the same settings menu as the main view
+    float shownScale = 0.0f;            // (as MainView::setShownScale)
 
 private:
     void parentHierarchyChanged() override { applyTheme(); }        // (as MainView)
@@ -462,9 +506,14 @@ private:
     float lastScale = 0.0f;
 };
 
-/** 'follow': 재생 위치 따라가기, on (1) or off (0); -1: not offered (no note view). */
-juce::PopupMenu createSettingsMenu (juce::LookAndFeel&, float currentScale, int follow = -1);
+/** 'follow': 재생 위치 따라가기, on (1) or off (0); -1: not offered (no note view). 'shownScale': what the window is drawn with, where
+    that is less than the scale that was chosen (0: the same). */
+juce::PopupMenu createSettingsMenu (juce::LookAndFeel&, float currentScale, int follow = -1, float shownScale = 0.0f);
 void settingsMenuChosen (ThemeManager&, int);
+
+/** The first number in a typed text ("80 %", "+2 st", "-12,5 cent", "１２０", "1/3": 1); false: there is none. Full-width characters and
+    every kind of dash count as the plain ones; a comma is a decimal comma ("1,200.5" is 1200.5 all the same). */
+bool typedNumber (const juce::String& text, double& value);
 
 juce::String stateText (const TrackView&);
 /** The take-level states in Korean: the row / status line text, a shorter one for narrow rows, and the hint. */

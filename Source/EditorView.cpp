@@ -8,17 +8,23 @@ namespace nazori::ui
 
 namespace
 {
-    constexpr int kMenuThemeSakura = 1, kMenuThemeDark = 2, kMenuFollow = 5, kMenuScaleBase = 10;
-    constexpr int kHeaderH = 58, kBarH = 30, kRowH = 102, kControlsH = 2 * kRowH + 14;
-    constexpr int kSimpleTallH = 148, kSimpleLowH = 100;    // the Simple view's one row of controls
-    constexpr float kSimpleText = 18.0f;                    // its buttons' text
+    constexpr int kMenuThemeSakura = 1, kMenuThemeDark = 2, kMenuFollow = 5, kMenuShown = 6, kMenuScaleBase = 10;
+    constexpr int kHeaderH = 58, kLowHeaderH = 46, kRowH = 102, kLowRowH = 96;     // (low: in a window lower than kCompactBelowHeight; a row that stands alone)
+    constexpr int kSimpleTallH = 148, kSimpleLowH = 104;    // the Simple view's one row of controls
+    // the letters' em sizes (frameFont); those of the Simple view's knobs: layoutSimpleControls
+    constexpr float kControlEm = 14.0f, kSmallEm = 13.0f, kHintEm = 15.0f;
+    constexpr int kSmallLine = 19;                          // a line of kSmallEm
+    constexpr int kNoticeBarH = 32;
+
+    /** One line in a wide window, else two: the longest hint does not fit one line of a narrower bar. */
+    int hintBarHeight (int width) { return width >= kOneLineHints ? 30 : 2 * lineOf (kHintEm) + 4; }
 
     juce::String pct (double v) { return juce::String (juce::roundToInt (v * 100.0)) + " %"; }
 
-    void styleLabel (juce::Label& l, float height, bool bold = false,
+    void styleLabel (juce::Label& l, float em, bool bold = false,
                      juce::Justification j = juce::Justification::centredLeft)
     {
-        l.setFont (uiFont (height, bold));
+        l.setFont (frameFont (em, bold));
         l.setMinimumHorizontalScale (1.0f);
         l.setJustificationType (j);
         l.setBorderSize ({ 0, 0, 0, 0 });
@@ -29,6 +35,62 @@ namespace
     {
         return juce::GlyphArrangement::getStringWidth (f, s);
     }
+}
+
+bool typedNumber (const juce::String& typed, double& value)
+{
+    juce::String t;                                             // in plain characters (an input method types full-width ones)
+    for (auto p = typed.getCharPointer(); ! p.isEmpty();)
+    {
+        auto c = p.getAndAdvance();
+        if (c >= 0xff01 && c <= 0xff5e)
+            c = (juce::juce_wchar) (c - 0xfee0);
+        else if (c == 0x2212 || c == 0x2013 || c == 0x2014)     // minus sign, en dash, em dash
+            c = '-';
+        else if (c == 0x3000 || c == 0x00a0 || c == 0x2009 || c == 0x202f)      // wide, no-break and thin spaces
+            c = ' ';
+        t += c;
+    }
+    const int length = t.length();
+    auto at = [&] (int k) { return k >= 0 && k < length ? t[k] : (juce::juce_wchar) 0; };
+    auto isDigit = [&] (int k) { return at (k) >= '0' && at (k) <= '9'; };
+    int i = 0;
+    while (i < length && ! isDigit (i))
+        ++i;
+    if (i == length)
+        return false;
+    // in front of it: the point of ".5", the sign (also of "- 3")
+    const int first = i;
+    const bool pointFirst = at (i - 1) == '.' || at (i - 1) == ',';
+    int before = pointFirst ? i - 2 : i - 1;
+    while (at (before) == ' ' || at (before) == '+')
+        --before;
+    juce::String number (at (before) == '-' ? "-" : "");
+    if (pointFirst)
+        number += '.';
+    while (isDigit (i))
+        number += at (i++);
+    if (! pointFirst)
+    {
+        // groups of three digits with a decimal point behind them ("1,200.5"); without one the comma is the decimal comma: no
+        // value of this window reaches a thousand
+        int end = i;
+        if (i - first <= 3 && ! (i - first == 1 && at (first) == '0'))
+            while ((at (end) == ',' || at (end) == ' ') && isDigit (end + 1) && isDigit (end + 2) && isDigit (end + 3) && ! isDigit (end + 4))
+                end += 4;
+        if (at (end) == '.' && isDigit (end + 1))
+            for (; i < end; ++i)
+                if (isDigit (i))
+                    number += at (i);
+        if ((at (i) == '.' || at (i) == ',') && isDigit (i + 1))
+        {
+            number += '.';
+            for (++i; isDigit (i); ++i)
+                number += at (i);
+        }
+    }
+    value = number.getDoubleValue();
+    return true;
 }
 
 juce::String takeStateText (TakeState s)
@@ -145,6 +207,19 @@ juce::String manualOnlyText() { return ko (u8"기준 없음 · 수동 편집만"
 juce::String manualOnlyHint()
 {
     return ko (u8"기준 없음 — 이 트랙의 이벤트 밑에 기준 이벤트가 없어 자동 보정은 없고, 음 편집에서 손으로 고친 것만 적용됩니다");
+}
+
+float fittingScale (float chosen, int width, int height) noexcept
+{
+    const float most = juce::jmin ((float) width / (float) kMinWidth, (float) height / (float) kMinHeight);
+    return juce::jmax (0.2f, juce::jmin (chosen, most));        // (a window that has no size yet)
+}
+
+juce::Point<int> openingSize (int width, int height, juce::Rectangle<int> workArea) noexcept
+{
+    constexpr int kTitleBar = 80;
+    return workArea.isEmpty() ? juce::Point<int> (width, height)
+                              : juce::Point<int> (juce::jmin (width, workArea.getWidth()), juce::jmin (height, juce::jmax (200, workArea.getHeight() - kTitleBar)));
 }
 
 void noKeyboardFocus (juce::Component& root)
@@ -373,7 +448,7 @@ namespace
             if (t.state == TrackState::readError)
                 return ko (u8"기준 · 오류 — 오디오를 읽지 못함");
             if (t.state == TrackState::tooLong)
-                return ko (u8"기준 · 오류 — 오디오가 너무 길어 읽지 못함");
+                return shortForm ? ko (u8"기준 · 오류 — 오디오가 너무 김") : ko (u8"기준 · 오류 — 오디오가 너무 길어 읽지 못함");
             // (an event of it that was edited, and plays its recording)
             const auto left = shortForm ? ko (u8"기준 · 편집 안 됨 — ") : ko (u8"기준 · 편집 반영 안 됨 — ");
             if (t.state == TrackState::longEvent)
@@ -397,7 +472,7 @@ namespace
             case TrackState::error:       return ko (u8"오류 — 설정을 바꾸면 다시 시도합니다");
             case TrackState::noReference: return t.manualOnly ? manualOnlyText() : ko (u8"겹치는 기준 오디오 없음");
             case TrackState::readError:   return ko (u8"오류 — 오디오를 읽지 못함");
-            case TrackState::tooLong:     return ko (u8"오류 — 오디오가 너무 길어 읽지 못함");
+            case TrackState::tooLong:     return shortForm ? ko (u8"오류 — 오디오가 너무 김") : ko (u8"오류 — 오디오가 너무 길어 읽지 못함");
             case TrackState::longEvent:
             {
                 const auto what = t.longRegions < t.numRegions ? ko (u8"오류 — 너무 긴 이벤트 ") + juce::String (t.longRegions) + ko (u8"개")
@@ -497,7 +572,7 @@ void GearButton::paintButton (juce::Graphics& g, bool over, bool down)
 }
 
 //==============================================================================
-IconButton::IconButton (Icon i) : juce::Button ("icon"), icon (i) {}
+IconButton::IconButton (Icon i) : mouse::LeftOnly<juce::Button> ("icon"), icon (i) {}
 
 void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
 {
@@ -613,7 +688,7 @@ ChoiceButtons::ChoiceButtons (const juce::StringArray& labels)
 {
     for (int i = 0; i < labels.size(); ++i)
     {
-        auto* b = buttons.add (new juce::TextButton (labels[i]));
+        auto* b = buttons.add (new mouse::PushButton (labels[i]));
         b->setClickingTogglesState (false);
         b->onClick = [this, i]
         {
@@ -642,10 +717,17 @@ void ChoiceButtons::setChoiceHeight (float h)
         setTextHeight (*b, h);
 }
 
+void ChoiceButtons::setChoiceEm (float em)
+{
+    setTextEm (*this, em);
+    for (auto* b : buttons)
+        setTextEm (*b, em);
+}
+
 int ChoiceButtons::getIdealWidth() const
 {
     // a hidden choice (one the model does not offer) takes no room
-    const auto f = uiFont (textHeight (*this), true);
+    const auto f = buttonFont (*this);
     int w = 0, shown = 0;
     for (auto* b : buttons)
         if (b->isVisible())
@@ -658,7 +740,7 @@ int ChoiceButtons::getIdealWidth() const
 
 void ChoiceButtons::resized()
 {
-    const auto f = uiFont (textHeight (*this), true);
+    const auto f = buttonFont (*this);
     float total = 0.0f;
     int shown = 0;
     std::vector<float> want;
@@ -689,7 +771,7 @@ ViewSwitch::ViewSwitch()
     fullButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
     for (auto* b : { &simpleButton, &fullButton })
     {
-        setTextHeight (*b, kSimpleText);
+        setTextEm (*b, kTextEm);
         addAndMakeVisible (b);
     }
     simpleButton.onClick = [this] { if (onChange) onChange (ViewMode::simple); };
@@ -701,12 +783,12 @@ void ViewSwitch::show (ViewMode v, int numHidden)
 {
     simpleButton.setToggleState (v == ViewMode::simple, juce::dontSendNotification);
     fullButton.setToggleState (v == ViewMode::full, juce::dontSendNotification);
-    fullButton.setButtonText (numHidden > 0 ? ko (u8"전체 (") + juce::String (numHidden) + ")" : ko (u8"전체"));
+    fullButton.setButtonText (v == ViewMode::simple && numHidden > 0 ? ko (u8"전체 (") + juce::String (numHidden) + ")" : ko (u8"전체"));
 }
 
 int ViewSwitch::widthOf (const juce::String& s) const
 {
-    return (int) std::ceil (textWidth (s, uiFont (kSimpleText, true))) + 22;
+    return (int) std::ceil (textWidth (s, frameFont (kTextEm, true))) + 22;
 }
 
 int ViewSwitch::getIdealWidth() const
@@ -726,18 +808,18 @@ Knob::Knob (const juce::String& title, double min, double max, double step, doub
             std::function<juce::String (double)> format, double typedUnit, const juce::String& captionText)
 {
     label.setText (title, juce::dontSendNotification);
-    styleLabel (label, 15.0f, false, juce::Justification::centred);
+    styleLabel (label, kControlEm, false, juce::Justification::centred);
     addAndMakeVisible (label);
     caption.setText (captionText, juce::dontSendNotification);
-    styleLabel (caption, 15.0f, false, juce::Justification::centred);
+    styleLabel (caption, kHintEm, false, juce::Justification::centred);
     addChildComponent (caption);
     slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 90, 20);
     slider.valueFromTextFunction = [this, typedUnit] (const juce::String& typed)
     {
         // "80", "80 %", "+2 st", "-12,5": the number in it; without one the value stays
-        const auto number = typed.replaceCharacter (',', '.').retainCharacters ("0123456789.+-");
-        return number.containsAnyOf ("0123456789") ? number.getDoubleValue() / typedUnit : slider.getValue();
+        double number = 0.0;
+        return typedNumber (typed, number) ? number / typedUnit : slider.getValue();
     };
     slider.setRange (min, max, step);
     slider.setValue (defaultValue, juce::dontSendNotification);
@@ -750,7 +832,7 @@ Knob::Knob (const juce::String& title, double min, double max, double step, doub
 
 int Knob::largeWidth (const Large& f) const
 {
-    return juce::jmax (f.dial + 10 + f.boxW, (int) std::ceil (textWidth (caption.getText(), uiFont (f.caption))) + 4);
+    return juce::jmax (f.dial + 10 + f.boxW, (int) std::ceil (textWidth (caption.getText(), frameFont (f.caption))) + 4);
 }
 
 void Knob::setLarge (const Large* f)
@@ -759,11 +841,11 @@ void Knob::setLarge (const Large* f)
         return;
     form = f != nullptr ? *f : Large {};
     slider.large = f != nullptr;
-    slider.valueHeight = f != nullptr ? f->value : 15.0f;
+    slider.valueEm = f != nullptr ? f->value : kControlEm;
     label.getProperties().set ("overlay", f != nullptr);        // (it lies in the free corner of the slider)
-    label.setFont (uiFont (f != nullptr ? f->name : 15.0f, f != nullptr));
+    label.setFont (frameFont (f != nullptr ? f->name : kControlEm, f != nullptr));
     label.setJustificationType (f != nullptr ? juce::Justification::centredLeft : juce::Justification::centred);
-    caption.setFont (uiFont (f != nullptr ? f->caption : 15.0f));
+    caption.setFont (frameFont (f != nullptr ? f->caption : kHintEm));
     caption.setVisible (f != nullptr);
     resized();
     slider.lookAndFeelChanged();            // (makes the value's box again: another font, a border or none)
@@ -780,7 +862,7 @@ void Knob::resized()
     }
     // the dial at the left, the name over the value's box beside it (both around the dial's middle), the caption under all
     caption.setBounds (r.removeFromBottom (form.captionRow()));
-    const int nameH = juce::roundToInt (form.name) + 4, x = (getWidth() - (form.dial + 10 + form.boxW)) / 2, right = x + form.dial + 10;
+    const int nameH = form.nameRow(), x = (getWidth() - (form.dial + 10 + form.boxW)) / 2, right = x + form.dial + 10;
     const int top = (form.dial - nameH - 2 - form.boxH) / 2;
     label.setBounds (right, top, form.boxW, nameH);
     // (the slider leaves the name free: a drag on the dial or beside it turns it, a click on the box types)
@@ -790,7 +872,7 @@ void Knob::resized()
     slider.resized();                       // (the same size, another form)
 }
 
-bool Knob::isBeingDragged() const { return slider.isMouseButtonDown(); }
+bool Knob::isBeingDragged() const { return slider.isHeld(); }
 
 //==============================================================================
 namespace
@@ -819,7 +901,7 @@ ShareBar::ShareBar (const juce::String& n) : name (n)
 
 void ShareBar::show (double share, const juce::String& text)
 {
-    if (isMouseButtonDown())
+    if (isHeld())
         return;
     setValue (share, juce::dontSendNotification);
     if (text != other)
@@ -831,10 +913,12 @@ void ShareBar::show (double share, const juce::String& text)
 
 void ShareBar::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    if (mouse::isOther (e))
+        return;
     if (onReset)
         onReset();
     else
-        juce::Slider::mouseDoubleClick (e);
+        mouse::FineSlider::mouseDoubleClick (e);
 }
 
 std::vector<juce::String> ShareBar::texts() const
@@ -864,7 +948,7 @@ void ShareBar::paint (juce::Graphics& g)
     g.setColour (isMouseOverOrDragging() ? p.accent : p.panelLine);
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
     g.setColour (p.text);
-    g.setFont (uiFont (15.0f));
+    g.setFont (frameFont (kTextEm));
     const auto t = texts();
     const auto inside = getLocalBounds().reduced (6, 0);
     g.drawText (t.front(), inside, t.size() > 1 ? juce::Justification::centredLeft : juce::Justification::centred, false);
@@ -880,9 +964,11 @@ TrackRow::TrackRow()
     targetButton.setButtonText (ko (u8"보정 대상"));
     refButton.onClick = [this] { if (onRole) onRole (Role::reference); };
     targetButton.onClick = [this] { if (onRole) onRole (Role::target); };
-    styleLabel (nameLabel, 16.0f, true);
-    styleLabel (statusLabel, 15.0f);
-    styleLabel (shareLabel, 15.0f, false, juce::Justification::centredRight);
+    styleLabel (nameLabel, kNameEm, true);
+    styleLabel (statusLabel, kTextEm);
+    styleLabel (shareLabel, kTextEm, false, juce::Justification::centredRight);
+    setTextEm (refButton, kTextEm);
+    setTextEm (targetButton, kTextEm);
     nameLabel.getProperties().set ("userText", true);      // the host's track name: may be cut off with "..."
     for (auto* c : std::initializer_list<juce::Component*> { &refButton, &targetButton, &nameLabel, &statusLabel })
         addAndMakeVisible (c);
@@ -980,7 +1066,7 @@ juce::String narrowStateText (const TrackView& t)
             if (t.editedNotes > 0)
                 return ko (u8"완료 · 편집 ") + juce::String (t.editedNotes);
             if (const auto octave = octaveText (t, true); octave.isNotEmpty())
-                return octave;
+                return octave.startsWith (ko (u8"일부")) ? ko (u8"옥타브 차이") : octave;     // (the row is too narrow for the rest)
             return ko (u8"완료");
         case TrackState::noReference:
             if (t.manualOnly)
@@ -1012,7 +1098,7 @@ void TrackRow::update (const TrackView& v, bool sel)
     view = v;
     selected = sel;
     for (const auto* b : { &pitchMix, &timingMix, &levelMix, &allMix })
-        if (b->isMouseButtonDown())
+        if (b->isHeld())
             view.mix = mix;                 // (the drag's own, whatever the state of a moment ago says)
     showMix();
     nameLabel.setText (v.name.isNotEmpty() ? v.name : ko (u8"(이름 없는 트랙)"), juce::dontSendNotification);
@@ -1106,7 +1192,7 @@ void TrackRow::resized()
     refButton.setBounds (targetButton.getX() - gap - refW, 6, refW, 26);
     nameLabel.setBounds (16, 6, juce::jmax (10, refButton.getX() - 8 - 16), 24);
     // the status line; the share at its right end; the shorter status text when the full one does not fit
-    const auto font = uiFont (15.0f);
+    const auto font = frameFont (kTextEm);
     const int shareW = shareLabel.isVisible() ? (int) std::ceil (textWidth (shareLabel.getText(), font)) + 4 : 0;
     if (shareW > 0)
         shareLabel.setBounds (w - 8 - shareW, 32, shareW, 18);
@@ -1116,9 +1202,9 @@ void TrackRow::resized()
                          juce::dontSendNotification);
 }
 
-void TrackRow::mouseDown (const juce::MouseEvent&)
+void TrackRow::mouseDown (const juce::MouseEvent& e)
 {
-    if (onSelect)
+    if (onSelect && ! mouse::isOther (e))
         onSelect();
 }
 
@@ -1126,10 +1212,10 @@ void TrackRow::mouseDown (const juce::MouseEvent&)
 TrackList::TrackList()
 {
     title.setText (ko (u8"트랙 — 기준 1개, 나머지는 보정 대상"), juce::dontSendNotification);
-    styleLabel (title, 15.0f, true);
+    styleLabel (title, kSmallEm, true);
     emptyLabel.setText (ko (u8"Nazori가 들어간 이벤트가 아직 없습니다.\n기준 이벤트와 보정할 이벤트에 함께 넣으세요."),
                         juce::dontSendNotification);
-    styleLabel (emptyLabel, 15.0f, false, juce::Justification::centred);
+    styleLabel (emptyLabel, kControlEm, false, juce::Justification::centred);
     addAndMakeVisible (title);
     addAndMakeVisible (emptyLabel);
     viewport.setViewedComponent (&content, false);
@@ -1138,6 +1224,7 @@ TrackList::TrackList()
     addAndMakeVisible (viewport);
     addChildComponent (foldButton);         // only next to the note editor
     foldButton.onClick = [this] { if (onFold) onFold(); };
+    setHint (*this, ko (u8"트랙 목록 — 기준은 하나이고, 나머지는 그 트랙의 음정·박자를 따라갑니다. 목록을 넓히면 [기준]을 다른 트랙으로 바꿀 수 있습니다"));
 }
 
 void TrackList::setTracks (const std::vector<TrackView>& tracks, int selected)
@@ -1158,15 +1245,27 @@ void TrackList::setTracks (const std::vector<TrackView>& tracks, int selected)
     for (int i = 0; i < rows.size(); ++i)
         rows[i]->update (tracks[(size_t) i], i == selected);
     emptyLabel.setVisible (tracks.empty());
+    if (selected != selectedRow)
+    {
+        selectedRow = selected;
+        toShow = true;
+    }
     resized();
 }
 
-void TrackList::setEditorMode (bool f, bool n)
+bool TrackList::isInView (int row) const
 {
-    if (f == foldable && n == narrow)
+    return juce::isPositiveAndBelow (row, rows.size()) && viewport.getViewArea().getVerticalRange().contains (rows[row]->getBounds().getVerticalRange());
+}
+
+void TrackList::setEditorMode (bool f, bool n, bool o)
+{
+    if (f == foldable && n == narrow && o == over)
         return;
     foldable = f;
     narrow = n;
+    over = o;
+    getProperties().set ("overlay", over);
     foldButton.setVisible (foldable);
     foldButton.icon = narrow ? IconButton::Icon::foldRight : IconButton::Icon::foldLeft;
     setHint (foldButton, narrow ? ko (u8"트랙 목록 넓히기 — [기준] / [보정 대상] 버튼과 전체 상태를 보여 줍니다")
@@ -1183,13 +1282,22 @@ void TrackList::paint (juce::Graphics& g)
     const auto& p = pal();
     title.setColour (juce::Label::textColourId, p.text);
     emptyLabel.setColour (juce::Label::textColourId, p.textDim);
+    if (over)                   // (it hides what is behind it, and has an edge)
+    {
+        g.fillAll (p.bg);
+        g.setColour (p.accent);
+        g.fillRect (getLocalBounds().removeFromRight (2));
+    }
     g.setColour (p.panel.withAlpha (0.6f));
-    g.fillRoundedRectangle (getLocalBounds().toFloat().withTrimmedTop (26.0f), 6.0f);
+    g.fillRoundedRectangle (getLocalBounds().toFloat().withTrimmedTop (26.0f).withTrimmedRight (over ? 4.0f : 0.0f), 6.0f);
 }
 
 void TrackList::resized()
 {
-    auto r = getLocalBounds();
+    const bool wasInView = isInView (selectedRow);
+    if (const int now = viewport.getViewPositionY(); now != placedTop)
+        restTop = now;                  // (the user scrolled since)
+    auto r = getLocalBounds().withTrimmedRight (over ? 4 : 0);
     auto head = r.removeFromTop (22);
     if (foldable)
         foldButton.setBounds (head.removeFromRight (26));
@@ -1208,6 +1316,22 @@ void TrackList::resized()
         row->setBounds (0, y, w, row->idealHeight());
         y += row->idealHeight();
     }
+    // the list stays where the user scrolled it; the selected track is brought into view when it is newly selected, and stays there when
+    // the size or the rows change (back at the size of before, the list is where it was)
+    int top = restTop;
+    if ((toShow || wasInView) && juce::isPositiveAndBelow (selectedRow, rows.size()) && viewport.getViewHeight() > 0)
+    {
+        const auto row = rows[selectedRow]->getBounds();
+        const int seen = viewport.getViewHeight();
+        if (row.getY() < top || row.getHeight() > seen)
+            top = row.getY();
+        else if (row.getBottom() > top + seen)
+            top = row.getBottom() - seen;
+        if (std::exchange (toShow, false))
+            restTop = top;
+    }
+    viewport.setViewPosition (0, top);
+    placedTop = viewport.getViewPositionY();
 }
 
 //==============================================================================
@@ -1378,8 +1502,8 @@ void CurveView::paint (juce::Graphics& g)
     if (curves == nullptr || curves->empty() || lo > hi)
     {
         g.setColour (p.textDim);
-        g.setFont (uiFont (15.0f));
-        g.drawFittedText (emptyText, getLocalBounds().reduced (24), juce::Justification::centred, 4, 1.0f);
+        g.setFont (frameFont (kControlEm));
+        g.drawFittedText (emptyText, getLocalBounds().reduced (24, 6), juce::Justification::centred, 4, 1.0f);
         return;
     }
 
@@ -1592,7 +1716,7 @@ void CurveView::paint (juce::Graphics& g)
 }
 
 //==============================================================================
-juce::PopupMenu createSettingsMenu (juce::LookAndFeel& look, float currentScale, int follow)
+juce::PopupMenu createSettingsMenu (juce::LookAndFeel& look, float currentScale, int follow, float shownScale)
 {
     const auto cur = currentTheme();
     juce::PopupMenu m;
@@ -1605,6 +1729,8 @@ juce::PopupMenu createSettingsMenu (juce::LookAndFeel& look, float currentScale,
     for (int i = 0; i < (int) std::size (kScales); ++i)
         m.addItem (kMenuScaleBase + i, juce::String (juce::roundToInt (kScales[i] * 100.0f)) + " %", true,
                    std::abs (currentScale - kScales[i]) < 0.01f);
+    if (shownScale > 0.0f && shownScale < currentScale - 0.005f)
+        m.addItem (kMenuShown, ko (u8"창 크기에 맞춰 ") + juce::String (juce::roundToInt (shownScale * 100.0f)) + ko (u8" %로 표시 중"), false, false);
     if (follow >= 0)
     {
         m.addSeparator();
@@ -1620,6 +1746,62 @@ void settingsMenuChosen (ThemeManager& theme, int r)
     else if (r == kMenuFollow)      theme.setFollowPlayback (! theme.getFollowPlayback());
     else if (r >= kMenuScaleBase && r < kMenuScaleBase + (int) std::size (kScales))
         theme.setScale (kScales[r - kMenuScaleBase]);
+}
+
+//==============================================================================
+int HintBar::maxLines() const { return juce::jmax (1, getHeight() / lineOf (kHintEm)); }
+
+juce::StringArray HintBar::linesOf (const juce::String& text) const
+{
+    const auto font = getFont();
+    juce::StringArray lines;
+    juce::String line;
+    for (const auto& word : juce::StringArray::fromTokens (text, " ", {}))
+    {
+        const auto longer = line.isEmpty() ? word : line + " " + word;
+        if (line.isNotEmpty() && textWidth (longer, font) > (float) getWidth())
+        {
+            lines.add (line);
+            line = word;
+        }
+        else
+            line = longer;
+    }
+    if (line.isNotEmpty())
+        lines.add (line);
+    return lines;
+}
+
+bool HintBar::fits (const juce::String& text) const
+{
+    const auto lines = linesOf (text);
+    for (const auto& line : lines)
+        if (textWidth (line, getFont()) > (float) getWidth())
+            return false;
+    return lines.size() <= maxLines();
+}
+
+void HintBar::paint (juce::Graphics& g)
+{
+    auto lines = linesOf (getText());
+    if (lines.isEmpty())
+        return;
+    // (what does not fit, a long name of a track in it, ends in "...")
+    for (const int most = maxLines(); lines.size() > most;)
+    {
+        const auto last = lines[lines.size() - 1];
+        lines.remove (lines.size() - 1);
+        lines.set (lines.size() - 1, lines[lines.size() - 1] + " " + last);
+    }
+    g.setColour (findColour (juce::Label::textColourId));
+    g.setFont (getFont());
+    const int h = lineOf (kHintEm);
+    int y = (getHeight() - h * lines.size()) / 2;
+    for (const auto& line : lines)
+    {
+        g.drawText (line, 0, y, getWidth(), h, juce::Justification::centredLeft, true);
+        y += h;
+    }
 }
 
 //==============================================================================
@@ -1667,38 +1849,39 @@ MainView::MainView (EditorActions& a)
     notePanel->canvas.followsPlayback = [this] { return theme->getFollowPlayback(); };
     trackList.onFold = [this]
     {
-        listExpanded = ! listExpanded;
+        auto& wide = listHasRoom ? listExpanded : listOver;
+        wide = ! wide;
         resized();
     };
     setHint (compareChoice, ko (u8"원본 / 자동 / 최종 (1 / 2 / 3) — 녹음 그대로 / 자동 보정만 / 자동 보정과 손 편집을 함께 들려줍니다"));
     setHint (openEditorButton, ko (u8"음 편집 — 고른 이벤트의 음을 손으로 고치는 편집 화면을 엽니다"));
 
     titleLabel.setText ("Nazori", juce::dontSendNotification);
-    styleLabel (titleLabel, 26.0f, true);
-    styleLabel (subtitleLabel, 15.0f);
+    styleLabel (titleLabel, 19.5f, true);
+    styleLabel (subtitleLabel, kSmallEm);
     subtitleLabel.setInterceptsMouseClicks (true, false);   // hovered: its hint (an engine that corrects nothing yet)
-    styleLabel (statusLabel, 15.0f, true);
+    styleLabel (statusLabel, kSmallEm, true);
     statusLabel.setInterceptsMouseClicks (true, false);     // hovered: its hint (a gated state explained)
     compareButton.setButtonText (ko (u8"원본 듣기 (A/B)"));
     compareButton.setClickingTogglesState (true);
     compareButton.onClick = [this] { actions.setCompare (compareButton.getToggleState()); };
 
     for (auto* l : { &legendRef, &legendTarget, &legendCorrected })
-        styleLabel (*l, 15.0f, true, juce::Justification::centredRight);
+        styleLabel (*l, kSmallEm, true, juce::Justification::centredRight);
     legendRef.setText (ko (u8"— 기준"), juce::dontSendNotification);
     legendTarget.setText (ko (u8"— 원래"), juce::dontSendNotification);
     legendCorrected.setText (ko (u8"— 보정"), juce::dontSendNotification);
 
     mainTitle.setText (ko (u8"기본"), juce::dontSendNotification);
     advancedTitle.setText (ko (u8"고급"), juce::dontSendNotification);
-    styleLabel (mainTitle, 15.0f, true);
-    styleLabel (advancedTitle, 15.0f, true);
+    styleLabel (mainTitle, kSmallEm, true);
+    styleLabel (advancedTitle, kSmallEm, true);
     octaveLabel.setText (ko (u8"옥타브"), juce::dontSendNotification);
     matchLabel.setText (ko (u8"매칭"), juce::dontSendNotification);
     flexLabel.setText (ko (u8"늘이기 범위"), juce::dontSendNotification);
     protectLabel.setText (ko (u8"자음·숨 보호"), juce::dontSendNotification);
     for (auto* l : { &octaveLabel, &matchLabel, &flexLabel, &protectLabel })
-        styleLabel (*l, 15.0f, false, juce::Justification::centred);
+        styleLabel (*l, kControlEm, false, juce::Justification::centred);
 
     linkButton.setButtonText (ko (u8"연동"));
     linkButton.setClickingTogglesState (true);
@@ -1725,13 +1908,17 @@ MainView::MainView (EditorActions& a)
     linkCaption.setText (ko (u8"함께 움직이기"), juce::dontSendNotification);
     editCaption.setText (ko (u8"음을 하나씩 손으로 고치기"), juce::dontSendNotification);
     for (auto* l : { &linkCaption, &editCaption })
-        styleLabel (*l, 15.0f, false, juce::Justification::centred);
+        styleLabel (*l, kHintEm, false, juce::Justification::centred);
     for (auto* c : std::initializer_list<juce::Component*> { &editButton, &listenButton, &linkCaption, &editCaption })
         addChildComponent (c);
 
-    styleLabel (hintLabel, 15.0f);
-    styleLabel (versionLabel, 15.0f, false, juce::Justification::centredRight);
+    styleLabel (hintLabel, kHintEm);
+    styleLabel (versionLabel, kSmallEm, false, juce::Justification::centredRight);
     versionLabel.setText (juce::String (JucePlugin_Name) + " " + JucePlugin_VersionString, juce::dontSendNotification);
+    for (auto* b : { &compareButton, &linkButton, &protectButton, &rowToggle, &editButton, &openEditorButton, &listenButton })
+        setTextEm (*b, kControlEm);
+    for (auto* c : { &compareChoice, &octaveChoice, &matchChoice, &flexChoice })
+        c->setChoiceEm (kControlEm);
 
     for (auto* c : std::initializer_list<juce::Component*> {
              &titleLabel, &subtitleLabel, &statusLabel, &compareButton, &viewSwitch, &gearButton, &trackList, &curveView,
@@ -1747,15 +1934,18 @@ MainView::MainView (EditorActions& a)
     {
         auto nextStep = [this, &k]
         {
-            const double now = juce::Time::getMillisecondCounterHiRes();
+            const double now = clock();
             if (gestureKnob != &k || now - gestureMs > kGestureMs || gesture == 0)
+            {
                 gesture = nextGesture();
+                gestureStart = shown;
+            }
             gestureKnob = &k;
             gestureMs = now;
         };
         auto held = std::make_shared<bool> (false);
         k.slider.onDragStart = [nextStep, held] { nextStep(); *held = true; };
-        k.slider.onDragEnd = [this, held] { *held = false; gestureMs = juce::Time::getMillisecondCounterHiRes(); };
+        k.slider.onDragEnd = [this, held] { *held = false; gestureMs = clock(); };
         k.slider.onValueChange = [this, &k, set, nextStep, held]
         {
             if (! *held)
@@ -1765,16 +1955,18 @@ MainView::MainView (EditorActions& a)
             sendParams (p, k.label.getText(), gesture);
         };
     };
-    knobEdit (timingKnob, [] (Params& p, double v)
+    // linked: the other knob goes as far as this one, counted from where both were when the drag (or the turn of the wheel) began:
+    // it may wait at its end for a while, and the difference is still there on the way back
+    knobEdit (timingKnob, [this] (Params& p, double v)
     {
         if (p.link)
-            p.pitchAmount = juce::jlimit (0.0, 1.0, p.pitchAmount + (v - p.timingAmount));
+            p.pitchAmount = juce::jlimit (0.0, 1.0, gestureStart.pitchAmount + (v - gestureStart.timingAmount));
         p.timingAmount = v;
     });
-    knobEdit (pitchKnob, [] (Params& p, double v)
+    knobEdit (pitchKnob, [this] (Params& p, double v)
     {
         if (p.link)
-            p.timingAmount = juce::jlimit (0.0, 1.0, p.timingAmount + (v - p.pitchAmount));
+            p.timingAmount = juce::jlimit (0.0, 1.0, gestureStart.timingAmount + (v - gestureStart.pitchAmount));
         p.pitchAmount = v;
     });
     knobEdit (levelKnob, [] (Params& p, double v) { p.levelAmount = v; });
@@ -1808,7 +2000,6 @@ MainView::MainView (EditorActions& a)
     const auto dbl = ko (u8" (더블클릭 = 기본값)"), typed = ko (u8" (더블클릭 = 기본값, 숫자를 누르면 입력)");
     setHint (viewSwitch.simpleButton, ko (u8"간단히 — 자주 쓰는 것만 크게 보여 줍니다. 다른 설정은 그대로 남아 있습니다"));
     setHint (compareButton, ko (u8"A/B — 켜 두면 보정 전 원본을 들려줍니다. 설정과 결과는 그대로 남습니다"));
-    setHint (gearButton, ko (u8"설정 — 테마(Sakura / Dark), 화면 배율, 재생 위치 따라가기"));
     setHint (timingKnob, ko (u8"박자 강도 — 0 % = 박자를 그대로, 100 % = 기준 박자에 맞춤 (최대 이동까지)") + typed);
     setHint (pitchKnob, ko (u8"음정 강도 — 0 % = 음정을 그대로, 100 % = 기준 음정에 맞춤") + typed);
     setHint (levelKnob, ko (u8"레벨 맞춤 — 0 % = 녹음한 크기 그대로, 100 % = 구절마다 기준 트랙의 크기에 맞춤") + typed);
@@ -1824,6 +2015,18 @@ MainView::MainView (EditorActions& a)
     setHint (flexChoice, ko (u8"늘이기 범위 — 모음을 늘이고 줄일 수 있는 폭 (좁게 0.8~1.25배 / 보통 0.67~1.5배 / 넓게 0.5~2배)"));
     setHint (protectButton, ko (u8"자음·숨 보호 — 켜면 자음, 짧은 숨, 소리 시작 30 ms는 늘이지 않고 옮기기만 합니다 (긴 숨은 가운데만 늘어남)"));
     setHint (rowToggle, ko (u8"창이 낮을 때: 기본 설정과 고급 설정을 번갈아 보여 줍니다"));
+    setHint (legendRef, ko (u8"기준 — 기준 트랙의 음정"));
+    setHint (legendTarget, ko (u8"원래 — 고른 트랙을 녹음한 그대로의 음정"));
+    setHint (legendCorrected, ko (u8"보정 — 고른 트랙을 보정한 뒤의 음정 (원래와 다른 곳만 그립니다)"));
+    setHint (mainTitle, ko (u8"기본 — 기준에 얼마나 맞출지, 옥타브와 조옮김"));
+    setHint (advancedTitle, ko (u8"고급 — 박자를 옮기는 한계, 그대로 두는 오차, 늘이는 범위와 보호, 맞출 음의 범위"));
+    // a name or a few words beside a control say what the control says
+    for (const auto& [text, control] : { std::pair<juce::Label*, juce::Component*> { &octaveLabel, &octaveChoice }, { &matchLabel, &matchChoice },
+                                         { &flexLabel, &flexChoice }, { &protectLabel, &protectButton }, { &linkCaption, &linkButton } })
+        setHint (*text, control->getProperties()["hint"].toString());
+    for (auto* l : { &legendRef, &legendTarget, &legendCorrected, &mainTitle, &advancedTitle, &octaveLabel, &matchLabel, &flexLabel, &protectLabel,
+                     &linkCaption, &editCaption })
+        l->setInterceptsMouseClicks (true, false);          // (hovered: its hint)
 
     // the keyboard focus: the note view takes it (a click in it); a click anywhere else leaves it where it is, but for
     // changes: after one the window has it (takeKeys)
@@ -1831,7 +2034,8 @@ MainView::MainView (EditorActions& a)
     setMouseClickGrabsKeyboardFocus (false);
 
     theme->addChangeListener (this);
-    lastScale = theme->getScale();
+    lastScale = shownScale = theme->getScale();
+    refreshGearHint();
     // the Simple view opens on the curves, 음 편집 a click away; the full one on the note editor, as it always did (after that
     // the window keeps what is open, whichever view it shows)
     editorOpen = theme->getView() == ViewMode::full;
@@ -1894,7 +2098,11 @@ void MainView::setState (const ViewState& s)
     state = s;
     hasState = true;
     if (! dragging)
+    {
+        if (! (s.params == shown))
+            gesture = 0;                // (changed elsewhere, taken back: the next turn of a knob begins from there)
         shown = s.params;
+    }
     compareButton.setToggleState (s.compare, juce::dontSendNotification);
     trackList.setTracks (s.tracks, s.selectedTrack);
     juce::String empty;
@@ -1960,6 +2168,23 @@ void MainView::refreshEditorHeader()
     const auto own = ko (u8" · Nazori에서 바꾼 것만 되돌립니다 (Studio One의 실행 취소와 따로)");
     setHint (undoButton, ko (u8"실행 취소 (Ctrl+Z)") + (state.undoLabel.isNotEmpty() ? ": " + state.undoLabel : juce::String()) + own);
     setHint (redoButton, ko (u8"다시 실행 (Ctrl+Shift+Z)") + (state.redoLabel.isNotEmpty() ? ": " + state.redoLabel : juce::String()) + own);
+}
+
+void MainView::setShownScale (float s)
+{
+    if (juce::exactlyEqual (s, shownScale))
+        return;
+    shownScale = s;
+    refreshGearHint();
+}
+
+void MainView::refreshGearHint()
+{
+    auto percent = [] (float s) { return juce::String (juce::roundToInt (s * 100.0f)) + " %"; };
+    const float chosen = theme->getScale();
+    setHint (gearButton, ko (u8"설정 — 테마(Sakura / Dark), 화면 배율, 재생 위치 따라가기")
+                             + (shownScale < chosen - 0.005f ? ko (u8". 고른 배율 ") + percent (chosen) + ko (u8"는 이 창보다 커서 ") + percent (shownScale) + ko (u8"로 보입니다")
+                                                             : juce::String()));
 }
 
 void MainView::refreshPlayButton()
@@ -2043,17 +2268,7 @@ void MainView::refreshSwitch()
         setHint (viewSwitch.fullButton, ko (u8"전체 — 모든 설정을 보여 줍니다 (디테일, 옥타브, 조옮김, 미세 조율, 최대 이동, 허용 오차, 매칭 …)"));
         return;
     }
-    // as many of them as the hint bar has room for (every one but in a narrow window with nearly all of them changed)
-    const auto head = ko (u8"전체에서 바꾼 설정 ") + juce::String (changed.size()) + ko (u8"개: ");
-    const auto font = uiFont (15.0f);
-    for (int n = changed.size(); n > 0; --n)
-    {
-        const auto text = head + changed.joinIntoString (", ", 0, n)
-                          + (n < changed.size() ? ko (u8" 외 ") + juce::String (changed.size() - n) + ko (u8"개") : juce::String());
-        setHint (viewSwitch.fullButton, text);
-        if (hintLabel.getWidth() <= 0 || textWidth (text, font) <= (float) hintLabel.getWidth())
-            break;
-    }
+    setHint (viewSwitch.fullButton, ko (u8"전체에서 바꾼 설정 ") + juce::String (changed.size()) + ko (u8"개: ") + changed.joinIntoString (", "));
 }
 
 juce::String MainView::statusText (int level) const
@@ -2144,7 +2359,19 @@ juce::String MainView::statusText (int level) const
     }
     else if (state.compare)
         s << ko (u8"원본 재생 중 (A/B) · ");
-    if (! state.hasReference || refName.isEmpty())
+    if (! state.hasReference && state.referenceIsEmpty)
+    {
+        auto name = state.emptyReference.isNotEmpty() ? state.emptyReference : ko (u8"(이름 없음)");
+        if (level >= 1 && name.length() > 12)
+            name = name.substring (0, 11) + juce::String::fromUTF8 (u8"…");
+        const auto named = ko (u8"기준 트랙(") + name + ko (u8")이 비어 ");
+        s << (level >= 5 ? ko (u8"기준 트랙이 비어 있음 · 원본 재생")
+              : level == 4 ? named + ko (u8"있음 · 원본 재생")
+              : level == 3 ? named + ko (u8"있음 — 다른 [기준]을 고르세요")
+              : level == 2 ? named + ko (u8"있습니다 — 다른 트랙에서 [기준]을 누르세요")
+                           : named + ko (u8"있습니다 — 이벤트를 넣거나 다른 트랙에서 [기준]을 누르세요"));
+    }
+    else if (! state.hasReference || refName.isEmpty())
         s << (level >= 4 ? ko (u8"기준 트랙이 없습니다") : ko (u8"기준 트랙이 없습니다 — 트랙 목록에서 [기준]을 누르세요"));
     else
     {
@@ -2207,17 +2434,19 @@ juce::String MainView::statusText (int level) const
 void MainView::refreshStatus()
 {
     // the test engine of a test build (NAZORI_ENGINE=stub ...) says that it corrects nothing
-    subtitleLabel.setText (state.engineIsStub ? ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다 · 시험용 엔진 (소리 그대로)")
-                                              : ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다"),
+    const auto what = state.engineIsStub ? ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다 · 시험용 엔진 (소리 그대로)") : ko (u8"기준 트랙을 따라 음정·박자를 맞춥니다");
+    subtitleLabel.setText (subtitleLabel.getWidth() <= 0 || textWidth (what, frameFont (kSmallEm)) <= (float) subtitleLabel.getWidth() ? what
+                               : state.engineIsStub ? ko (u8"시험용 엔진 (소리 그대로)") : ko (u8"기준 트랙에 음정·박자를 맞춥니다"),
                            juce::dontSendNotification);
     subtitleLabel.getProperties().remove ("hint");
     // the longest form that fits the label (the gated state shortened, then the reference's name)
     juce::String text = statusText (0);
-    const auto font = uiFont (15.0f, true);
+    const auto font = frameFont (kSmallEm, true);
     for (int level = 1; level <= 5 && statusLabel.getWidth() > 0 && textWidth (text, font) > (float) statusLabel.getWidth(); ++level)
         text = statusText (level);
     statusLabel.setText (text, juce::dontSendNotification);
-    statusLabel.setColour (juce::Label::textColourId, state.bounceIncomplete ? pal().error : pal().text);
+    const bool emptyReference = ! state.hasReference && state.referenceIsEmpty && ! state.tracks.empty();
+    statusLabel.setColour (juce::Label::textColourId, state.bounceIncomplete ? pal().error : emptyReference ? pal().busy : pal().text);
     // the status line explains in the hint bar: a bounce that was not complete, an error, a gated state, content cut at
     // an event edge (else the general hint)
     bool gated = false, gatedEdits = false;
@@ -2244,6 +2473,8 @@ void MainView::refreshStatus()
     }
     if (state.bounceIncomplete)
         setHint (statusLabel, ko (u8"바운스 주의 — 보정이 끝나지 않았거나 오디오를 읽지 못한 이벤트가 있어, 그 부분은 원본이나 무음으로 들어갔습니다"));
+    else if (emptyReference)
+        setHint (statusLabel, ko (u8"기준 트랙이 비어 있음 — 기준으로 고른 트랙에 이벤트가 없어 보정하지 않고 원본을 재생합니다. 그 트랙에 Nazori를 넣은 이벤트를 두거나 다른 트랙에서 [기준]을 누르세요"));
     else if (error.isNotEmpty())
         setHint (statusLabel, error);
     else if (gated)
@@ -2253,7 +2484,7 @@ void MainView::refreshStatus()
     else if (lostTrack != nullptr)
         setHint (statusLabel, lostHint (*lostTrack));
     else
-        statusLabel.getProperties().remove ("hint");
+        setHint (statusLabel, ko (u8"상태 — 기준 트랙, 보정 대상의 수와 지금 하고 있는 일을 보여 줍니다"));
 }
 
 void MainView::resized()
@@ -2264,18 +2495,20 @@ void MainView::resized()
     // always, a lower one where the notes or the curves need the room
     compact = H < kCompactBelowHeight;
     oneRow = ! simple && (compact || (showsNoteEditor() && H < kEditorBothRowsHeight));
-    simpleTall = simple && H - kHeaderH - kBarH - kSimpleTallH >= (showsNoteEditor() ? 450 : 250);
-    const int controlsH = simple ? (simpleTall ? kSimpleTallH : kSimpleLowH) : oneRow ? kRowH + 14 : kControlsH;
+    const int headerH = compact ? kLowHeaderH : kHeaderH, barH = hintBarHeight (W);
+    simpleTall = simple && H - headerH - barH - kSimpleTallH >= (showsNoteEditor() ? 450 : 250);
+    const int controlsH = simple ? (simpleTall ? kSimpleTallH : kSimpleLowH) : oneRow ? kLowRowH + 4 : 2 * kRowH + 14;
 
-    headerArea = { 0, 0, W, kHeaderH };
-    barArea = { 0, H - kBarH, W, kBarH };
-    controlsArea = { 0, H - kBarH - controlsH, W, controlsH };
+    headerArea = { 0, 0, W, headerH };
+    barArea = { 0, H - barH, W, barH };
+    controlsArea = { 0, H - barH - controlsH, W, controlsH };
 
     // the note editor (DESIGN_edit 8.1) replaces the curve view; the header gets 원본 / 자동 / 최종 and undo / redo
     const bool editor = showsNoteEditor();
-    gearButton.setBounds (W - 16 - 34, 12, 34, 34);
+    const int buttonsY = (headerH - 34) / 2;
+    gearButton.setBounds (W - 16 - 34, buttonsY, 34, 34);
     const int switchW = viewSwitch.getIdealWidth();
-    viewSwitch.setBounds (gearButton.getX() - 10 - switchW, 12, switchW, 34);
+    viewSwitch.setBounds (gearButton.getX() - 10 - switchW, buttonsY, switchW, 34);
     const int choicesRight = viewSwitch.getX() - 12;
     compareButton.setVisible (! editor);
     compareChoice.setVisible (editor);
@@ -2284,27 +2517,27 @@ void MainView::resized()
     int headerRight = 0;
     if (! editor)
     {
-        const int cw = juce::jmax (140, (int) std::ceil (textWidth (compareButton.getButtonText(), uiFont (textHeight (compareButton), true))) + 28);
-        compareButton.setBounds (choicesRight - cw, 12, cw, 34);
+        const int cw = juce::jmax (140, (int) std::ceil (textWidth (compareButton.getButtonText(), buttonFont (compareButton))) + 28);
+        compareButton.setBounds (choicesRight - cw, buttonsY, cw, 34);
         headerRight = compareButton.getX();
     }
     else
     {
-        redoButton.setBounds (choicesRight - 34, 12, 34, 34);
-        undoButton.setBounds (redoButton.getX() - 4 - 34, 12, 34, 34);
+        redoButton.setBounds (choicesRight - 34, buttonsY, 34, 34);
+        undoButton.setBounds (redoButton.getX() - 4 - 34, buttonsY, 34, 34);
         const int cw = compareChoice.getIdealWidth();
-        compareChoice.setBounds (undoButton.getX() - 12 - cw, 12, cw, 34);
+        compareChoice.setBounds (undoButton.getX() - 12 - cw, buttonsY, cw, 34);
         headerRight = compareChoice.getX();
     }
     playButton.setVisible (state.canSeek);
-    playButton.setBounds (headerRight - 12 - 34, 12, 34, 34);
+    playButton.setBounds (headerRight - 12 - 34, buttonsY, 34, 34);
     if (state.canSeek)
         headerRight = playButton.getX();
     // (a header full of buttons in a narrow window: the texts begin closer to the name)
     const int textX = headerRight - 12 - 136 < 280 ? 108 : 136, textW = headerRight - 12 - textX;
-    titleLabel.setBounds (16, 10, textX - 24, 36);
-    subtitleLabel.setBounds (textX, 8, textW, 20);
-    statusLabel.setBounds (textX, 30, textW, 20);
+    titleLabel.setBounds (16, buttonsY - 1, textX - 24, 36);
+    subtitleLabel.setBounds (textX, compact ? 3 : 8, textW, kSmallLine);
+    statusLabel.setBounds (textX, compact ? 24 : 31, textW, kSmallLine);
     // the Simple view: what is heard, if it is not the result, stands lit in the header, and a click ends it
     const bool other = simple && listensToOther();
     listenButton.setVisible (other);
@@ -2312,37 +2545,40 @@ void MainView::resized()
     if (other)
     {
         const auto what = ! editor || state.compareMode == 0 ? ko (u8"원본 듣는 중") : ko (u8"자동 보정만 듣는 중");
-        const auto font = uiFont (textHeight (listenButton), true);
+        const auto font = buttonFont (listenButton);
         juce::String text = what + ko (u8" — 누르면 끕니다");
         if (textWidth (text, font) + 22.0f > (float) textW)
             text = what;
         listenButton.setButtonText (text);
-        listenButton.setBounds (textX, 5, juce::jmin (textW, (int) std::ceil (textWidth (text, font)) + 24), 23);
+        listenButton.setBounds (textX, compact ? 1 : 5, juce::jmin (textW, (int) std::ceil (textWidth (text, font)) + 24), compact ? 22 : 24);
         setHint (listenButton, what + ko (u8" — 지금 나는 소리는 보정된 결과가 아닙니다. 누르면 보정된 소리로 돌아갑니다"));
     }
 
     // body
-    auto body = juce::Rectangle<int> (12, kHeaderH + 4, W - 24, controlsArea.getY() - kHeaderH - 12);
+    auto body = juce::Rectangle<int> (12, headerH + 4, W - 24, controlsArea.getY() - headerH - (compact ? 8 : 12));
     for (auto* c : std::initializer_list<juce::Component*> { &legendRef, &legendTarget, &legendCorrected, &curveView })
         c->setVisible (! editor);
     notePanel->setVisible (editor);
     if (editor)
     {
-        // the track list folds to a strip (DESIGN_edit 8.1); it is wide again only while the editor's toolbar still
-        // fits next to it (and never in the compact layout)
+        // the track list folds to a strip (DESIGN_edit 8.1); wide again it stands beside the editor while the editor's toolbar still
+        // fits there, else it lies over the editor's left part until it is folded back
         notePanel->setCompact (compact);
         notePanel->setSimple (simple);
         const int wideW = juce::jlimit (320, 440, W * 36 / 100);
-        const bool roomForWide = ! compact && body.getWidth() - wideW - 10 >= notePanel->toolbarMinWidth() + 34;
-        const bool narrow = ! listExpanded || ! roomForWide;
-        trackList.setEditorMode (roomForWide, narrow);
-        trackList.setBounds (body.removeFromLeft (narrow ? 132 : wideW));
+        listHasRoom = body.getWidth() - wideW - 10 >= notePanel->toolbarMinWidth() + 34;
+        listOver = listOver && ! listHasRoom;
+        const bool wide = listHasRoom ? listExpanded : listOver;
+        trackList.setEditorMode (true, ! wide, listOver);
+        const auto strip = body.removeFromLeft (wide && ! listOver ? wideW : 132);
+        trackList.setBounds (strip.withWidth (wide ? wideW : strip.getWidth()));
         body.removeFromLeft (10);
         notePanel->setBounds (body);
         openEditorButton.setVisible (false);
     }
     else
     {
+        listOver = false;
         trackList.setEditorMode (false, false);
         const int listW = juce::jlimit (320, 440, W * 36 / 100);
         trackList.setBounds (body.removeFromLeft (listW));
@@ -2354,7 +2590,7 @@ void MainView::resized()
         // an event the user closed the note editor on: the button that opens it again
         openEditorButton.setVisible (state.edit != nullptr && ! simple);
         openEditorButton.setBounds (legend.getX(), legend.getY(),
-                                    (int) std::ceil (textWidth (openEditorButton.getButtonText(), uiFont (15.0f, true))) + 24, 22);
+                                    (int) std::ceil (textWidth (openEditorButton.getButtonText(), buttonFont (openEditorButton))) + 24, 23);
         body.removeFromTop (4);
         curveView.setBounds (body);
     }
@@ -2364,9 +2600,10 @@ void MainView::resized()
     else
         layoutFullControls (W);
 
-    hintLabel.setBounds (16, barArea.getY(), W - 16 - 150 - 12, kBarH);
+    const int versionW = (int) std::ceil (textWidth (versionLabel.getText(), versionLabel.getFont())) + 4;
+    versionLabel.setBounds (barArea.withTrimmedRight (12).removeFromRight (versionW));
+    hintLabel.setBounds (barArea.withTrimmedLeft (16).withRight (versionLabel.getX() - 12));
     historyKeys.setBounds (0, H - 1, 1, 1);      // (last in the order the focus goes: the note view comes first)
-    versionLabel.setBounds (W - 12 - 150, barArea.getY(), 150, kBarH);
     refreshSwitch();        // the list in its hint and the status text's form depend on the room
     refreshStatus();
 }
@@ -2381,24 +2618,39 @@ void MainView::layoutSimpleControls (int W)
     for (auto* c : std::initializer_list<juce::Component*> { &timingKnob, &linkButton, &pitchKnob, &levelKnob, &linkCaption, &editButton, &editCaption })
         c->setVisible (true);
 
-    const Knob::Large form = ! simpleTall ? Knob::Large { 66, 88, 30, 18.0f, 22.0f, 15.0f }
-                             : W < kWideControls ? Knob::Large { 86, 92, 34, 20.0f, 24.0f, 16.0f } : Knob::Large { 92, 102, 36, 21.0f, 26.0f, 17.0f };
+    // (em sizes: names 18, values 20, captions 15 at least)
+    const Knob::Large form = ! simpleTall ? Knob::Large { 66, 90, 32, 18.0f, 20.0f, 15.0f }
+                             : W < kWideControls ? Knob::Large { 86, 96, 36, 18.0f, 21.0f, 15.0f } : Knob::Large { 92, 104, 38, 19.0f, 22.0f, 15.5f };
     for (auto* k : { &timingKnob, &pitchKnob, &levelKnob })
         k->setLarge (&form);
-    const auto captionFont = uiFont (form.caption);
+    const auto captionFont = frameFont (form.caption);
     for (auto* l : { &linkCaption, &editCaption })
         l->setFont (captionFont);
-    setTextHeight (editButton, form.name);
+    for (auto* b : { &linkButton, &editButton })
+        setTextEm (*b, form.name);
     auto widthFor = [&captionFont] (const juce::TextButton& b, const juce::Label& under, int around)
     {
-        return juce::jmax ((int) std::ceil (textWidth (b.getButtonText(), uiFont (textHeight (b), true))) + around,
+        return juce::jmax ((int) std::ceil (textWidth (b.getButtonText(), buttonFont (b))) + around,
                            (int) std::ceil (textWidth (under.getText(), captionFont)) + 4);
     };
-    const int knobW = juce::jmax (timingKnob.largeWidth (form), pitchKnob.largeWidth (form), levelKnob.largeWidth (form));
-    const int linkW = widthFor (linkButton, linkCaption, 28), editW = juce::jmax (150, widthFor (editButton, editCaption, 60));
+    constexpr int shares = 8;
+    const int avail = W - 32;
+    int knobW = 0, linkW = 0, editW = 0, all = 0;
+    for (const bool brief : { false, true })            // (the longer words, unless the letters are too wide for them here)
+    {
+        timingKnob.caption.setText (brief ? ko (u8"기준 박자에 맞추기") : ko (u8"기준 박자에 얼마나 맞출지"), juce::dontSendNotification);
+        pitchKnob.caption.setText (brief ? ko (u8"기준 음정에 맞추기") : ko (u8"기준 음정에 얼마나 맞출지"), juce::dontSendNotification);
+        levelKnob.caption.setText (brief ? ko (u8"기준 크기에 맞추기") : ko (u8"기준 크기에 얼마나 맞출지"), juce::dontSendNotification);
+        editCaption.setText (brief ? ko (u8"음을 손으로 고치기") : ko (u8"음을 하나씩 손으로 고치기"), juce::dontSendNotification);
+        knobW = juce::jmax (timingKnob.largeWidth (form), pitchKnob.largeWidth (form), levelKnob.largeWidth (form));
+        linkW = widthFor (linkButton, linkCaption, 28);
+        editW = juce::jmax (150, widthFor (editButton, editCaption, 60));
+        all = 3 * knobW + linkW + editW;
+        if (all + 6 * 4 <= avail)
+            break;
+    }
     // the room left over: between the parts, more before the level and before 음 편집 (they stand for themselves); in a wide
     // window the row stays together in the middle
-    const int all = 3 * knobW + linkW + editW, shares = 8, avail = W - 32;
     const int gap = juce::jlimit (4, 46, (avail - all) / shares);
     const int y = controlsArea.getY() + (controlsArea.getHeight() - form.height()) / 2, middle = y + form.dial / 2;
     int x = 16 + (avail - all - shares * gap) / 2 + gap;
@@ -2429,6 +2681,7 @@ void MainView::refreshEditButton()
     setHint (editButton, ! possible ? ko (u8"음 편집 — 지금은 고칠 이벤트가 없습니다. 트랙 목록에서 이벤트가 있는 트랙을 고르세요")
                          : open ? ko (u8"음 편집 닫기 — 음정·박자 곡선으로 돌아갑니다. 고친 음은 그대로 남습니다")
                                 : ko (u8"음 편집 — 고른 트랙의 음을 하나씩 손으로 고칩니다 (음높이, 박자, 길이 …)"));
+    setHint (editCaption, editButton.getProperties()["hint"].toString());
 }
 
 void MainView::layoutFullControls (int W)
@@ -2437,12 +2690,14 @@ void MainView::layoutFullControls (int W)
         c->setVisible (false);
     for (auto* k : { &timingKnob, &pitchKnob, &levelKnob })
         k->setLarge (nullptr);
+    setTextEm (linkButton, kControlEm);
 
     // controls: two rows of knobs and choices
     auto place = [] (juce::Component& c, int& x, int y, int w, int h) { c.setBounds (x, y, w, h); x += w; };
     const bool tight = W < kWideControls;
-    const int knobW = tight ? 90 : 104, knobH = kRowH - 6, gap = tight ? 8 : 16;
-    const int row1 = controlsArea.getY() + 6, row2 = oneRow ? row1 : row1 + kRowH + 4;
+    const int knobW = tight ? 90 : 104, knobH = (oneRow ? kLowRowH : kRowH) - 6, gap = tight ? 8 : 16;
+    const int row1 = controlsArea.getY() + (oneRow ? 5 : 6), row2 = oneRow ? row1 : row1 + kRowH + 4;
+    const int middle = oneRow ? 30 : 36;                    // (the buttons and choices: beside the dials)
     const bool mainRow = ! oneRow || ! showAdvanced, advancedRow = ! oneRow || showAdvanced;
     for (auto* c : std::initializer_list<juce::Component*> { &timingKnob, &linkButton, &pitchKnob, &levelKnob, &detailKnob, &octaveLabel,
                                                              &octaveChoice, &transposeKnob, &fineKnob })
@@ -2454,14 +2709,14 @@ void MainView::layoutFullControls (int W)
     advancedTitle.setVisible (! oneRow);
     rowToggle.setVisible (oneRow);
     rowToggle.setButtonText (showAdvanced ? ko (u8"< 기본") : ko (u8"고급 >"));
-    rowToggle.setBounds (6, row1 + 38, 56, 30);
+    rowToggle.setBounds (6, row1 + middle, 56, 30);
     mainTitle.setBounds (14, row1, 44, 20);
     advancedTitle.setBounds (14, row2, 44, 20);
 
     int x = 66;
     place (timingKnob, x, row1, knobW, knobH);
     x += 4;
-    linkButton.setBounds (x, row1 + 40, 58, 28);
+    linkButton.setBounds (x, row1 + middle + 1, 58, 28);
     x += 58 + 4;
     place (pitchKnob, x, row1, knobW, knobH);
     x += 8;
@@ -2471,7 +2726,7 @@ void MainView::layoutFullControls (int W)
     x += gap;
     const int octW = juce::jmax (octaveChoice.getIdealWidth(), 120);
     octaveLabel.setBounds (x, row1, octW, 20);
-    octaveChoice.setBounds (x, row1 + 38, octW, 30);
+    octaveChoice.setBounds (x, row1 + middle, octW, 30);
     x += octW + gap;
     place (transposeKnob, x, row1, knobW, knobH);
     place (fineKnob, x, row1, knobW, knobH);
@@ -2485,14 +2740,14 @@ void MainView::layoutFullControls (int W)
     x += 16;
     const int flexW = juce::jmax (flexChoice.getIdealWidth(), 180);
     flexLabel.setBounds (x, row2, flexW, 20);
-    flexChoice.setBounds (x, row2 + 38, flexW, 30);
+    flexChoice.setBounds (x, row2 + middle, flexW, 30);
     x += flexW + 16;
     protectLabel.setBounds (x, row2, 110, 20);
-    protectButton.setBounds (x + 25, row2 + 38, 60, 30);
+    protectButton.setBounds (x + 25, row2 + middle, 60, 30);
     x += 110 + gap;
     const int matchW = juce::jmax (matchChoice.getIdealWidth(), 150);
     matchLabel.setBounds (x, row2, matchW, 20);
-    matchChoice.setBounds (x, row2 + 38, matchW, 30);
+    matchChoice.setBounds (x, row2 + middle, matchW, 30);
 }
 
 void MainView::paint (juce::Graphics& g)
@@ -2520,10 +2775,15 @@ void MainView::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     if ((theme->getView() == ViewMode::simple) != simple)
         showView();
+    refreshSwitch();                    // (the count on it: only while the Simple view is shown)
     applyTheme();
-    if (onScaleChanged && theme->getScale() != lastScale)
-        onScaleChanged (theme->getScale());
-    lastScale = theme->getScale();
+    if (theme->getScale() != lastScale)
+    {
+        lastScale = shownScale = theme->getScale();     // (the window says if it has to be drawn smaller: setShownScale)
+        refreshGearHint();
+        if (onScaleChanged)
+            onScaleChanged (lastScale);
+    }
 }
 
 void MainView::showView()
@@ -2532,10 +2792,6 @@ void MainView::showView()
     for (auto* k : { &timingKnob, &pitchKnob, &levelKnob, &detailKnob, &transposeKnob, &fineKnob, &maxShiftKnob, &timingTolKnob, &pitchTolKnob })
         k->slider.hideTextBox (false);
     simple = theme->getView() == ViewMode::simple;
-    const float h = simple ? kSimpleText : 15.0f;
-    for (auto* b : { &compareButton, &linkButton })
-        setTextHeight (*b, h);
-    compareChoice.setChoiceHeight (h);
     notePanel->setSimple (simple);
     resized();
     noKeyboardFocus (*this);            // (the knobs' value boxes were made again)
@@ -2560,6 +2816,12 @@ void MainView::applyTheme()
     for (auto* l : { &linkCaption, &editCaption })
         l->setColour (juce::Label::textColourId, p.textDim);
     subtitleLabel.setColour (juce::Label::textColourId, p.textDim);
+    // what is heard is not the result: red, wherever that shows
+    for (auto* b : { static_cast<juce::TextButton*> (&compareButton), static_cast<juce::TextButton*> (&listenButton), compareChoice.buttons[0], compareChoice.buttons[1] })
+    {
+        b->setColour (juce::TextButton::buttonOnColourId, p.listenOn);
+        b->setColour (juce::TextButton::textColourOnId, p.listenOnText);
+    }
     legendRef.setColour (juce::Label::textColourId, p.reference);
     legendTarget.setColour (juce::Label::textColourId, p.target);
     legendCorrected.setColour (juce::Label::textColourId, p.corrected);
@@ -2572,7 +2834,10 @@ void MainView::applyTheme()
     repaint();
 }
 
-juce::PopupMenu MainView::createSettingsMenu() const { return ui::createSettingsMenu (getLookAndFeel(), theme->getScale(), theme->getFollowPlayback() ? 1 : 0); }
+juce::PopupMenu MainView::createSettingsMenu() const
+{
+    return ui::createSettingsMenu (getLookAndFeel(), theme->getScale(), theme->getFollowPlayback() ? 1 : 0, shownScale);
+}
 
 void MainView::settingsMenuChosen (int r) { ui::settingsMenuChosen (*theme, r); }
 
@@ -2638,7 +2903,7 @@ std::vector<std::pair<juce::String, juce::Component*>> MainView::layoutParts()
 NoticeView::NoticeView()
 {
     titleLabel.setText (ko (u8"Nazori는 ARA 이벤트 FX로 넣어야 동작합니다"), juce::dontSendNotification);
-    styleLabel (titleLabel, 24.0f, true);
+    styleLabel (titleLabel, 19.0f, true);
     bodyLabel.setText (ko (u8"지금은 일반 인서트(채널 효과)로 들어가 있어서 소리를 바꾸지 않고 그대로 통과시킵니다.\n\n"
                            u8"Studio One에서 쓰는 법\n"
                            u8"1. 기준이 될 이벤트와 보정할 이벤트를 함께 선택합니다.\n"
@@ -2647,9 +2912,9 @@ NoticeView::NoticeView()
                            u8"3. Nazori 창의 트랙 목록에서 [기준] 트랙을 고르면 나머지 트랙이 그 음정·박자를 따라갑니다.\n\n"
                            u8"Alt를 누른 채 끌어다 놓으면 채널 인서트가 됩니다 (지금 이 상태)."),
                        juce::dontSendNotification);
-    styleLabel (bodyLabel, 16.0f, false, juce::Justification::topLeft);
-    styleLabel (hintLabel, 15.0f);
-    styleLabel (versionLabel, 15.0f, false, juce::Justification::centredRight);
+    styleLabel (bodyLabel, kHintEm, false, juce::Justification::topLeft);
+    styleLabel (hintLabel, kHintEm);
+    styleLabel (versionLabel, kSmallEm, false, juce::Justification::centredRight);
     hintLabel.setText (ko (u8"이벤트 FX로 넣으면 이 창 대신 트랙 목록과 설정이 나옵니다"), juce::dontSendNotification);
     versionLabel.setText (juce::String (JucePlugin_Name) + " " + JucePlugin_VersionString, juce::dontSendNotification);
     for (auto* c : std::initializer_list<juce::Component*> { &titleLabel, &bodyLabel, &hintLabel, &versionLabel, &gearButton })
@@ -2658,7 +2923,7 @@ NoticeView::NoticeView()
     gearButton.onClick = [this]
     {
         juce::Component::SafePointer<NoticeView> safe (this);
-        createSettingsMenu (getLookAndFeel(), theme->getScale())
+        createSettingsMenu (getLookAndFeel(), theme->getScale(), -1, shownScale)
             .showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&gearButton),
                             [safe] (int r) { if (safe != nullptr) settingsMenuChosen (*safe->theme, r); });
     };
@@ -2676,17 +2941,17 @@ void NoticeView::paint (juce::Graphics& g)
     g.fillAll (p.bg);
     const int H = juce::jmax (getHeight(), kMinHeight);
     g.setColour (p.bar);
-    g.fillRect (0, H - kBarH, juce::jmax (getWidth(), kMinWidth), kBarH);
+    g.fillRect (0, H - kNoticeBarH, juce::jmax (getWidth(), kMinWidth), kNoticeBarH);
 }
 
 void NoticeView::resized()
 {
     const int W = juce::jmax (getWidth(), kMinWidth), H = juce::jmax (getHeight(), kMinHeight);
     gearButton.setBounds (W - 16 - 34, 12, 34, 34);
-    titleLabel.setBounds (24, 20, gearButton.getX() - 24 - 12, 40);
-    bodyLabel.setBounds (24, 78, W - 48, H - kBarH - 78 - 16);
-    hintLabel.setBounds (16, H - kBarH, W - 16 - 150 - 12, kBarH);
-    versionLabel.setBounds (W - 12 - 150, H - kBarH, 150, kBarH);
+    titleLabel.setBounds (24, 12, gearButton.getX() - 24 - 12, 34);
+    bodyLabel.setBounds (24, 58, W - 48, H - kNoticeBarH - 58 - 6);
+    hintLabel.setBounds (16, H - kNoticeBarH, W - 16 - 150 - 12, kNoticeBarH);
+    versionLabel.setBounds (W - 12 - 150, H - kNoticeBarH, 150, kNoticeBarH);
 }
 
 void NoticeView::changeListenerCallback (juce::ChangeBroadcaster*)
