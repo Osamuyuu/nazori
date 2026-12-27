@@ -4300,7 +4300,7 @@ def check_host_window_follows(build: Path, work: Path):
     rl2, rd2 = Region("L2", d / "L1.wav", 8.0), Region("D2", d / "D1.wav", 8.0)
     W = "command ui window"
     actions = ["open-editor E D1", "settle", "pump 300", "command ui select 2", "command ui typed cent -12", "settle", "pump 120", "command ui tool 3", "command ui snap 2",
-               "command ui size 1500 420", "command ui page 1", "command ui zoom 3", "command ui scroll 0.7", "pump 200", W, "click-event E D2", "pump 300", W, "command history", "click-event E D1", "pump 300", W,
+               "command ui size 1000 420", "command ui page 1", "command ui zoom 3", "command ui scroll 0.7", "pump 200", W, "click-event E D2", "pump 300", W, "command history", "click-event E D1", "pump 300", W,
                "command ui notes 2 2", "command undo", "settle", "pump 120", "command ui notes 2 2", "click-event E L2", "pump 300", W, "click-event E -", "pump 200", "open-editor E D2", "pump 300", W,
                "close-editor E"]
     script_spec(d / "spec.txt", fresh(d / "out"), [("Lead", 0, "-", [rl, rl2]), ("Double", 1, "-", [rd, rd2])], actions, extra=["all-roles 1"])
@@ -4314,7 +4314,7 @@ def check_host_window_follows(build: Path, work: Path):
     kept = [{k: x[k] for k in ("tool", "snap", "page", "open", "trackView", "compare")} for x in w]
     place = lambda x: (float(x["start"]), float(x["pps"]))
     sizes = re.findall(r"^INFO clicked \S+ window E (\d+x\d+)$", text, re.M) + re.findall(r"^INFO editor E open (\d+x\d+)$", text, re.M)[1:]
-    check("H64 each window opens at the size of the one before it", sizes == ["1500x420"] * 4, str(sizes))
+    check("H64 each window opens at the size of the one before it", sizes == ["1000x420"] * 4, str(sizes))          # (no window opens wider than the screen: 1024 on some CI machines)
     check("H64 tool, snap, page and layout stay; the first event is back at the place where it was left", all(k == kept[0] for k in kept)
           and abs(place(w[2])[0] - place(w[0])[0]) < 1e-3 and abs(place(w[2])[1] - place(w[0])[1]) < 1e-2, f"{kept[0]}; {place(w[0])} / {place(w[2])}")
     check("H64 the note keeps its cents over the change of windows, and its step can still be undone", cmd_replies(text, "history")[0].get("undo") == "1"
