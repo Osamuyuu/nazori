@@ -783,10 +783,13 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     }
     if (foldable)
     {
+        std::vector<double> changeT (N), changeR (N);
         for (size_t k = 0; k < N; ++k)
         {
             const double ft = std::isfinite (c[k]) ? cc[k] - c[k] : 0.0;     // candidate change of c
             const double fr = std::isfinite (r0[k]) ? rc[k] - r0[k] : 0.0;
+            changeT[k] = ft;
+            changeR[k] = fr;
             const double e0 = both[k] ? r0[k] + Km - c[k] : 0.0;
             const double opts[4] = { e0, e0 - ft, e0 + fr, e0 - ft + fr };    // none, target, reference, both
             const bool has[4] = { true, ft != 0.0, fr != 0.0, ft != 0.0 && fr != 0.0 };
@@ -811,6 +814,8 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
                 ++nFoldR;
             }
         }
+        out.targetFolds = foldStretches (changeT, useT, both);
+        out.referenceFolds = foldStretches (changeR, useR, both);
     }
     release (cc);
     release (rc);

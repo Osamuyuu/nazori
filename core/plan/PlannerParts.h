@@ -79,6 +79,10 @@ double octaveOffset (double intervalC, double borderC) noexcept;
 std::vector<OctaveStretch> octaveStretches (const std::vector<double>& c, const std::vector<double>& r0, double Km,
                                             const std::vector<double>& foldT, const std::vector<double>& foldR,
                                             const Mask& both, double stepS);
+/** (C++ only) Where a known octave fold holds: change[k] = what it would do to point k (0 = nothing). A point the plan compared
+    (compared) as it took it (used); another one as the last one compared in the same run, else as the first one, and a run in
+    which nothing was compared is folded, as the notes are. */
+std::vector<OctaveStretch> foldStretches (const std::vector<double>& change, const Mask& used, const Mask& compared);
 /** plan.drop_isolated: true (and the track in out) where isolated voiced fragments were taken out; false = the track as
     it is (out untouched). hopS finite and positive, 1 / hopS finite. */
 bool dropIsolated (const F0Input& f0, std::vector<double>& out);

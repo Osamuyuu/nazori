@@ -8,7 +8,7 @@ edits (`core/edit`), and `renderRegion` renders only the part of a take that an 
 **Version** (2026-12-24, first 12 digits of the SHA-1): pipeline.py `a3e368913743`, analysis.py `f8f9aea15f9e`. The
 other modules' versions are in `port_align.md` (common, features, align, timemap), `port_f0.md` (f0, marks),
 `port_plan.md`, `port_render.md` and `edit.md`. The version before: pipeline.py `208ab4432882`, analysis.py
-`390066f47122`. `engineVersion ()` is "real-0.8".
+`390066f47122`. `engineVersion ()` is "real-0.9".
 
 **Result** (`check_engine.py`, section 8): no failed row in any part, the merged engine against this version
 (2026-12-24). On the engine's analyses of 32 takes and 23 events every decision of the alignment is the Python's. 96
@@ -263,7 +263,10 @@ The curves travel with the render snapshot (`CorrectedRender::curves`, computed 
 `PluginEditor` shows those of the selected target track:
 
 - the reference (mapped through tau, + K), the original pitch and the corrected pitch; the corrected curve is drawn only
-  where it differs from the original (pitch or position), at `t + applied`;
+  where it differs from the original (pitch or position), at `t + applied`. Where a pitch track is an octave off and the
+  plan took it so (`Plan::targetFolds`, `referenceFolds`, from the octave spans), it is drawn in the octave the plan, the
+  notes and the sound are in; a point the plan did not compare goes with the ones beside it in the same span, a span
+  without any compared point is drawn as the notes have it;
 - the strip shows the alignment's displacement as min / max per pixel column, on a background shaded by the alignment's
   confidence (16 shades), and the plan's applied displacement as a second, thinner line when it is not 0.
 
@@ -329,6 +332,9 @@ NazoriCli cancel ref.wav [tgt.wav] --at-ms T1,T2,... [--stage analyse|align|corr
 NazoriCli gaps ref.wav tgt.wav                        the largest gaps between Progress polls in correct ()
 NazoriCli invalid                                     invalid arguments and corrupt archives (216 checks)
 NazoriCli states [DIR]                                refineTakeState and the state strings (22 checks)
+NazoriCli overlap                                     two edited events of the reference over each other (section 17)
+NazoriCli ceiling                                     the level match on the rendered sound (section 17)
+NazoriCli folds                                       the curves where a pitch track is an octave off (section 5.1)
 NazoriCli edit ref.wav tgt.wav edits.json out.wav     an edit as the plug-in makes it (section 15.7)
 NazoriCli notes ref.wav tgt.wav                       the note editor's questions (sections 15.7, 16.3)
 ```
@@ -415,9 +421,9 @@ of the engine's plan gives the engine's audio.
   (`port_plan.md`): 54 MB for 5 minutes, 1.9 GB for 3 hours. It runs between the octave checks and the render, each of
   which asks.
 - **The octave spans are computed even when the plan will be gated** (as `pipeline.correct` does).
-- **The corrected curve where an octave fold applied**: `makeCurves` draws `target + shift` with the target's track
-  unfolded; where the plan folded a frame by 1200 c, the drawn corrected pitch is 1200 c off the sound there. The sound is
-  right. Drawing needs the folds from the plan.
+- **The level match at a cut beside a peak**: where a take is cut in two, each event finds the limit on the rendered sound
+  (section 17) on its own render. A peak right beside the cut holds the gain back on its own side only, so the gain can
+  step there by what the peak was over -1 dBFS.
 - **The restored-analysis lookup hashes the take once more** (`RestoredAnalyses::find`, one pass over its samples that
   does not poll for cancellation, only in a document restored from an archive with analyses).
 - **Non-finite samples in the plug-in's identity output**: for an identity plan the plug-in plays the host's original
@@ -593,10 +599,13 @@ them, with the voiced intervals outside which `renderRegion` cuts:
    else segmented here.
 2. The new final plan: `RegionJob::previous` composed with the new edits from its layers alone. Empty edits give the
    automatic plan, bit for bit what `plan ()` made. No layers: `fullRenderNeeded`.
+   The level match in it is held back as in the published plan (`Plan::levelLimits`, section 17), so that the two gain
+   curves are equal, bit for bit, wherever nothing changed.
 3. Regions: `render::regionFor` on the published and the new plan (cut points in quiet frames where both agree).
    `fullRenderNeeded` where the references are missing, a region is longer than `maxRegionSeconds` or covers the take.
-4. Per region: `RegionJob::memory` asked, the sub-take cut and rendered with the frozen references, the gain curve applied
-   at the patch's offset, written as float.
+4. Per region: `RegionJob::memory` asked, the sub-take cut and rendered with the frozen references, the level match's limits
+   of the frames that lie whole in it found again on this render, the gain curve applied at the patch's offset, written as
+   float. A limit that would change within 110 ms of an end of the region (the audio beside it stays): `fullRenderNeeded`.
 5. A change of the gain alone where the renderer copies the input for both plans (a gated take, knobs at 0, no
    reference): the patches are the take times the new gain; no render and no references.
 6. The curves of the new plan.
@@ -727,10 +736,20 @@ alignment is not sure of, which both have.
   the same on both sides. A gain above 1 never lifts a sample peak of the recording above -1 dBFS (a ceiling of its own: the
   notes beside a loud one keep their gain). It is part of the plan (`AutomaticLayers::level`, `Plan::gainLin`) and multiplied
   with the notes' own gains.
+- **... and the rendered sound** (`findLevelLimits`, `limitLevel`, `Plan::levelLimits`). The renderer's peaks are not the
+  recording's: moved grains add up differently. On 23 sung pairs whose target peaks at 0.3 of full scale against a reference
+  at 0.98 the level match alone reached 0.7 dB above -1 dBFS without a transposition, 2.5 dB at -2 and 3.0 dB at -5 semitones.
+  So the ceiling holds once more on the renderer's output, all channels together: per 10 ms frame of the output the gain is
+  held back to what the frame allows, eased in from 110 ms before it and out until 110 ms after it, and never below 1 (the take
+  without the level match) where the match raises. Frames that stay below the ceiling keep their gain bit for bit.
+  The notes' own gains (made by hand) come on top and are not held back. The limits are kept with the plan, and an edit's
+  patches find them again only where they render (15.5). They are peaks of the samples at the recording's own rate: a song at
+  another rate, or the true peak between the samples, can be a little higher.
 - **The reference's own edits** (`ReferenceMoves`, `makeReferenceMoves`, `Job::referenceMoves`). The reference's recording is
   analysed and aligned as it is; what its edits did (displacement, cents, gain per grid point of the reference) is read at
   each place of the target through the alignment and added to the target's correction: the places move by as much, the
-  pitch the target is compared with moves too, and so does the level. The analyses and the alignment are not made again. A
+  pitch the target is compared with moves too, and so does the level. Where two events of the reference overlap, the later one
+  alone counts, its level too (1 where it has no gain of its own). The analyses and the alignment are not made again. A
   reference note that is muted is not followed: the level beside it goes on. The sound is made by patches (15.5); each
   target's job, 0.1 to 0.3 s in a song of one to three minutes, is nearly all its plan. A target that shares its
   modification, and so its edits, with the reference's event does not follow the gains (`EditedReference::gain`): it plays the

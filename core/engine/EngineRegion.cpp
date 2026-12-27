@@ -14,6 +14,7 @@
 #include "AnalysisData.h"
 #include "EngineInternal.h"
 #include "EngineSupport.h"
+#include "LevelMatch.h"
 #include "RenderBridge.h"
 
 #include "../dsp/Common.h"
@@ -91,9 +92,12 @@ namespace
 
 namespace engine
 {
-Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, std::string* error)
+namespace
 {
-    po = PatchOutput();
+/** makePatches; level, plain: the new plan's level match and its gain curve as composed (empty: no level match). */
+Status patchesOf (const PatchInput& pi, const std::vector<double>& level, const std::vector<double>& plain, PatchOutput& po,
+                  Progress* progress, std::string* error)
+{
     auto lap = Clock::now();
     auto msLap = [&lap]
     {
@@ -103,7 +107,7 @@ Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, s
         return ms;
     };
     const Plan& old = *pi.before;
-    const Plan& now = *pi.now;
+    Plan& now = *pi.now;
     const AnalysisData* const T = pi.analysis;
 
     // the regions of the change (DESIGN_edit.md 9.1 step 3)
@@ -220,6 +224,23 @@ Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, s
             return s;
         if ((int) y.size() != C)
             return Status::internalError;
+        for (const auto& v : y)
+            if ((int64_t) v.size() != len)
+                return Status::internalError;
+        if (! level.empty())                                        // the level match held back on this render
+        {
+            bool beside = false;
+            if (const Status l = limitStretch (y, spec.outStart, pi.take->numSamples, sr, now, level, plain, beside, progress);
+                l != Status::ok)
+                return l;
+            if (beside)
+            {
+                po.full = true;
+                po.reason = "the level match is held back differently at the end of a changed stretch";
+                po.patches.clear();
+                break;
+            }
+        }
         RegionPatch p;
         p.outStart = spec.outStart;
         p.fadeIn = spec.fadeIn;
@@ -228,8 +249,6 @@ Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, s
         for (int c = 0; c < C; ++c)
         {
             auto& v = y[(size_t) c];
-            if ((int64_t) v.size() != len)
-                return Status::internalError;
             applyGainCurve (v.data(), v.size(), sr, now, spec.outStart);    // as the full render
             auto& o = p.audio[(size_t) c];
             o.resize ((size_t) len);
@@ -246,7 +265,8 @@ Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, s
             return Status::cancelled;
     }
     // (E4) the gain-only patches: the renderer's input (its identity path's copy) times the new gain, written as the
-    // full render writes it; no crossfade (the gain is the same on both sides of each patch, so are the samples)
+    // full render writes it; no crossfade (the gain is the same on both sides of each patch, so are the samples). The level
+    // match keeps the recording's own peaks below the ceiling itself: nothing is held back here
     for (size_t i = 0; i < copies.size(); ++i)
     {
         const int64_t a = copies[i].first;
@@ -288,6 +308,31 @@ Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, s
     }
     po.msRender = msLap();
     return Status::ok;
+}
+}
+
+Status makePatches (const PatchInput& pi, PatchOutput& po, Progress* progress, std::string* error)
+{
+    po = PatchOutput();
+    Plan& now = *pi.now;
+    std::vector<double> level, plain;
+    now.levelLimits.clear();
+    if (const auto* own = levelOf (now))
+    {
+        // held back as in the published audio: equal wherever nothing changed, so that only what did is rendered
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        level = *own;
+        plain = now.gainLin;
+        now.levelLimits = pi.before->levelLimits;
+        limitLevel (now.levelLimits, now, level, now.gainLin, -inf, inf);
+    }
+    const Status s = patchesOf (pi, level, plain, po, progress, error);
+    if ((s != Status::ok || po.full) && ! level.empty())
+    {
+        now.gainLin = std::move (plain);
+        now.levelLimits.clear();
+    }
+    return s;
 }
 } // namespace engine
 

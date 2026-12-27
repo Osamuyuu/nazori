@@ -65,6 +65,10 @@ edit::SegInput segInputOf (const AnalysisData& d) noexcept;
 /** The engine's octave spans as the planner's (the fields plan.fold_octave_spans reads). */
 std::vector<planner::OctaveSpan> plannerSpans (const std::vector<OctaveSpan>& spans);
 
+/** The planner's folds (PlanResult::targetFolds) in seconds, from half a grid step before their first point to half a step
+    before the point after the last. */
+std::vector<OctaveShift> octaveShiftsOf (const std::vector<planner::OctaveStretch>& folds, double stepS);
+
 /** edit::segmentNotes with the edits' boundary edits and the spans of their note edits (edit::keptSpans);
     invalidArgument (reason in *error) for unusable input. */
 Status segment (const AnalysisData& d, const std::vector<OctaveSpan>& spans, const TakeEdits& edits, NoteList& out,
@@ -109,7 +113,7 @@ struct PatchInput
     const AnalysisData* analysis = nullptr;
     const RenderContext* context = nullptr;
     const Plan* before = nullptr;               // what the audio the caller holds was rendered from
-    const Plan* now = nullptr;
+    Plan* now = nullptr;                        // the new plan as composed; its level match is held back as on the render
     const RenderRefs* refs = nullptr;
     double maxRegionSeconds = 10.0;
     double maxShare = 0.0;                      // more than this share of the take in sub-takes: full (0: no limit)
@@ -124,7 +128,9 @@ struct PatchOutput
     int64_t memoryNeededBytes = 0;              // Status::memoryLimit
     double msRegions = 0.0, msRender = 0.0;
 };
-/** Never catches (as the others above). */
+/** Never catches (as the others above). in.now's gainLin and levelLimits are the ones of the patched audio afterwards (the
+    limits of the changed stretches found on their renders, everything else as published); as they were composed when there
+    are no patches (out.full, or a status that is not ok). */
 Status makePatches (const PatchInput& in, PatchOutput& out, Progress* progress, std::string* error);
 
 /** edit::applyGain on one channel of output samples [outStart, outStart + n) of the take's output axis (nothing when

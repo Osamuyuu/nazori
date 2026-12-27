@@ -1,5 +1,7 @@
 #include "LevelMatch.h"
 
+#include "EngineSupport.h"
+
 #include "../dsp/Common.h"
 
 #include <algorithm>
@@ -13,6 +15,8 @@ namespace nazori::engine
 namespace
 {
     constexpr double kPi = 3.14159265358979323846;
+    constexpr double kCeiling = 0.891250938;                        // -1 dBFS: no boost lifts a peak above it
+    constexpr int kGuard = 5;                                       // frames of 10 ms: the gain is there that long before a peak
 
     /** One biquad, transposed direct form II. */
     struct Biquad
@@ -195,11 +199,10 @@ double soundLevel (const LevelTrack& track, const std::vector<int8_t>& classes)
 
 std::vector<double> levelMatch (const LevelMatchInput& in, double* medianDb)
 {
-    constexpr int kHalf = 40, kSmooth = 15, kGuard = 5;             // frames of 10 ms
+    constexpr int kHalf = 40, kSmooth = 15;             // frames of 10 ms
     constexpr double kPriorFrames = 6.0, kMinWeight = 2.0, kLocalDb = 12.0, kTotalDb = 24.0, kFloor = 1e-14;
     constexpr double kStrangeDb = 20.0, kStrangeFadeDb = 6.0;       // a passage that needs this much more than the take
     constexpr double kNoMatchDb = 33.0, kNoMatchFadeDb = 6.0;       // a take that needs this much
-    constexpr double kCeiling = 0.891250938;                        // -1 dBFS
     constexpr double kMinFrames = 10.0;
     constexpr double kSameBothWays = 18.0, kOwnAgain = 60.0, kEnough = 12.0;    // at a cut (frames)
     constexpr double kAlone = 80.0;                                 // so far from what is measured the median holds again (frames)
@@ -401,6 +404,212 @@ std::vector<double> levelMatch (const LevelMatchInput& in, double* medianDb)
     if (medianDb != nullptr)
         *medianDb = in.amount * some * centre;
     return out;
+}
+
+//==============================================================================
+// the limit on the rendered sound
+
+namespace
+{
+    constexpr double kFrameS = 0.010;
+    constexpr int64_t kReach = 2 * kGuard + 1;                      // frames beside a limited one that are held back, too
+
+    int64_t frameAt (double seconds) noexcept { return std::max<int64_t> (0, (int64_t) std::floor (seconds / kFrameS + 0.5)); }
+    /** The first sample of a frame (centred at frame * 10 ms). */
+    int64_t frameStart (int64_t frame, double sr) noexcept
+    {
+        return frame <= 0 ? 0 : (int64_t) std::ceil (((double) frame - 0.5) * kFrameS * sr);
+    }
+    /** The frames [first, last] that lie whole in the samples [a, b) of a take of n (last < first: none). */
+    void wholeFrames (int64_t a, int64_t b, int64_t n, double sr, int64_t& first, int64_t& last) noexcept
+    {
+        first = a <= 0 ? 0 : frameAt ((double) a / sr);
+        while (frameStart (first, sr) < a)
+            ++first;
+        last = frameAt ((double) b / sr);
+        while (last >= first && std::min (n, frameStart (last + 1, sr)) > b)
+            --last;
+        while (last >= first && frameStart (last, sr) >= n)
+            --last;
+    }
+}
+
+const std::vector<double>* levelOf (const Plan& plan) noexcept
+{
+    const std::vector<double>& level = plan.layers != nullptr ? plan.layers->level : plan.gainLin;
+    const size_t n = plan.outTime.size();
+    return n == 0 || level.size() != n || plan.gainLin.size() != n ? nullptr : &level;
+}
+
+bool findLevelLimits (const std::vector<std::vector<double>>& y, int64_t outStart, int64_t takeSamples, double sr, const Plan& plan,
+                      const std::vector<double>& level, std::vector<LevelLimit>& out, Progress* progress)
+{
+    constexpr double kOver = kCeiling * 1.0002;                     // (0.002 dB: rounding is no reason to change anything)
+    const std::vector<double>& u = plan.outTime;
+    const size_t N = u.size();
+    const auto n = y.empty() ? (int64_t) 0 : (int64_t) y[0].size();
+    if (n <= 0 || N == 0 || level.size() != N)
+        return true;
+    const double top = *std::max_element (level.begin(), level.end());
+    if (! (top > 1.0))
+        return true;
+    int64_t first = 0, last = -1;
+    wholeFrames (outStart, outStart + n, takeSamples, sr, first, last);
+    // where the content does not reach the take's ends, the curve's first / last value holds: it answers for what lies there
+    const int64_t head = frameAt (u.front()), tail = frameAt (u.back());
+    size_t k = 0;                                                   // the grid point before the frame
+    int64_t polled = 0;
+    for (int64_t f = first; f <= last; ++f)
+    {
+        const int64_t a = frameStart (f, sr), b = std::min (takeSamples, frameStart (f + 1, sr));
+        if ((polled += b - a) >= kPollSamples)
+        {
+            polled = 0;
+            if (progress != nullptr && progress->isCancelled())
+                return false;
+        }
+        auto loudest = [&] (int64_t q)                              // (what is not finite is written as 0)
+        {
+            double v = 0.0;
+            for (const auto& ch : y)
+                if (const double s = std::fabs (ch[(size_t) (q - outStart)]); s > v && s <= std::numeric_limits<double>::max())
+                    v = s;
+            return v;
+        };
+        double peak = 0.0;
+        for (int64_t q = a; q < b; ++q)
+            peak = std::max (peak, loudest (q));
+        if (! (peak * top > kOver))
+            continue;
+        const double ua = (double) a / sr, ub = (double) b / sr;
+        while (k + 1 < N && u[k + 1] <= ua)
+            ++k;
+        double most = level[k];
+        for (size_t j = k + 1; j < N && u[j - 1] < ub; ++j)
+            most = std::max (most, level[j]);
+        if (! (peak * most > kOver))
+            continue;
+        double worst = 0.0;
+        size_t j = k;
+        for (int64_t q = a; q < b; ++q)
+        {
+            const double v = loudest (q);
+            if (! (v * most > kOver))
+                continue;
+            const double at = (double) q / sr;
+            while (j + 1 < N && u[j + 1] <= at)
+                ++j;
+            double g = level[j];                                    // as edit::applyGain reads the curve
+            if (j + 1 < N && at > u[j])
+                g += (level[j + 1] - level[j]) * ((at - u[j]) / (u[j + 1] - u[j]));
+            worst = std::max (worst, v * g);
+        }
+        if (! (worst > kOver))
+            continue;
+        const LevelLimit limit { std::min (tail, std::max (head, f)), kCeiling / worst };
+        if (! out.empty() && out.back().frame == limit.frame)
+            out.back().gain = std::min (out.back().gain, limit.gain);
+        else
+            out.push_back (limit);
+    }
+    return true;
+}
+
+void limitLevel (const std::vector<LevelLimit>& limits, const Plan& plan, const std::vector<double>& level,
+                 std::vector<double>& gain, double from, double to)
+{
+    const std::vector<double>& u = plan.outTime;
+    if (limits.empty() || level.size() != u.size() || gain.size() != u.size())
+        return;
+    const std::vector<double> h = hann (kGuard);
+    double whole = 0.0;
+    for (int j = -kGuard; j <= kGuard; ++j)
+        whole += h[(size_t) std::abs (j)];
+    for (size_t a = 0, b = 0; a < limits.size(); a = b)
+    {
+        // limited frames whose reaches touch, together
+        for (b = a + 1; b < limits.size() && limits[b].frame - limits[b - 1].frame <= 2 * kReach;)
+            ++b;
+        const int64_t first = limits[a].frame - kReach - 1, last = limits[b - 1].frame + kReach + 1;    // not held back any more
+        if ((double) last * kFrameS < from || (double) first * kFrameS > to)
+            continue;
+        const auto m = (size_t) (last - first + 1);
+        std::vector<double> need (m, 0.0), low (m, 0.0), db (m, 0.0);
+        for (size_t i = a; i < b; ++i)
+            need[(size_t) (limits[i].frame - first)] = 20.0 * std::log10 (std::max (1e-9, limits[i].gain));
+        for (size_t i = 0; i < m; ++i)
+            for (size_t j = i > (size_t) kGuard ? i - (size_t) kGuard - 1 : 0; j < m && j <= i + (size_t) kGuard + 1; ++j)
+                low[i] = std::min (low[i], need[j]);
+        for (int64_t i = 0; i < (int64_t) m; ++i)
+        {
+            double sum = 0.0;
+            for (int j = -kGuard; j <= kGuard; ++j)
+                if (i + j >= 0 && i + j < (int64_t) m)              // (0 dB beyond)
+                    sum += h[(size_t) std::abs (j)] * low[(size_t) (i + j)];
+            db[(size_t) i] = sum / whole;
+        }
+        const double u0 = std::max (from, (double) first * kFrameS), u1 = std::min (to, (double) last * kFrameS);
+        for (auto k = (size_t) (std::lower_bound (u.begin(), u.end(), u0) - u.begin()); k < u.size() && u[k] <= u1; ++k)
+        {
+            const double x = u[k] / kFrameS, below = std::floor (x);
+            const int64_t i = (int64_t) below - first;
+            if (i < 0 || i + 1 >= (int64_t) m)
+                continue;
+            const double d = db[(size_t) i] + (db[(size_t) i + 1] - db[(size_t) i]) * (x - below);
+            if (d < 0.0 && level[k] > 1.0)
+                gain[k] = gain[k] * std::max (1.0 / level[k], std::pow (10.0, d / 20.0));
+        }
+    }
+}
+
+Status limitStretch (const std::vector<std::vector<double>>& y, int64_t outStart, int64_t takeSamples, double sr, Plan& plan,
+                     const std::vector<double>& level, const std::vector<double>& plain, bool& beside, Progress* progress)
+{
+    constexpr double kSame = 1e-3;                                  // (0.01 dB)
+    beside = false;
+    std::vector<LevelLimit> found;
+    if (! findLevelLimits (y, outStart, takeSamples, sr, plan, level, found, progress))
+        return Status::cancelled;
+    const int64_t outEnd = outStart + (y.empty() ? (int64_t) 0 : (int64_t) y[0].size());
+    int64_t first = 0, last = -1;
+    wholeFrames (outStart, outEnd, takeSamples, sr, first, last);
+    // the audio beside the stretch stays: what reaches it has to stay, too
+    const int64_t keptTo = outStart > 0 ? first + kReach : first - 1, keptFrom = outEnd < takeSamples ? last - kReach : last + 1;
+    const std::vector<LevelLimit>& old = plan.levelLimits;
+    std::vector<LevelLimit> merged;
+    for (size_t i = 0, j = 0; i < old.size() || j < found.size();)
+    {
+        const bool was = i < old.size() && (j >= found.size() || old[i].frame <= found[j].frame);
+        const bool is = j < found.size() && (i >= old.size() || found[j].frame <= old[i].frame);
+        const LevelLimit before = was ? old[i] : LevelLimit { found[j].frame, 1.0 };
+        const LevelLimit now = is ? found[j] : LevelLimit { before.frame, 1.0 };
+        const int64_t f = before.frame;
+        i += was ? 1 : 0;
+        j += is ? 1 : 0;
+        const bool whole = f >= first && f <= last;
+        if (! whole && ! is)
+            merged.push_back (before);                              // elsewhere
+        else if (whole && f > keptTo && f < keptFrom)
+        {
+            if (is)
+                merged.push_back (now);
+        }
+        else if (std::fabs (now.gain - before.gain) > kSame)
+        {
+            beside = true;
+            return Status::ok;
+        }
+        else if (was)
+            merged.push_back (before);
+    }
+    plan.levelLimits = std::move (merged);
+    const double inf = std::numeric_limits<double>::infinity();
+    const double from = outStart > 0 ? (double) outStart / sr : -inf, to = outEnd < takeSamples ? (double) outEnd / sr : inf;
+    const std::vector<double>& u = plan.outTime;
+    for (auto k = (size_t) (std::lower_bound (u.begin(), u.end(), from) - u.begin()); k < u.size() && u[k] <= to; ++k)
+        plan.gainLin[k] = plain[k];
+    limitLevel (plan.levelLimits, plan, level, plan.gainLin, from, to);
+    return Status::ok;
 }
 
 } // namespace nazori::engine

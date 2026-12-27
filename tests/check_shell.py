@@ -580,6 +580,15 @@ def check_cli(build: Path, work: Path):
     fails = [l for l in out.splitlines() if l.startswith("CHECK FAIL")]
     check("C take-level states: pipeline.correct's refinement (too short to match, mid mix silent) and its strings",
           code == 0 and r.get("failed") == "0", f"{r.get('checks')} cases" + ("; " + "; ".join(fails[:2]) if fails else ""))
+    for command, what in (
+            ("overlap", "C two edited events of the reference over each other: the later one alone is followed, its level too"),
+            ("ceiling", "C the level match never lifts the rendered sound above -1 dBFS, transposed too, and never lowers it; an edit's patches are the full render"),
+            ("folds", "C where the pitch tracker is an octave off and the plan knows it, the curves lie where the plan, the notes and the sound are"),
+    ):
+        code, out = run([cli, command])
+        r = parse_result(out)
+        fails = [l for l in out.splitlines() if l.startswith("CHECK FAIL")]
+        check(what, code == 0 and r.get("failed") == "0", f"{r.get('checks')} cases" + ("; " + "; ".join(fails[:2]) if fails else ""))
 
 
 def run_host(build: Path, spec: Path, env=None, timeout=900):

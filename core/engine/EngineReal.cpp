@@ -702,6 +702,8 @@ namespace
             pl.referenceOffsetCents = d.K;                  // K_cents (of the unfolded tracks)
             for (const auto& o : res.octaveStretches)
                 pl.octaveShifts.push_back ({ (double) o.g0 * res.stepS, (double) o.g1 * res.stepS, o.cents });
+            pl.targetFolds = engine::octaveShiftsOf (res.targetFolds, res.stepS);
+            pl.referenceFolds = engine::octaveShiftsOf (res.referenceFolds, res.stepS);
             if (const double compared = d.octaveBelowS + d.octaveSameS + d.octaveAboveS; compared > 0.0)
             {
                 pl.octaveBelowShare = d.octaveBelowS / compared;
@@ -835,10 +837,13 @@ namespace
         take), or a bit-exact copy for an identity plan; validated by the callers (render (), correct ()) before:
         the context. numThreads: analysis::RunOptions::numThreads of the render. refsIn: the take's frozen references
         (used when they fit the take; null = none); refsOut (null = not wanted): the references of this render
-        (RenderInfo; not valid for an identity copy). The plan's gain curve is applied to the float64 output. */
+        (RenderInfo; not valid for an identity copy). The plan's gain curve is applied to the float64 output.
+        composed (null = the plan is rendered as it is): this very plan, as it was composed: the level match in its gain
+        curve is held back first where it would lift this render above -1 dBFS (Plan::levelLimits). */
     Status renderImpl (const Take& target, const Analysis& targetAnalysis, const Plan& plan, float* const* out,
                        int64_t keepStart, int64_t keepEnd, Progress* progress, const RenderContext& context,
-                       int numThreads = 1, const RenderRefs* refsIn = nullptr, RenderRefs* refsOut = nullptr) noexcept
+                       int numThreads = 1, const RenderRefs* refsIn = nullptr, RenderRefs* refsOut = nullptr,
+                       Plan* composed = nullptr) noexcept
     {
         if (refsOut != nullptr)
             *refsOut = RenderRefs();
@@ -916,11 +921,21 @@ namespace
             if (refsOut != nullptr)
                 *refsOut = engine::renderRefsOf (bridgeOut, T->contentHash);
             in.masked.clear();
+            for (const auto& v : y)
+                if ((int64_t) v.size() != target.numSamples)
+                    return Status::internalError;
+            if (const auto* own = composed != nullptr ? engine::levelOf (*composed) : nullptr)
+            {
+                const std::vector<double> level = *own, plain = composed->gainLin;
+                composed->levelLimits.clear();
+                bool beside = false;
+                if (const Status st = engine::limitStretch (y, 0, target.numSamples, (double) T->sr, *composed, level, plain,
+                                                            beside, progress); st != Status::ok)
+                    return st;
+            }
             for (int c = 0; c < target.numChannels; ++c)
             {
                 auto& v = y[(size_t) c];
-                if ((int64_t) v.size() != target.numSamples)
-                    return Status::internalError;
                 // the notes' gain and mute (DESIGN_edit.md 7.7: edit.apply_gain on the float64 output, no render change)
                 engine::applyGainCurve (v.data(), v.size(), (double) T->sr, plan, 0);
                 float* o = out[c];
@@ -968,6 +983,15 @@ namespace
         return at (i) * (1.0 - w) + at (i + 1) * w;
     }
 
+    /** What a track's octave folds (Plan::targetFolds, referenceFolds) add at time t. */
+    double foldAt (const std::vector<OctaveShift>& folds, double t) noexcept
+    {
+        for (const auto& f : folds)
+            if (t < f.t1)
+                return t >= f.t0 ? f.cents : 0.0;
+        return 0.0;
+    }
+
     constexpr double kMaxCurvePoints = 2.0e7;
 
     /** Points of a curve grid of 'step' over a take of 'durationS' (floor (d / step) + 1). */
@@ -1011,8 +1035,8 @@ namespace
             {
                 const double t = (double) k * step;
                 const double tau = alignment.tauAt (t);
-                const double tc = centsAt (T->f0, t);
-                const double K = havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents;
+                const double tc = centsAt (T->f0, t) + foldAt (plan.targetFolds, t);
+                const double K = (havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents) + foldAt (plan.referenceFolds, t);
                 const double rc = noRef ? kNaN : centsAt (R->f0, tau) + K + (moves != nullptr ? moves->centsAt (tau) : 0.0);
                 const double shift = havePlan ? gridInterp (plan.shiftCents, plan.step, t) : 0.0;
                 const double applied = havePlan ? gridInterp (plan.outTime, plan.step, t, true) : 0.0;
@@ -1080,6 +1104,23 @@ namespace
         pl.state = TakeState::referenceNotCovering;     // nothing treats it as corrected automatically
         pl.soundSeconds = 0.0;
         pl.edgeFadeSeconds = cfg.edgeFadeS;             // Plan.edge_fade_s (debug['edges'] empty: no gap, nothing lost)
+        if (! tgtOctave.empty())                        // the layers' pitch is the folded track's, as the notes' is
+        {
+            const size_t n = pl.outTime.size();
+            const planner::F0Input f0 = takeInputOf (tgt).f0;
+            std::vector<double> t (n), raw (n);
+            for (size_t k = 0; k < n; ++k)
+            {
+                t[k] = (double) k * pl.step;
+                raw[k] = planner::detail::centsAt (f0, t[k]);
+            }
+            std::vector<double> change = raw;
+            planner::detail::foldOctaveSpans (change, t, engine::plannerSpans (tgtOctave));
+            for (size_t k = 0; k < n; ++k)
+                change[k] = std::isfinite (raw[k]) ? change[k] - raw[k] : 0.0;
+            const std::vector<uint8_t> none (n, 0);
+            pl.targetFolds = engine::octaveShiftsOf (planner::detail::foldStretches (change, none, none), pl.step);
+        }
         pl.layers = std::move (layers);
         out = std::move (pl);
         return Status::ok;
@@ -1500,7 +1541,7 @@ namespace
                     outPtrs.push_back (ch.data());
                 }
                 if (const Status s = renderImpl (job.target, r.targetAnalysis, r.plan, outPtrs.data(), job.keepStart,
-                                                 job.keepEnd, progress, job.context, threads, frozen, &ownRefs);
+                                                 job.keepEnd, progress, job.context, threads, frozen, &ownRefs, &r.plan);
                     s != Status::ok)
                     return s;
                 hold.release();

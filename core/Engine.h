@@ -474,6 +474,14 @@ struct OctaveShift
     double t0 = 0.0, t1 = 0.0, cents = 0.0;
 };
 
+/** A 10 ms frame of a take's output (centred at frame * 10 ms) where the automatic level match alone would lift the rendered
+    sound above -1 dBFS, and the gain (below 1) that keeps it there (docs/engine.md 17). */
+struct LevelLimit
+{
+    int64_t frame = 0;
+    double gain = 1.0;
+};
+
 /** What render() does to the target, on a step-second grid of target input time (common.Plan, made by
     plan.build_plan). outTime[k]: where the target content at input time k*step is placed in the output (strictly
     increasing). shiftCents[k]: pitch shift applied there (0 = none; float64, as the planner computes it and the
@@ -493,6 +501,10 @@ struct Plan
     std::vector<OctaveShift> octaveShifts;
     /** referenceOffsetCents and the octave of the stretch t lies in. */
     double referenceOffsetAt (double t) const noexcept;
+    /** Where the plan took the pitch track of the target / of the reference (at tau (t)) to be an octave off (OctaveSpan; sorted,
+        disjoint, seconds of the target take; usually none) and what puts it right there: makeCurves draws the tracks with it.
+        Without a reference (Job::noReference): the target's spans as the notes have them. */
+    std::vector<OctaveShift> targetFolds, referenceFolds;
     /** The share (0..1) of the compared voiced sound the target sings an octave or more below / above the reference; NaN =
         not computed. */
     double octaveBelowShare = std::numeric_limits<double>::quiet_NaN();
@@ -536,8 +548,12 @@ struct Plan
     std::shared_ptr<const AutomaticLayers> layers;
     /** The gain per grid point, linear (1 = unchanged, 0 = muted; empty = none): the automatic level match
         (AutomaticLayers::level, Params::levelAmount) times the notes' gain and mute edits, edit::EditResult::gainLin. render () multiplies output sample q with it at the content's input time
-        u^-1 (q / sr) (edit::applyGain, DESIGN_edit.md 7.7: no render change). Linear, not dB (a muted note is -inf dB). */
+        u^-1 (q / sr) (edit::applyGain, DESIGN_edit.md 7.7: no render change). Linear, not dB (a muted note is -inf dB).
+        Once correct () or renderRegion has rendered the plan, the level match in it is held back by levelLimits. */
     std::vector<double> gainLin;
+    /** Where the level match is held back so that it never lifts the rendered sound above -1 dBFS (in order; usually empty).
+        Found on the render, so empty in a plan that was not rendered (plan (), applyEdits, Job::planOnly). */
+    std::vector<LevelLimit> levelLimits;
     /** (P2 F2) The notes' formant shift per grid point, cents (0 = none; EMPTY = no formant edit, the default):
         edit::EditResult::formantCents (edit.formant_curve: the pin clipped to +-700 c over the note's voiced span, 20 ms
         ramps). render () resamples each PSOLA grain by it (core/render PlanView::formantCents, docs/port_render.md 12);
@@ -557,8 +573,8 @@ struct Curves
 {
     double step = 0.01;
     double start = 0.0;
-    std::vector<float> reference;       // reference pitch (cents) at tau(t), plus Plan::referenceOffsetCents
-    std::vector<float> target;          // target pitch (cents)
+    std::vector<float> reference;       // reference pitch (cents) at tau(t), plus Plan::referenceOffsetCents; both tracks
+    std::vector<float> target;          // target pitch (cents)              with the plan's octave folds in them
     std::vector<float> corrected;       // target pitch + plan shift (cents); drawn at t + applied
     std::vector<float> displacement;    // seconds: the alignment's wanted displacement tau(t) - t - offset
     std::vector<float> confidence;      // 0..1: the alignment's confidence at t
