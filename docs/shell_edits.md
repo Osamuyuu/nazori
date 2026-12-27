@@ -98,7 +98,12 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
 - **Undo / redo**: `EditStep { label, [(modification uid, before, after)] }` with immutable snapshots.
   - A new edit clears redo. Undo / redo set the snapshot again with a new revision (the audio follows the content
     hash, so the exact previous audio comes back).
-  - A modification that is gone or in the host's undo history is skipped (counted; no notice in the view yet).
+  - A step is taken only for events that are in the song (`isInSong`). One whose events are all deleted, or in the host's undo
+    history, is passed over: undo takes the next older step that changes something, and `canUndo` / `getUndoLabel` tell of that
+    one (`nextStep`). It stays in the list and is next again once the host has brought its event back.
+  - Of a step over several events the part of an event that is away stays in the list as a step of its own (`history` counts
+    these: `skipped`).
+  - The key / scale of an event is not part of an undone note edit (9.3).
 - **Host notification**: a committed change, undo or redo tells the host once (`notifyContentChanged`, samples
   affected). A drag's previews tell it nothing.
 
@@ -137,6 +142,8 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
 - **Consolidation**: 1.5 s after an event's last edit, while no drag runs, `scheduleWork` runs the full correction of
   the same edits with the same frozen references on the pool. It is published as consolidated if its hash is still
   wanted.
+- Consolidations and enrich jobs wait until all of their audio is there (`Built::ok`): the current render can be right while
+  a reference that was in the host's undo history is being read again.
 - **Bounce** (`collectBounceWork`): a bounce takes only a consolidated render of the wanted hash. Otherwise the bounce
   thread makes the full correction itself (or claims the queued consolidation), so a bounce equals what a reload
   plays.
@@ -151,6 +158,7 @@ so ten arrow keys in 0.3 s are ten steps, also after an undo or an edit in anoth
 - **Manual-only targets** (DESIGN_edit 3.5):
   - A target with no reference event under it gets a `Job::noReference` job only when the editor shows it or its
     take has edits. Otherwise nothing is analysed, as before.
+  - Its hash holds the event's place in the song, as a corrected target's does: a moved event is rendered again.
   - Its state stays `noReference` (`TrackInfo::manualOnly`).
   - Its first edit renders in full (an identity render has no references), its later edits as regions.
 
@@ -271,15 +279,18 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 | H70 tracks of nothing but shared copies (1.1.0) | two tracks whose only event is the same modification keep a mix each, also after the song was opened again, whichever event comes first; a copy of the reference's own event plays the gain of an edited note once |
 | H71 a reference moved as a whole (1.1.0) | every note of the reference 0.3 s later by hand with a largest shift of 100 ms: the target follows, and nothing says that it is too far off |
 | H72 a phrase that is not followed (1.1.0) | the reference sings one note under a phrase of five: the phrase stays as it was sung, from its first note on; the note over the reference's says 기준 소리 적음, with its distance, and takes the reference's pitch with [기준에 맞추기] |
-| H75 the Simple view (1.2.0) | the plug-in's own window in a host: opens in Simple with nothing saved; the switch changes both open windows, is in the settings file, is no step of the history, tells the host of no change, and what plays is the same bit for bit; two settings of the full view are counted, not while they have no effect |
 | H74 strays (1.1.1) | 42 ms of 185 Hz in the gaps between the notes: the analysis hears a pitch there, the note view draws none of it (`ui::hideStrays`: shorter than about 50 ms, alone, more than seven semitones from both neighbours, without a note of its own) |
+| H75 edits without a reference, moved (1.2.0) | an edited event of the reference and one of a target with nothing under it, moved by +2 and -2.5 s: bounce, playback and an export at another rate as before the move, bit for bit. 1.1.1 played wrong audio or silence in all of them when the recording's rate was not the song's, and in the export when it was |
+| H77 the key of a track (1.2.0) | a note's change undone and redone after its event was moved onto a track with a key, an event whose own track's key was set later moved there, one pasted from another song: the track keeps its key on all its events |
+| H78 the reference read again (1.2.0) | the reference's event back from the host's undo history, its audio not read yet, while the note editor opens a target: the target's correction afterwards bit for bit as before (1.1.1 made it against silence and kept it) |
+| H79 the track view of 300 events (1.2.0) | looked at again while nothing changes, no event's view is made again |
+| H80 undo with deleted events (1.2.0) | the event edited last deleted (for good, or into the host's undo history): the next older edit is undone at once and named by `getUndoLabel`; the event back, its own edit is next again; a step over two events with one of them away is undone in two parts |
+| H81 the Simple view (1.2.0) | the plug-in's own window in a host: opens in Simple with nothing saved; the switch changes both open windows, is in the settings file, is no step of the history, tells the host of no change, and what plays is the same bit for bit; two settings of the full view are counted, not while they have no effect |
 | H73 음정 맞춤 on the reference (1.1.0) | every note of a reference 28 cents sharp put on its semitone at once: the target follows within 5 cents; undone, both as before bit for bit |
 | H69 following by patches (1.1.0) | after each edit of the reference two targets (48 and 44.1 kHz in a 48 kHz song) play patches: bit for bit as before outside them, equal to the full correction that follows, also patch on patch, after an undo and in a song that was stored and opened; a bounce is the full correction. On 15 pairs of joined singing (46 to 70 s) with 166 random edits of the reference, 156 went by patches, at most 2.8e-8 of the peak from the full correction |
 
 ## 8. Open issues
 
-- Undo of a step whose modification is gone is skipped silently (counted in `history`). The view has no field for the
-  notice yet.
 - Layers and the `EditBase` are kept for every event with edits and for the shown one (about 70 + 16 bytes per grid
   point, plus the workspace's ~100 bytes per point for the shown event). There is no LRU over them yet
   (DESIGN_edit 10.2: 256 MB). The track view (section 9) adds every event of the editor's track, and a render keeps
@@ -341,12 +352,15 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 - **Where.** On every modification of the track (`ModificationEdits::scale`, a `NoteGridScale` = `ui::EditScale`'s
   fields + an epoch). It is part of the immutable edits snapshot, so undo / redo restore it.
 - **The track's scale is the one set last** (the largest epoch on any of its events, as roles).
+  - Of the events that were on the track before, that is: one that has just come (moved, or pasted from another song) decides
+    only where none of those has a scale.
   - `scheduleWork` writes it to the track's other modifications (`propagateScales`), so an event moved or added onto
     the track takes it.
   - A modification shared with another track neither decides nor takes it.
 - **Setting it.** `setTrackScale` writes every modification of the track with a new epoch, in one undo step.
-  - An undo / redo that changes a scale gives the restored one a new epoch, so it wins over the copies the other
-    events took meanwhile.
+  - An undo / redo of that step gives the restored scale a new epoch, so it wins over the copies the other events took
+    meanwhile. It leaves an event alone that has another scale by now (it is on another track).
+  - An undo / redo of any other step leaves the scale as it is.
   - No audio changes and no edit hash changes.
   - The host is told with `notifyContentChanged (nothingIsAffected)` (`modsToNotifyData`), so the song is saved.
 - **Archive.** A new optional record field after the references: `u32 scaleSize + bytes`, the blob
@@ -359,8 +373,8 @@ Results (2026-12-23, `build_e2b`, real engine `real-0.6-edits`; the 6 s H22 sung
 - `setTrackView (true)` makes `scheduleWork` treat every event of the editor event's track like the shown event.
   - Their jobs keep their layers: an enrich job for a current render without them.
   - Their targets without a reference get manual-only jobs.
-- `getTrackEditViews` builds each event's own `EditView` (per-event cache). The editor merges them on the song
-  timeline (`EditView::songStart`; `eventSpans` is the editor's own).
+- `getTrackEditViews` builds each event's own `EditView` (per-event cache, for as many events as the track has; an entry goes
+  with its event). The editor merges them on the song timeline (`EditView::songStart`; `eventSpans` is the editor's own).
 
 ### 9.5 EditView P2 fields
 

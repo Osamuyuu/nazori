@@ -70,10 +70,15 @@
 //     do add-shared NEWID OFID TRACK SONGSTART    a new event that shares OFID's audio modification (Ctrl-drag copy),
 //                                                 on track TRACK, with its own renderer instance
 //     do move ID TRACK                            the event moves to another track
+//     do move-together TRACK ID...                events moved to another track, all in one edit cycle
+//     do begin-edit | do end-edit                 the lines between them are one edit cycle (a host that replaces an event)
 //     do deactivate ID 1|0                        its modification and source go into / come back from undo history
 //     do restore-param NAME VALUE                 a partial restore (paste) of every event with this parameter
+//     do paste-archive FILE DOCID OLDID=NEWID ...  entries of a stored song (do store LABEL FILE) restored onto events of this
+//                                                 one, as a paste does; DOCID 0: as stored, else as from the song DOCID
 //     do reload LABEL [reverse] [placed] [ID=FILE ...]     store the archive, close the document, build it again ('placed': the
-//                                                 events where 'place' and 'shift' put them, else where the spec has them; the
+//                                                 events where 'place', 'shift' and 'move' put them, without the removed
+//                                                 ones, else where the spec has them; the
 //                                                 sources ID now play FILE: same persistent ID, other audio;
 //                                                 'reverse': the playback regions are created in the reverse order,
 //                                                 so a modification lists its regions in another order) and
@@ -84,9 +89,14 @@
 //     do cycle [N] [GAP_MS]                       N empty edit cycles (an edit of something else in the song); prints
 //                                                 "CYCLE n= max_ms= mean_ms="
 //     do access ID 0|1                            the source's sample access taken away / given back
-//     do remove ID [destroy] [late]               the event deleted: its modification stays for the undo history (or goes
-//                                                 too: destroy), its instance goes before the graph edit (or after: late)
+//     do remove ID [destroy] [late] [history]     the event deleted: its modification stays for the undo history (or goes
+//                                                 too: destroy), its instance goes before the graph edit (or after: late);
+//                                                 history: its modification and source are deactivated, as hosts do
+//     do undelete ID [TRACK]                      the host's undo of that: a new event of the same modification at its place
 //     do add ID FILE TRACK SONGSTART MODSTART DUR  one more event with its own source and instance
+//     do duplicate-track FROM TO                  the events of FROM copied onto TO in one edit cycle, each with a clone of its
+//                                                 modification ("mod:ID'"); they are part of the state, not of the renders
+//     do remove-track NAME | do add-track NAME ORDER   an empty track goes (some hosts keep no empty ones) / a new one
 //     do play-start NAME FROM TO [BLOCK] [SPEED]  a thread plays every event in real time (x SPEED), block by block, while
 //                                                 the next lines run; then
 //     do play-wait | do play-stop                 to the end of the range / stop now: writes <ID>_<NAME>.wav (the range) and
@@ -640,6 +650,13 @@ struct Document
     std::mutex playMutex;                                   // the player's block vs. changes of 'regions'
     std::unique_ptr<Player> player;
     std::vector<std::unique_ptr<Region>> graveyard;         // removed events (their modification stays: undo history)
+    struct Clone                                            // 'do duplicate-track' (JUCE's classes cannot clone)
+    {
+        std::string modId;
+        ARA::ARAAudioModificationRef mod = nullptr;
+        ARA::ARAPlaybackRegionRef region = nullptr;
+    };
+    std::vector<std::unique_ptr<Clone>> clones;
     std::map<String, std::unique_ptr<AudioProcessorEditor>> editors;
 
     void stopPlayer()
@@ -674,6 +691,11 @@ struct Document
         if (dc != nullptr)
         {
             const ARAEditGuard guard (dc->getDocumentController());
+            for (auto& c : clones)
+            {
+                dc->getDocumentController().destroyPlaybackRegion (c->region);
+                dc->getDocumentController().destroyAudioModification (c->mod);
+            }
             for (auto& r : regions)
                 r->region.reset();          // every region first: a modification may be shared by several
             for (auto& r : regions)
@@ -1258,6 +1280,7 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
     };
     double lastCommandMs = Time::getMillisecondCounterHiRes();     // 'do wait-done' measures from the last command
     const double scriptStart = lastCommandMs;
+    std::unique_ptr<ARAEditGuard> oneCycle;                         // 'do begin-edit' (the guards of the lines below nest in it)
     for (const auto& a : spec.actions)
     {
         Document& doc = *docPtr;        // (a reload replaces it)
@@ -1281,7 +1304,21 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                         s.songStart = r->spec.songStart;
                         s.modStart = r->spec.modStart;
                         s.duration = r->spec.duration;
+                        s.track = r->spec.track;
                     }
+            if (a.contains ("placed"))
+            {
+                for (size_t i = 0; i < spec.regions.size();)
+                {
+                    if (findRegion (doc, spec.regions[i].id) == nullptr)
+                    {
+                        spec.regions.erase (spec.regions.begin() + (long long) i);      // deleted in the song
+                        data.erase (data.begin() + (long long) i);
+                    }
+                    else
+                        ++i;
+                }
+            }
             docPtr.reset();             // 'doc' is gone from here on
             AudioFormatManager afm;
             afm.registerBasicFormats();
@@ -1600,6 +1637,49 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             r->region->update (r->props);
             say ("INFO moved " + a[1] + " to " + a[2]);
         }
+        else if (k == "move-together")
+        {
+            const int ti = trackIndex (doc, a[1]);
+            if (ti < 0) { error = "move-together: unknown track"; return false; }
+            const ARAEditGuard guard (doc.dc->getDocumentController());
+            for (int i = 2; i < a.size(); ++i)
+            {
+                auto* r = findRegion (doc, a[i]);
+                if (r == nullptr) { error = "move-together: unknown region " + a[i]; return false; }
+                r->props.regionSequenceRef = doc.seqs[(size_t) ti].seq->getPluginRef();
+                r->spec.track = ti;
+                r->region->update (r->props);
+            }
+            say ("INFO moved " + String (a.size() - 2) + " events to " + a[1]);
+        }
+        else if (k == "begin-edit")
+            oneCycle = std::make_unique<ARAEditGuard> (doc.dc->getDocumentController());
+        else if (k == "end-edit")
+            oneCycle.reset();
+        else if (k == "paste-archive")
+        {
+            MemoryBlock f;
+            if (a.size() < 4 || ! File (a[1]).loadFileAsData (f)) { error = "paste-archive: cannot read " + a[1]; return false; }
+            const auto res = nazori::readArchive (static_cast<const uint8_t*> (f.getData()), f.getSize());
+            std::vector<nazori::ArchiveEntry> entries;
+            for (int i = 3; i < a.size(); ++i)
+                for (auto e : res.entries)
+                    if (e.modificationId == ("mod:" + a[i].upToFirstOccurrenceOf ("=", false, false)).toStdString())
+                    {
+                        e.modificationId = ("mod:" + a[i].fromFirstOccurrenceOf ("=", false, false)).toStdString();
+                        if (a[2].getLargeIntValue() != 0)
+                            e.state.documentId = (uint64_t) a[2].getLargeIntValue();
+                        entries.push_back (std::move (e));
+                    }
+            const auto bytes = nazori::writeArchive (entries);
+            const MemoryBlock mb (bytes.data(), bytes.size());
+            bool ok = false;
+            {
+                const ARAEditGuard guard (doc.dc->getDocumentController());
+                ok = restoreBytes (doc, mb);
+            }
+            say ("INFO pasted " + String ((int) entries.size()) + " ok=" + String (ok ? 1 : 0));
+        }
         else if (k == "restore-param")
         {
             // a partial restore into the existing document (a paste from a song with other settings)
@@ -1715,11 +1795,17 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             }
             if (r->prepared)
                 r->inst->releaseResources();
-            const bool destroy = a.contains ("destroy"), late = a.contains ("late");
+            const bool destroy = a.contains ("destroy"), late = a.contains ("late"), history = a.contains ("history");
             if (! late) { r->dropRenderer(); r->inst.reset(); }
             {
                 const ARAEditGuard guard (doc.dc->getDocumentController());
                 r->region.reset();
+                if (history)
+                {
+                    auto& dc = doc.dc->getDocumentController();
+                    dc.deactivateAudioModificationForUndoHistory (r->modRef->getPluginRef(), true);
+                    dc.deactivateAudioSourceForUndoHistory (doc.sources[r->sourceIndex]->getPluginRef(), true);
+                }
                 if (destroy)
                 {
                     r->mod.reset();
@@ -1730,6 +1816,80 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
             if (! destroy)
                 doc.graveyard.push_back (std::move (r));
             say ("INFO removed " + a[1] + (destroy ? " (destroyed)" : ""));
+        }
+        else if (k == "undelete")
+        {
+            size_t i = 0;
+            while (i < doc.graveyard.size() && doc.graveyard[i]->spec.id != a[1]) ++i;
+            const int ti = a.size() > 2 ? trackIndex (doc, a[2]) : i < doc.graveyard.size() ? doc.graveyard[i]->spec.track : -1;
+            if (i == doc.graveyard.size() || ti < 0) { error = "undelete: unknown region or track"; return false; }
+            auto r = std::move (doc.graveyard[i]);
+            doc.graveyard.erase (doc.graveyard.begin() + (long long) i);
+            r->spec.track = ti;
+            r->props.regionSequenceRef = doc.seqs[(size_t) ti].seq->getPluginRef();
+            {
+                auto& dc = doc.dc->getDocumentController();
+                const ARAEditGuard guard (dc);
+                dc.deactivateAudioSourceForUndoHistory (doc.sources[r->sourceIndex]->getPluginRef(), false);
+                dc.deactivateAudioModificationForUndoHistory (r->modRef->getPluginRef(), false);
+                r->region = std::make_unique<ARAHostModel::PlaybackRegion> (
+                    ARAHostModel::ConversionFunctions<Document::Region*, ARA::ARAPlaybackRegionHostRef>::toHostRef (r.get()),
+                    dc, *r->modRef, r->props);
+            }
+            if (! bindRenderer (doc, *r, pfm, desc, spec, error))
+                return false;
+            r->prepared = false;
+            doc.regions.push_back (std::move (r));
+            say ("INFO undeleted " + a[1]);
+        }
+        else if (k == "duplicate-track")
+        {
+            const int from = trackIndex (doc, a[1]), to = trackIndex (doc, a[2]);
+            if (from < 0 || to < 0) { error = "duplicate-track: unknown track"; return false; }
+            auto& dc = doc.dc->getDocumentController();
+            const ARAEditGuard guard (dc);
+            for (auto& r : doc.regions)
+                if (r->spec.track == from)
+                {
+                    auto c = std::make_unique<Document::Clone>();
+                    c->modId = "mod:" + r->spec.id.toStdString() + "'";
+                    auto mp = ARAHostModel::AudioModification::getEmptyProperties();
+                    mp.persistentID = c->modId.c_str();
+                    c->mod = dc.cloneAudioModification (r->modRef->getPluginRef(),
+                                                        ARAHostModel::ConversionFunctions<Document::Clone*, ARA::ARAAudioModificationHostRef>::toHostRef (c.get()), &mp);
+                    auto pp = r->props;
+                    pp.regionSequenceRef = doc.seqs[(size_t) to].seq->getPluginRef();
+                    c->region = dc.createPlaybackRegion (c->mod, ARAHostModel::ConversionFunctions<Document::Clone*, ARA::ARAPlaybackRegionHostRef>::toHostRef (c.get()), &pp);
+                    doc.clones.push_back (std::move (c));
+                }
+            say ("INFO duplicated " + a[1] + " as " + a[2]);
+        }
+        else if (k == "remove-track")
+        {
+            const int ti = trackIndex (doc, a[1]);
+            if (ti < 0) { error = "remove-track: unknown track"; return false; }
+            const ARAEditGuard guard (doc.dc->getDocumentController());
+            doc.seqs[(size_t) ti].seq.reset();          // (its place in the list stays, so the others keep theirs)
+            doc.seqs[(size_t) ti].name.clear();
+            say ("INFO removed track " + a[1]);
+        }
+        else if (k == "add-track")
+        {
+            TrackSpec ts;
+            ts.name = a[1];
+            ts.order = a[2].getIntValue();
+            spec.tracks.push_back (ts);
+            doc.seqs.push_back ({ ts.name.toStdString(), nullptr });
+            auto& s = doc.seqs.back();
+            auto p = ARAHostModel::RegionSequence::getEmptyProperties();
+            p.name = s.name.c_str();
+            p.orderIndex = ts.order;
+            p.musicalContextRef = doc.context->getPluginRef();
+            const ARAEditGuard guard (doc.dc->getDocumentController());
+            s.seq = std::make_unique<ARAHostModel::RegionSequence> (
+                ARAHostModel::ConversionFunctions<size_t, ARA::ARARegionSequenceHostRef>::toHostRef (doc.seqs.size()),
+                doc.dc->getDocumentController(), p);
+            say ("INFO added track " + a[1]);
         }
         else if (k == "add")
         {

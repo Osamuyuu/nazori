@@ -19,7 +19,10 @@
 #include "ViewState.h"
 
 #include <map>
+#include <optional>
 #include <set>
+#include <string>
+#include <utility>
 
 namespace nazori
 {
@@ -77,6 +80,7 @@ public:
     std::shared_ptr<RegionShared> shared = std::make_shared<RegionShared>();
     // message thread: where the event was when its work was last decided (song start, duration, source start)
     std::array<double, 3> placed { -1.0, -1.0, -1.0 };
+    uint64_t lastTrack = 0;     // message thread: the track it was on then (NazoriDocumentController::TrackRole::id); 0: new
 };
 
 //==============================================================================
@@ -396,6 +400,7 @@ private:
     void requestRebuild() noexcept { doc->rebuildRequested.store (true); }
     std::shared_ptr<RoleTable> resolveRoles();
     void applyRoleTable (const RoleTable&);
+    void rememberTracks (const RoleTable&);
     void updateSourceWants (std::vector<double>& ratesInUse);
     void ensureReadJob (NazoriAudioSource&);
     void copySourceProperties (NazoriAudioSource&);
@@ -465,6 +470,22 @@ private:
     mutable std::mutex rolesMutex;
     std::shared_ptr<const RoleTable> roles;  // the resolved roles (bounce threads read it under rolesMutex)
     const juce::ARARegionSequence* lastReference = nullptr;   // message thread: breaks ties between claims
+    /** The role chosen for each track while the document is open: a track keeps it when its events go (deleted, replaced, moved
+        away), which is where the song stores it. The id names the track in NazoriPlaybackRegion::lastTrack. Message thread. */
+    struct TrackRole
+    {
+        uint64_t id = 0;
+        Role role = Role::automatic;
+        uint64_t epoch = 0;
+        bool chosen = false;        // false: a target only because another track was chosen as the reference (nothing is stored)
+    };
+    std::map<const juce::ARARegionSequence*, TrackRole> trackRoles;
+    TrackRole& trackRoleOf (const juce::ARARegionSequence*);
+    /** An archive of this song was read into it: the roles its events store decide again, as when it is opened. */
+    void forgetTrackRoles();
+    /** The chosen reference, taken out of the document with its track or without (a host may keep no track without events):
+        a new track of its name takes its role, as long as nothing else was chosen. */
+    std::optional<std::pair<std::string, uint64_t>> goneReference;
     /** Every track's mix while the document is open (ARA keeps nothing per track, and names no track the same after a reload:
         its modifications store it). The id names the track in the edit history. Message thread. */
     struct TrackMixEntry { uint64_t id = 0; TrackMix mix; };
@@ -501,7 +522,13 @@ private:
     std::vector<EditStep> undoSteps, redoSteps;
     size_t historyBytes = 0;
     static constexpr size_t kMaxHistorySteps = 500, kMaxHistoryBytes = size_t (64) << 20;
-    int skippedUndoChanges = 0;                           // changes of steps whose modification was gone (diagnostics)
+    int skippedUndoChanges = 0;                           // changes left behind by their step, their event being away (diagnostics)
+    static size_t bytesOf (const EditStep&) noexcept;
+    /** An event with this modification is in the song now (not deleted, not in the host's undo history). */
+    bool isInSong (uint64_t modification) const noexcept;
+    /** The step that undo () / redo () would take: the last one that changes something of the song as it is now; null: none.
+        The others stay in the list: the host may bring their events back. */
+    const EditStep* nextStep (const std::vector<EditStep>&) const noexcept;
 
     struct ViewCache
     {
@@ -509,7 +536,8 @@ private:
         uint64_t key = 0;
         std::shared_ptr<const ui::EditView> view;
     };
-    std::map<const void*, ViewCache> viewCaches;          // per event (the track view shows several at once)
+    std::map<const void*, ViewCache> viewCaches;          // per event (the track view shows all of a track's at once)
+    int64_t viewsBuilt = 0;                               // (diagnostics: the test command trackview-data)
 
     double editChangeMs = 0.0;              // an edit changed the edits now: scheduleWork stamps the regions it re-renders
     std::atomic<bool> trackViewOn { false };    // (F8) the editor shows the track view (bounce threads read it)
@@ -550,7 +578,10 @@ private:
     void editsChanged (NazoriAudioModification&, bool committed);
     void pushHistory (EditStep&&);
     bool stepHistory (bool undoing);
-    std::shared_ptr<const ui::EditView> buildEditView (NazoriPlaybackRegion&);
+    /** A track's active events in song order. */
+    static std::vector<NazoriPlaybackRegion*> eventsInOrder (const juce::ARARegionSequence*);
+    /** 'place': the event's index in that list and the number of them (listed for it when not given). */
+    std::shared_ptr<const ui::EditView> buildEditView (NazoriPlaybackRegion&, std::optional<std::pair<int, int>> place = {});
     /** testCommand's note-editor commands (empty when 't' is none of them). */
     juce::String testEditCommand (const juce::StringArray& t, const juce::String& command);
 

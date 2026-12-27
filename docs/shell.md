@@ -81,13 +81,26 @@ document the plug-in was written from; it is not part of this repository.)
   a quarter of the block, 1 ms per edit cycle for all blocks together) and is silent during a longer one. A bounce that had to use uncorrected audio or
   silence anywhere shows a warning in the editor until the next complete bounce.
 - **Roles**: stored on every audio modification (ARA persists nothing per track) with an epoch that grows with every
-  choice. A track's role comes from its events: the latest choice wins, then the votes of events not shared with
-  another track; ties go to "target". Among tracks that claim the reference the latest choice wins, then unshared
-  votes, then the previous reference, then the top-most track. With no choice anywhere the top-most track is the
-  reference. So a reference event moved or Ctrl-drag-copied onto a track above does not move the reference, and a
-  click on a track whose only event is shared with another still makes it the reference. After resolving, the
-  unshared events of a track with a chosen role store that role (moved events take their new track's role, new events
-  inherit it; the host is told).
+  choice. A song is opened from them: the latest choice on a track's events decides, then the votes of events not shared
+  with another track; ties go to "target". Among tracks that claim the reference the latest choice wins, then the previous
+  reference, then unshared votes, then the top-most track. With no choice anywhere the top-most track is the
+  reference. A click on a track whose only event is shared with another still makes it the reference. After resolving, the
+  unshared events of a track with a chosen role store that role (the host is told).
+  - While the song is open the track itself keeps its role (`trackRoles`, message thread), whatever happens to its events:
+    deleted, replaced, all moved away, brought back by the host's undo. What is put on it takes its role: moved, copied,
+    new, or pasted from another song. While the chosen reference track is empty there is no reference and nothing is corrected.
+  - The reference goes along only when nothing is left of what the track had: all of its events on another track that has none
+    of its own (`NazoriPlaybackRegion::lastTrack`: the track an event was on at the last resolution). Then an event put on
+    the track it left is a target. Dragged onto a target's track with events of its own, the reference is given up: the
+    chosen track is empty then.
+  - A host may drop a track without events: a new track of the gone reference's name takes its role, unless another reference
+    was chosen meanwhile (`goneReference`).
+  - Where the track overrules what its events store (a shared copy of an event chosen later as a target, say), its own events
+    store its role with that age, so the song opens as it was.
+  - An archive of this song restored into events that were there before decides by the roles it brings, as at opening
+    (`forgetTrackRoles`).
+  - Not kept: a song stored while the chosen reference track is empty does not remember it; a reference track of nothing but
+    shared copies is found again by the top-most rule.
 - **A track's mix** (`TrackMix`, core/Archive.h): the shares of the three strengths a track takes, from the bars on its row.
   Like the role it is stored on every modification of the track (blob "NZMX", with an epoch: the latest choice wins, an event
   moved onto the track takes the track's), and `buildCorrectSpec` multiplies it into the event's parameters
@@ -111,8 +124,8 @@ document the plug-in was written from; it is not part of this repository.)
   into a document whose modifications were all created in this edit cycle, or in which nothing was chosen and from which
   nothing was stored yet (loading a song, also when the host restores in a later edit cycle), takes the archive's
   parameters and document ID; a restore into an existing document (paste, import) keeps the document's parameters
-  and tells the host about the pasted records that now differ, and role epochs from another document are reset so a
-  paste never outranks a choice made here.
+  and tells the host about the pasted records that now differ. Roles from another document are not taken over: a pasted
+  event has the role, the key and the mix of the track it is put on.
 - **Test entry point**: the plug-in exports `NazoriTest_Command (documentControllerRef, command, reply, size)`, which
   does nothing unless the environment variable `NAZORI_TEST_HOOKS` is set. It runs the editor's own calls
   (`setTrackRole`, `setParams`, `setComparing`) and reports the document's state, so `NazoriAraHost` can test those
