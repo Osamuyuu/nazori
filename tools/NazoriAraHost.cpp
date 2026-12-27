@@ -1210,6 +1210,17 @@ String decodeRoles (const MemoryBlock& mb, String& params)
 
 std::vector<std::array<double, 2>> gCycles;      // edit cycles made while a pass plays (message thread)
 
+/** The screen's room for a new window, as the plug-in sees it before it is on one: a window that is larger opens smaller. */
+String workArea()
+{
+    const auto& displays = Desktop::getInstance().getDisplays();
+    const auto* d = displays.getDisplayForPoint (Desktop::getMousePosition().toFloat());
+    if (d == nullptr)
+        d = displays.getPrimaryDisplay();
+    const auto area = d != nullptr ? d->userBounds.toNearestInt() : Rectangle<int>();
+    return String (area.getWidth()) + "x" + String (area.getHeight());
+}
+
 void openEditorBriefly (AudioPluginInstance& inst, Document* d, String& result)
 {
     if (auto* ed = inst.createEditorAndMakeActive())
@@ -2406,7 +2417,7 @@ int runPlain (AudioPluginFormatManager& pfm, const PluginDescription& desc, cons
         openEditorBriefly (*inst, nullptr, editorSize);
     say ("RESULT mode=plain latency=" + String (inst->getLatencySamples()) + " tail=" + String (inst->getTailLengthSeconds(), 3)
          + " double=" + String (inst->isUsingDoublePrecision() ? 1 : 0) + " channels=" + String (nCh) + " samples=" + String (len)
-         + " different=" + String (diff) + " editor=" + editorSize);
+         + " different=" + String (diff) + " editor=" + editorSize + " work_area=" + workArea());
     inst->releaseResources();
     return diff == 0 ? 0 : 6;
 }
@@ -2653,6 +2664,6 @@ int main (int argc, char* argv[])
          + " roundtrip_identical=" + String (roundtripIdentical) + " archive_identical=" + String (archiveIdentical)
          + " change_vs_offline_diff=" + String (changeDiff)
          + " progress=" + progress + " notified=" + notified + " readers_created/destroyed=" + readers
-         + " editor=" + editorSize);
+         + " editor=" + editorSize + " work_area=" + workArea());
     return 0;
 }
