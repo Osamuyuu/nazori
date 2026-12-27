@@ -3291,9 +3291,9 @@ def check_host_edits_while_playing(build: Path, work: Path):
     d.mkdir(exist_ok=True)
     ref, tgt, rl, rd = sung_document(d)
     out = fresh(d / "out")
-    # (small blocks: many of them begin within one of the short edit cycles)
+    # (small blocks, and the edit cycles begin when a block does: hundreds of blocks begin within one)
     actions = ["command select Double 0", "settle", "pump 1500", "play-start still 1 7 64 1", "play-wait",
-               "play-start busy 1 7 64 1", "cycle 3000 1", "play-wait"]
+               "play-start busy 1 7 64 1", "cycle 3000 1 meet", "play-wait"]
     script_spec(d / "spec.txt", out, [("Lead", 0, "-", [rl]), ("Double", 1, "-", [rd])], actions, extra=["random-blocks 0"])
     code, text, r = run_host(build, d / "spec.txt", env=HOOKS)
     (d / "log.txt").write_text(text, encoding="utf-8")
@@ -3302,6 +3302,7 @@ def check_host_edits_while_playing(build: Path, work: Path):
     a, b = read_out(out, "D1", "still"), read_out(out, "D1", "busy")
     rows = [l.split(",") for l in (out / "times_busy.csv").read_text(encoding="utf-8").splitlines()]
     blocks = [[float(x) for x in l[1:]] for l in rows if l[0] == "B"]
+    used = {float(l[1]): float(l[2]) for l in rows if l[0] == "U"}
     cycles = np.array([[float(x) for x in l[2:]] for l in rows if l[0] == "C"])
     met = holes = other = stopped = 0
     longest = min(0.5, 0.25 * 64 / 48.0)        # ms a block waits (PlaybackRenderer::render: at most a quarter of the block)
@@ -3309,16 +3310,16 @@ def check_host_edits_while_playing(build: Path, work: Path):
         x, y = a[int(p0):int(p0) + 64], b[int(p0):int(p0) + 64]
         j = np.nonzero((cycles[:, 0] < b1) & (cycles[:, 1] > b0))[0]
         same = bool(bits_equal(x, y).all())
-        if len(j) and float(np.max(cycles[j, 1])) - b0 >= 0.95 * longest:
-            stopped += not same         # the machine stopped the host's thread within its edit cycle for longer than a block may wait
-            continue
+        if len(j) and (float(np.max(cycles[j, 1] - cycles[j, 0])) >= 0.95 * longest or b1 - b0 - used[p0] >= 0.5 * longest):
+            stopped += not same         # the machine stopped the host's thread within its edit cycle for longer than a block may wait (the
+            continue                    # later blocks of such a cycle do not wait at all: EditGate::kWaitUsPerEdit), or the block's own
         met += len(j) > 0
         holes += len(j) > 0 and not same
         other += len(j) == 0 and not same
     check("H44 every block that began within an edit cycle waits for its end and plays; the others are untouched",
           met >= 5 and holes == 0 and other == 0, f"{len(cycles)} edit cycles in 6 s (median {np.median(cycles[:, 1] - cycles[:, 0]):.3f} ms); "
-          f"{met} of {len(blocks)} blocks began within one, {holes} of them with a hole, {other} others changed; {stopped} blocks lost to cycles "
-          f"that ran on for {0.95 * longest:.2f} ms or more")
+          f"{met} of {len(blocks)} blocks began within one, {holes} of them with a hole, {other} others changed; {stopped} blocks lost to a "
+          f"thread that the machine stopped ({0.95 * longest:.2f} ms or more)")
 
 
 def check_host_moves(build: Path, work: Path):

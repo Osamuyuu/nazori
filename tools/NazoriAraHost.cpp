@@ -87,8 +87,8 @@
 //     do notified LABEL                           what the plug-in told the host so far (this document)
 //     do place ID SONGSTART MODSTART DUR [PLAYDUR]   the event trimmed / moved in one edit cycle
 //     do shift DELTA ID...                        events moved by DELTA seconds, all in one edit cycle
-//     do cycle [N] [GAP_MS]                       N empty edit cycles (an edit of something else in the song); prints
-//                                                 "CYCLE n= max_ms= mean_ms="
+//     do cycle [N] [GAP_MS] [meet]                N empty edit cycles (an edit of something else in the song); prints
+//                                                 "CYCLE n= max_ms= mean_ms="; meet: each begins when the player's next block does
 //     do access ID 0|1                            the source's sample access taken away / given back
 //     do remove ID [destroy] [late] [history]     the event deleted: its modification stays for the undo history (or goes
 //                                                 too: destroy), its instance goes before the graph edit (or after: late);
@@ -637,6 +637,7 @@ struct Document
         std::thread th;
         std::atomic<bool> stop { false };
         std::atomic<int64> pos { 0 };
+        std::atomic<double> due { 0.0 };                    // when the next block is due (ms)
         int64 from = 0, to = 0;
         double rate = 48000.0, speed = 1.0, maxMs = 0.0, sumMs = 0.0;
         int block = 512;
@@ -1829,11 +1830,21 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
         }
         else if (k == "cycle")
         {
-            // cycle [N] [GAP_MS]: N edit cycles with nothing in them (an edit of something else in the song)
+            // cycle [N] [GAP_MS] [meet]: N edit cycles with nothing in them (an edit of something else in the song). A cycle takes
+            // 0.01 ms and a block comes every ms or so: they meet by chance only, and never where both follow the same tick of the
+            // machine. With 'meet' each cycle begins about when a block does (0.05 ms before it is due: play-start).
             const int n = a.size() > 1 ? a[1].getIntValue() : 1;
+            const bool meet = a.size() > 3 && a[3] == "meet";
             double mx = 0.0, sum = 0.0;
             for (int i = 0; i < n; ++i)
             {
+                if (meet && doc.player != nullptr)
+                    for (const double from = Time::getMillisecondCounterHiRes(), early = 0.05 + 0.002 * (i % 11 - 5);;)
+                    {
+                        const double now = Time::getMillisecondCounterHiRes(), left = doc.player->due.load() - early - now;
+                        if ((left <= 0.0 && left > -0.01) || now > from + 5.0)
+                            break;
+                    }
                 const double t0 = Time::getMillisecondCounterHiRes();
                 { const ARAEditGuard guard (doc.dc->getDocumentController()); }
                 const double t = Time::getMillisecondCounterHiRes() - t0;
@@ -2145,6 +2156,7 @@ bool runScript (AudioPluginFormatManager& pfm, const PluginDescription& desc, Sp
                 for (int64 pos = pl->from; pos < pl->to && ! pl->stop.load(); pos += pl->block)
                 {
                     const double due = t0 + 1000.0 * (double) (pos - pl->from) / pl->rate / pl->speed;
+                    pl->due.store (due);
                     double now = Time::getMillisecondCounterHiRes();
                     while (now < due - 0.05)
                     {
