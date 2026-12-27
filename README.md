@@ -207,7 +207,8 @@ What sounds different:
   key, note edits, undo, stored and opened again), the songs stored by 1.1.1 opened by both, and 276 renders of 23 sung pairs at
   their recorded levels.
 
-Sessions saved with 1.1.1 and before open as they are.
+Sessions saved with earlier versions open as they are: compared on songs stored by 1.1.1, and the reader of the stored data is
+unchanged.
 
 ## Install
 
