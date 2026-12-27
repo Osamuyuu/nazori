@@ -3091,6 +3091,21 @@ def check_host_long_recording(build: Path, work: Path):
           f"long '{st.get('s4', {}).get('long')}', {differing(c, exp)}")
 
 
+def blocks_in_time(cpu, piece, limit: float, shared: bool) -> bool:
+    """Whether the CPU times of an audio thread's blocks say that the plug-in needs less than 'limit' ms for each. A shared machine (CI) stops
+    the whole system for 10 to 30 ms now and then, dozens of times in a bad minute, and the block that is hit is charged with it. 'piece': the
+    times of a fixed piece of arithmetic on a thread of its own, once per block, which is hit as often. There the middle block has to be in time,
+    and from the ninth longest on each may be longer than it by what the arithmetic of the same rank is longer than its own middle, plus the
+    limit (something that the plug-in does once for each of 16 events would show 16 times). Elsewhere: every block."""
+    top, beside = np.sort(cpu)[::-1], np.sort(piece)[::-1]
+    if top[0] < limit:
+        return True
+    n = min(len(top), len(beside))
+    if not shared or n < 100:
+        return False
+    return bool(np.median(cpu) < limit and np.all(top[8:n] - np.median(cpu) <= beside[8:n] - np.median(piece) + limit))
+
+
 def check_host_first_sound(build: Path, work: Path):
     print("H40 NazoriAraHost: 44.1 kHz recordings in a 48 kHz song: the original plays while the engine still works", flush=True)
     d = work / "h40"
@@ -3141,10 +3156,21 @@ def check_host_first_sound(build: Path, work: Path):
     tracks += [(f"D{k}", V + k, "-", [Region(f"M{k}", d / "lb.wav", 0.01 * k, 0.0, sec)]) for k in range(V)]
     out = fresh(d / "out_load")
     script_spec(d / "load.txt", out, tracks, ["first-sound open 20000", "play-start load 2 8 512 1", "play-wait"], rate=R, extra=["random-blocks 0"])
-    # A shared machine (CI) stops the whole system for 10 to 30 ms now and then, and the block that is hit is charged with it. A fixed
-    # piece of arithmetic on a thread of its own, once per block, shows it. There: all but 8 of the 563 blocks (something that the plug-in
-    # does once per event would show 16 times) stay under half their time, the one in the middle under a quarter; elsewhere: every block.
     limit, shared, best = 0.25 * 1000 * 512 / R, bool(os.environ.get("CI")), None
+    # the rule itself first: two minutes measured on a very busy shared machine, and faults that a plug-in could have
+    times = lambda middle, *longest: np.array([*longest, *[middle] * (563 - len(longest))], float)
+    calm = times(2.4)
+    cases = {"every block in time": (times(1.6), calm, False, True),
+             "one block too long on a machine of one's own": (times(1.6, 2.8), calm, False, False),
+             "a shared machine stops both threads (1)": (times(1.59, 20.0, 18.8, 11.7, 11.2, 9.1, 8.5, 8.2, 8.0, 8.0, 7.7),
+                                                         times(2.38, 23.1, 13.6, 12.8, 12.1, 11.2, 11.1, 11.0, 10.8, 10.3, 9.6), True, True),
+             "a shared machine stops both threads (2)": (times(1.47, 39.2, 29.9, 19.1, 17.7, 15.4, 13.8, 13.7, 13.5, 12.9, 12.5),
+                                                         times(2.38, 21.4, 17.2, 16.4, 16.1, 16.0, 14.7, 14.4, 14.1, 13.4, 12.8), True, True),
+             "8 ms once for each of 16 events, the arithmetic undisturbed": (times(1.6, *[8.0] * 16), calm, True, False),
+             "4.5 ms once for each of 16 events, the arithmetic undisturbed": (times(1.6, *[4.5] * 16), calm, True, False),
+             "every block a little too long": (times(2.8), calm, True, False)}
+    wrong = [name for name, (cpu, piece, on_shared, good) in cases.items() if blocks_in_time(cpu, piece, limit, on_shared) != good]
+    check("H40 the rule for the blocks' times: stops of a shared machine pass, what a plug-in does too long itself does not", not wrong, "; ".join(wrong))
     for attempt in range(3):
         code, text, r = run_host(build, d / "load.txt", env=dict(HOOKS, NAZORI_STUB_GAIN="0.5", NAZORI_STUB_DELAY_MS="400", NAZORI_HOST_BESIDE="1"))
         (d / "load_log.txt").write_text(text, encoding="utf-8")
@@ -3153,9 +3179,8 @@ def check_host_first_sound(build: Path, work: Path):
         cpu, piece = (np.array([float(l.split(",")[2]) for l in lines if l.startswith(k)]) for k in ("U,", "N,"))
         if code != 0 or len(cpu) <= 500 or not cpu.max() > 0.0:
             continue
-        top = np.sort(cpu)[::-1]
-        ok = bool(top[0] < limit or (shared and np.median(cpu) < limit and top[8] < 2 * limit))
-        said = (f"at most {top[0]:.2f} ms of CPU time for a block of {4 * limit:.1f} ms (median {np.median(cpu):.2f}); the longest: "
+        ok = blocks_in_time(cpu, piece, limit, shared)
+        said = (f"at most {cpu.max():.2f} ms of CPU time for a block of {4 * limit:.1f} ms (median {np.median(cpu):.2f}); the longest: "
                 + ", ".join(f"{cpu[i]:.1f} (block {i})" for i in np.argsort(-cpu)[:10])
                 + f"; arithmetic of {np.median(piece) if len(piece) else -1:.2f} ms beside it: " + ", ".join(f"{v:.1f}" for v in np.sort(piece)[::-1][:10]) + f"; play {attempt + 1}")
         best = (ok, said) if best is None or ok else best
