@@ -603,8 +603,13 @@ Status suggestKey (const Analysis& reference, const std::vector<OctaveSpan>& ref
         NoteList refNotes;
         if (const Status s = engine::segment (*d, referenceOctaveSpans, {}, refNotes, nullptr); s != Status::ok)
             return s;
-        if (refNotes.notes.size() != ghosts.size())
-            return Status::invalidArgument;
+        if (refNotes.notes.size() != ghosts.size())          // a harmony's (engine::harmonyGhosts): no longer note for note
+        {
+            KeySuggestion k;
+            if (edit::ghostKey (ghosts, nullptr, k))
+                out = k;
+            return Status::ok;
+        }
         const std::vector<double> stability = edit::noteStability (engine::segInputOf (*d),
                                                                    engine::plannerSpans (referenceOctaveSpans),
                                                                    refNotes.notes);

@@ -101,6 +101,8 @@
 //   --edits FILE        Job::edits: TakeEdits JSON in take time (edit::fromJson, "nazori-take-edits")
 //   --refs FILE         Job::refs: an NZRR blob (RenderRefs::serialise); --refs-out FILE writes JobResult::refs
 //   --keep-layers       Job::keepLayers     --no-reference   Job::noReference (ref.wav is then not read: any path)
+//   --harmony M         Job::harmony: off (default) / auto / on; the lines KEYS, HARMONY and HNOTE say what was found
+//   --prior X           HarmonyJob::prior   --keys "t:scale[m],..."   HarmonyJob::keys (scale 0..11, m = minor; default: found)
 //   (RESULT gains refs_valid, refs_frozen, refs_hash, edits_hash; an EDIT line reports notes, ghosts, bound, orphans,
 //   clamped, layers, gain, ms_notes)
 // Prints one line "RESULT key=value ..." (correct, cache, cancel, invalid) and exits 0 when everything was ok;
@@ -292,6 +294,36 @@ namespace
             else if (s == "--refs-out" && hasValue)     a.refsOutPath = str();
             else if (s == "--keep-layers")              a.job.keepLayers = true;
             else if (s == "--no-reference")             a.job.noReference = true;
+            else if (s == "--harmony" && hasValue)
+            {
+                const std::string v = str();
+                a.job.harmony.mode = v == "on" ? harmony::Mode::on : v == "auto" ? harmony::Mode::automatic : harmony::Mode::off;
+            }
+            else if (s == "--prior" && hasValue)        a.job.harmony.prior = num();
+            else if (s == "--keys" && hasValue)
+            {
+                auto m = std::make_shared<harmony::KeyMap>();
+                std::string list = str();
+                for (size_t at = 0; at < list.size();)
+                {
+                    const size_t end = std::min (list.size(), list.find (',', at));
+                    const std::string one = list.substr (at, end - at);
+                    harmony::KeySpan k;
+                    double t = 0.0;
+                    if (std::sscanf (one.c_str(), "%lf:%d", &t, &k.scale) == 2)
+                    {
+                        k.minor = one.back() == 'm';
+                        k.margin = 1.0e9;
+                        k.t0 = m->spans.empty() ? -std::numeric_limits<double>::infinity() : t;
+                        k.t1 = std::numeric_limits<double>::infinity();
+                        if (! m->spans.empty())
+                            m->spans.back().t1 = t;
+                        m->spans.push_back (k);
+                    }
+                    at = end + 1;
+                }
+                a.job.harmony.keys = m;
+            }
             else if (s == "--no-frozen-refs")           a.noFrozenRefs = true;
             else if (s == "--region-out" && hasValue)   a.regionOut = str();
             else if (s == "--published-out" && hasValue) a.publishedOut = str();
@@ -766,6 +798,20 @@ namespace
                      result.targetAnalysis.data != nullptr && result.targetAnalysis.data->wide != nullptr ? 1 : 0,
                      job.referenceExtent.spans.size(),
                      hex16 (engine::archiveChecksum (targetBytes.data(), targetBytes.size())).c_str());
+        if (const auto* h = result.plan.harmony.get())
+        {
+            std::printf ("KEYS tuning=%.2f", h->keys.tuningCents);
+            for (const auto& k : h->keys.spans)
+                std::printf (" %.3f:%d%s:%d:%.1f", std::max (-1.0e6, k.t0), k.scale, k.minor ? "m" : "", k.other, k.margin);
+            std::printf ("\nHARMONY harmony_s=%.3f double_s=%.3f main_steps=%d main_share=%.3f on_top=%.1f pitch_only=%d notes=%zu\n",
+                         h->harmonySeconds, h->doubleSeconds, h->mainSteps, h->mainShare, h->onTopCents, result.plan.pitchOnly ? 1 : 0,
+                         h->notes.size());
+            for (const auto& x : h->notes)
+                std::printf ("HNOTE %.4f %.4f %.2f %d %d %d %d %d %d %.2f %.2f %.2f\n", x.t0, x.t1, x.sung, x.harmony ? 1 : 0,
+                             x.semitone == harmony::kNoSemitone ? -999 : x.semitone,
+                             x.reference == harmony::kNoSemitone ? -999 : x.reference, x.steps, x.line ? 1 : 0, x.passing ? 1 : 0,
+                             x.wanted, x.margin, x.listed);
+        }
         // the note editor's results
         std::printf ("EDIT notes=%zu ghosts=%zu bound=%d orphans=%zu clamped=%zu layers=%d gain=%d no_reference=%d "
                      "keep_layers=%d ms_notes=%.2f\n",

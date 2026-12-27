@@ -82,6 +82,34 @@ Status ghosts (const AnalysisData& reference, const std::vector<OctaveSpan>& ref
     target sings that stretch in (Plan::octaveShifts). */
 void moveGhosts (const Plan& plan, const Alignment& alignment, std::vector<GhostNote>& ghosts);
 
+//==============================================================================
+// EngineHarmony.cpp (docs/harmony.md): callers run them in guarded ()
+
+/** What the harmony of a take is found from, made before its plan: both takes' notes without edits, and the keys. */
+struct HarmonySource
+{
+    harmony::Mode mode = harmony::Mode::off;
+    double prior = 0.0;
+    harmony::KeyMap keys;                       // in the target's take time
+    NoteList target, reference;
+    std::vector<planner::OctaveSpan> targetSpans, referenceSpans;
+};
+Status prepareHarmony (const HarmonyJob& job, const AnalysisData* reference, const std::vector<OctaveSpan>& referenceSpans,
+                       const AnalysisData& target, const std::vector<OctaveSpan>& targetSpans, double offsetSeconds,
+                       HarmonySource& out, std::string* error);
+/** The planner's question (PlanOptions::harmony) answered; reference and moves may be null. */
+void followHarmony (const HarmonySource& source, const AnalysisData* reference, const AnalysisData& target,
+                    const ReferenceMoves* moves, double step, const planner::HarmonyQuery& query, planner::HarmonyFollow& out,
+                    harmony::Harmony& found);
+/** The notes of a take without edits as the key search reads them, dt added to their times. */
+Status keyNotesOf (const AnalysisData& d, const std::vector<OctaveSpan>& spans, std::vector<harmony::KeyNote>& out, double dt,
+                   NoteList* notes, std::string* error);
+/** What the target follows at t (take time) when the reference has this pitch there: NaN = nothing, harmony::kAsEver = the
+    reference as a double does. */
+double harmonyAt (const harmony::Harmony& h, double t, double reference) noexcept;
+/** The ghosts of a plan with a harmony: where the target sings one, the pitch its own notes are corrected to. */
+void harmonyGhosts (const Plan& plan, std::vector<GhostNote>& ghosts);
+
 /** The composition of the edits onto a plan with layers (edit::applyEdits): outTime, shiftCents, gainLin (the notes' gains
     times the layers' level match) and the four edge fields of 'plan' replaced; report (null = not wanted) set. Empty edits: nothing changes (the report is reset).
     automaticView: the plan's outTime / shiftCents are the automatic plan (as the planner made them), so u^A / shift^A

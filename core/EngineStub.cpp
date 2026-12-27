@@ -628,6 +628,12 @@ Status suggestKey (const Analysis&, const std::vector<OctaveSpan>&, const std::v
     return Status::notSupported;
 }
 
+Status keyNotes (const Analysis&, const std::vector<OctaveSpan>&, std::vector<harmony::KeyNote>& out) noexcept
+{
+    out.clear();
+    return Status::notSupported;
+}
+
 } // namespace stub
 
 const EngineImpl& stubEngine() noexcept
@@ -635,7 +641,7 @@ const EngineImpl& stubEngine() noexcept
     static const EngineImpl e { "stub", true, false, &stub::analyse, &stub::align, &stub::plan, &stub::render,
                                 &stub::makeCurves, &stub::correct, &stub::engineVersion, &stub::segmentNotes,
                                 &stub::describeNotes, &stub::noteFreeRoom, &stub::renderRegion, &stub::correctPitch,
-                                &stub::attackRange, &stub::addTimeHandle, &stub::suggestKey };
+                                &stub::attackRange, &stub::addTimeHandle, &stub::suggestKey, &stub::keyNotes };
     return e;
 }
 

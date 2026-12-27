@@ -641,14 +641,36 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     dbg.tail = tail;
 
     // ------------------------------------------------------------------ pitch (both layers at unit strength)
+    // a harmony voice: which points follow a pitch of their own (HarmonyFollow)
+    HarmonyFollow harmony;
+    if (options.harmony)
+    {
+        std::vector<double> with (N);
+        Mask matched (N, 0);
+        if (! gated)
+            for (const auto& p : phr)
+                if (p.conf >= 0.5)
+                    std::fill (matched.begin() + p.g0, matched.begin() + p.g1, (uint8_t) 1);
+        for (size_t k = 0; k < N; ++k)
+            with[k] = matched[k] ? tau[k] : outTime[k] + offset - (refMove != nullptr ? refMove[k] : 0.0);
+        options.harmony ({ with, matched, gated }, harmony);
+        if (cancelled())
+            return fail ("cancelled");
+        if (harmony.governs.size() != N || harmony.follow.size() != N)
+            harmony = {};
+    }
+    const bool haveHarmony = ! harmony.governs.empty();
+    const auto governed = [&] (size_t k) { return haveHarmony && harmony.governs[k] != 0; };
     std::vector<double> c (N), r0 (N), wp (N);
-    Mask both (N), trusted (N);
+    Mask both (N), trusted (N), alone (haveHarmony ? N : 0, 0);
     for (size_t k = 0; k < N; ++k)
     {
         c[k] = centsAt (tgt.f0, t[k]);
         r0[k] = centsAt (ref.f0, tau[k]);
         wp[k] = confWeight (al.pitchConfidence != nullptr ? al.pitchConfidence[k] : conf[k], cfg.confLo, cfg.confHi);
         both[k] = (std::isfinite (c[k]) && std::isfinite (r0[k]) && wp[k] > 0.0) ? 1 : 0;
+        if (haveHarmony && (gated || governed (k)))      // compared with the reference below, or not at all
+            both[k] = 0;
     }
     for (int side = 0; side < 2; ++side)                 // an isolated fragment is no note: not where a take has only one
     {
@@ -662,6 +684,9 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         for (size_t k = 0; k < N; ++k)
             if (both[k] && ! std::isfinite (centsAt (notes, at[k])))
                 both[k] = 0;
+        if (haveHarmony && side == 0)
+            for (size_t k = 0; k < N; ++k)
+                alone[k] = std::isfinite (c[k]) && ! std::isfinite (centsAt (notes, at[k])) ? 1 : 0;
     }
     int64_t nTrusted = 0, nBoth = 0;
     for (size_t k = 0; k < N; ++k)
@@ -710,7 +735,7 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     // octave nearest to the take); otherwise the takes are compared without it and it comes on top of the correction
     const double tr = P.transposeSemitones * 100.0;      // float (transpose) * 100.0
     double onTop = tr;
-    if (nIv > 0)
+    if (nIv > 0 && ! haveHarmony)                        // (a harmony is no other key)
     {
         const double kKey = P.octaveAuto ? 1200.0 * std::floor ((iv - tr) / 1200.0 + 0.5) : 0.0;
         const double own = std::fabs (iv - kOct);        // distance to the reference's own key
@@ -781,6 +806,18 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         dbg.octaveSameS = (double) nSame * step;
         dbg.octaveAboveS = (double) nAbove * step;
     }
+    if (haveHarmony)                                     // what a harmony voice follows takes the reference's place
+        for (size_t k = 0; k < N; ++k)
+        {
+            if (! governed (k))
+                continue;
+            r0[k] = harmony.follow[k] - Km;
+            if (foldable)
+                rc[k] = r0[k];
+            wp[k] = 1.0;
+            both[k] = std::isfinite (c[k]) && std::isfinite (r0[k]) && ! alone[k] ? 1 : 0;
+        }
+    const bool pitchOnly = gated && std::any_of (both.begin(), both.end(), [] (uint8_t v) { return v != 0; }) && haveHarmony;
     if (foldable)
     {
         std::vector<double> changeT (N), changeR (N);
@@ -839,6 +876,11 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         rEdit.resize (N);
         for (size_t k = 0; k < N; ++k)
         {
+            if (governed (k))                            // (in what it follows already)
+            {
+                rEdit[k] = r[k];
+                continue;
+            }
             rEdit[k] = r[k] + refShift[k];
             if (! rRef.empty())
                 rRef[k] = rRef[k] + refShift[k];
@@ -938,7 +980,7 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
     std::vector<double> slow (N, 0.0), fast (N, 0.0);
     Mask other (N, 0), on (N, 0);
     int64_t nHold = 0;
-    if (! gated)
+    if (! gated || pitchOnly)
     {
         std::vector<double> x (N), dsEdit;
         if (refShift != nullptr)                         // ds: of what the reference sang; dsEdit: of what it sings now
@@ -968,7 +1010,7 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         slow = holdVoiced (x, ok, hold, cfg.holdGapS, step, on);
         slow = fillGaps (slow, on, cfg.holdGapS, cfg.rampS, step);
         for (size_t k = 0; k < N; ++k)
-            x[k] = ok[k] ? wp[k] * (e[k] - ds[k]) : 0.0;
+            x[k] = ok[k] && ! (haveHarmony && harmony.governs[k] == 2) ? wp[k] * (e[k] - ds[k]) : 0.0;
         fast = fillGaps (x, ok, cfg.holdGapS, cfg.rampS, step);
         const int64_t nOnset = iround (cfg.onsetHoldS / step);
         nHold = onsetHold (slow, voicedT, nOnset);
@@ -990,6 +1032,9 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         nValidRest += validRest[k];
         nValid += valid[k];
     }
+    if (pitchOnly)
+        dbg.state = PlanState::ok;
+    dbg.pitchOnly = pitchOnly;
     dbg.K = K;
     dbg.kOctave = kOct;
     dbg.kSource = kSrc;
@@ -1046,8 +1091,8 @@ bool buildPlan (const TakeInput& ref, const TakeInput& tgt, const AlignmentInput
         L.featHop = fhop;
         L.params = P;
         L.config = cfg;
-        L.gated = gated;
-        L.state = state;
+        L.gated = gated && ! pitchOnly;
+        L.state = pitchOnly ? PlanState::ok : state;
         L.noReference = false;
         L.K = K;
     }

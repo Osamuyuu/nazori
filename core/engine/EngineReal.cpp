@@ -605,12 +605,14 @@ namespace
                      const std::vector<OctaveSpan>* refOctave = nullptr, const std::vector<OctaveSpan>* tgtOctave = nullptr,
                      double from = 0.0, double to = 1.0, bool keepLayers = false,
                      const std::shared_ptr<const ReferenceMoves>& moves = nullptr, const TakeLevels& levels = {},
-                     std::vector<double>* follow = nullptr) noexcept
+                     std::vector<double>* follow = nullptr, const engine::HarmonySource* harmony = nullptr,
+                     bool noReference = false) noexcept
     {
         out = Plan();
         const auto* R = completeData (reference);
         const auto* T = completeData (target);
-        if (R == nullptr || T == nullptr || ! alignmentFits (alignment, *T))
+        noReference = noReference && harmony != nullptr;    // (without a harmony there is nothing to plan: referenceFreePlanOf)
+        if ((R == nullptr && ! noReference) || T == nullptr || ! alignmentFits (alignment, *T))
             return Status::invalidArgument;
         return guarded ([&]
         {
@@ -656,10 +658,25 @@ namespace
             opt.refExtent.reserve (extent.spans.size());
             for (const auto& s : extent.spans)
                 opt.refExtent.push_back ({ s.t0, s.t1 });
-            const planner::TakeInput rt = takeInputOf (*R), tt = takeInputOf (*T);
+            planner::TakeInput rt;
+            if (R != nullptr)
+                rt = takeInputOf (*R);
+            else                                            // a reference that is nowhere
+            {
+                rt.f0.hopS = T->f0.hopS;
+                opt.refExtent = { { kNaN, kNaN } };
+            }
+            const planner::TakeInput tt = takeInputOf (*T);
+            auto found = std::make_shared<harmony::Harmony>();
+            if (harmony != nullptr)
+                opt.harmony = [&] (const planner::HarmonyQuery& q, planner::HarmonyFollow& f)
+                {
+                    engine::followHarmony (*harmony, R, *T, moves.get(), alignment.step, q, f, *found);
+                };
             planner::AlignmentInput ai = alignmentInputOf (alignment);
             bool silentHere = false;
-            const std::vector<double> confidence = followedConfidence (alignment, *R, *T, extent, silentHere, levels);
+            const std::vector<double> confidence = R != nullptr ? followedConfidence (alignment, *R, *T, extent, silentHere, levels)
+                                                                : alignment.confidence;
             ai.confidence = confidence.data();
             // the pitch of a phrase that follows only partly follows or stays: half of it would end between two notes
             std::vector<double> pitchConfidence;
@@ -712,6 +729,12 @@ namespace
             if (moves != nullptr && ! moves->empty())
                 pl.referenceMoves = moves;
             pl.state = takeStateOf (d.state);
+            pl.pitchOnly = d.pitchOnly;
+            if (harmony != nullptr)
+            {
+                found->onTopCents = d.transposeOnTopCents;
+                pl.harmony = std::move (found);
+            }
             if (silentHere && pl.state == TakeState::referenceMismatch)
                 pl.state = TakeState::referenceSilent;
             pl.matchedShare = d.agreement;
@@ -1037,7 +1060,12 @@ namespace
                 const double tau = alignment.tauAt (t);
                 const double tc = centsAt (T->f0, t) + foldAt (plan.targetFolds, t);
                 const double K = (havePlan ? plan.referenceOffsetAt (t) : alignment.octaveOffsetCents) + foldAt (plan.referenceFolds, t);
-                const double rc = noRef ? kNaN : centsAt (R->f0, tau) + K + (moves != nullptr ? moves->centsAt (tau) : 0.0);
+                double rc = noRef ? kNaN : centsAt (R->f0, tau) + K + (moves != nullptr ? moves->centsAt (tau) : 0.0);
+                if (havePlan && plan.harmony != nullptr && plan.harmony->any())      // a harmony voice: what it follows itself
+                    if (const double own = engine::harmonyAt (*plan.harmony, t, noRef ? kNaN : centsAt (R->f0, tau)
+                                                                                    + (moves != nullptr ? moves->centsAt (tau) : 0.0));
+                        own != harmony::kAsEver)
+                        rc = own;
                 const double shift = havePlan ? gridInterp (plan.shiftCents, plan.step, t) : 0.0;
                 const double applied = havePlan ? gridInterp (plan.outTime, plan.step, t, true) : 0.0;
                 c.target[k] = (float) tc;
@@ -1390,22 +1418,37 @@ namespace
                 if (const Status s = levelsOf (job.target, r.targetAnalysis, levels.target); s != Status::ok)
                     return s;
             }
-            if (noRef)
+            // the target as a harmony voice: both takes' notes and the keys, before the plan asks (docs/harmony.md)
+            const bool wantHarmony = job.harmony.mode != harmony::Mode::off;
+            engine::HarmonySource harmony;
+            if (wantHarmony)
             {
+                std::string why;
+                if (const Status s = engine::prepareHarmony (job.harmony, noRef ? nullptr : r.referenceAnalysis.data.get(),
+                                                             r.referenceOctaveSpans, *r.targetAnalysis.data, r.targetOctaveSpans,
+                                                             job.offsetSeconds, harmony, &why);
+                    s != Status::ok)
+                    return s;
+            }
+            if (! noRef || wantHarmony)
+                if (const Status s = planImpl (r.referenceAnalysis, r.targetAnalysis, r.alignment, job.params, r.plan,
+                                               progress, job.referenceExtent, job.holdHead, job.holdTail,
+                                               &r.referenceOctaveSpans, &r.targetOctaveSpans, 0.6, 0.95, keepLayers,
+                                               job.referenceMoves, levels, &follow, wantHarmony ? &harmony : nullptr, noRef);
+                    s != Status::ok)
+                    return s;
+            if (noRef && ! r.plan.pitchOnly)
+            {
+                const auto found = r.plan.harmony;
                 if (const Status s = referenceFreePlanOf (*r.targetAnalysis.data, r.targetOctaveSpans, job.params, r.plan);
                     s != Status::ok)
                     return s;
+                r.plan.harmony = found;
                 if (step (progress, Stage::plan, 0.95))
                     return Status::cancelled;
             }
-            else if (const Status s = planImpl (r.referenceAnalysis, r.targetAnalysis, r.alignment, job.params, r.plan,
-                                                progress, job.referenceExtent, job.holdHead, job.holdTail,
-                                                &r.referenceOctaveSpans, &r.targetOctaveSpans, 0.6, 0.95, keepLayers,
-                                                job.referenceMoves, levels, &follow);
-                     s != Status::ok)
-                return s;
             // the automatic level match, part of the automatic plan (Params::levelAmount)
-            if (! noRef && r.plan.state == TakeState::ok && job.params.clamped().levelAmount > 0.0)
+            if (! noRef && r.plan.state == TakeState::ok && ! r.plan.pitchOnly && job.params.clamped().levelAmount > 0.0)
             {
                 const AnalysisData& rd = *r.referenceAnalysis.data;
                 const AnalysisData& td = *r.targetAnalysis.data;
@@ -1454,6 +1497,7 @@ namespace
                         return s;
                 if (! noRef)
                     engine::moveGhosts (r.plan, r.alignment, r.referenceNotes);
+                engine::harmonyGhosts (r.plan, r.referenceNotes);
                 if (job.workspace != nullptr)
                     engine::prepareWorkspace (r.plan, r.notes, *job.workspace);
                 r.ms.notes = msLap();
@@ -1634,7 +1678,7 @@ const EngineImpl& realEngine() noexcept
     // rendersCorrections: plan () / render () are plan.py / render.py (core/plan, core/render)
     static const EngineImpl e { "real", false, true, &analyse, &align, &plan, &render, &makeCurves, &correct,
                                 &engineVersion, &segmentNotes, &describeNotes, &noteFreeRoom, &renderRegion,
-                                &correctPitch, &attackRange, &addTimeHandle, &suggestKey };
+                                &correctPitch, &attackRange, &addTimeHandle, &suggestKey, &keyNotes };
     return e;
 }
 

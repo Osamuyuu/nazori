@@ -30,6 +30,8 @@
 // and the scales / keys (edit::scaleSnap, snapCentre, scaleMask, KeySuggestion): plain functions on plain data, no JUCE
 #include "edit/Compose.h"
 #include "edit/Scales.h"
+// the keys of a song and the harmony of a take (docs/harmony.md): plain functions on plain data, no JUCE
+#include "harmony/Harmony.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -511,6 +513,11 @@ struct Plan
     double octaveAboveShare = std::numeric_limits<double>::quiet_NaN();
     /** The reference's own edits this plan follows (Job::referenceMoves; null = none): the curves and the ghosts show them. */
     std::shared_ptr<const ReferenceMoves> referenceMoves;
+    /** What the harmony search found (Job::harmony; null: it was off): the curves and the ghosts show it. */
+    std::shared_ptr<const harmony::Harmony> harmony;
+    /** The reference does not match or reach the take (or there is none), and its harmony notes were corrected all the same: state is
+        ok, the timing the recording's. */
+    bool pitchOnly = false;
     /** The automatic level match: the take's median gain in dB (0 = none). The curve itself is in gainLin and the layers. */
     double levelDb = 0.0;
 
@@ -841,6 +848,16 @@ struct RegionPatch
     int64_t length() const noexcept { return audio.empty() ? 0 : (int64_t) audio.front().size(); }
 };
 
+/** The target as a harmony voice (docs/harmony.md). */
+struct HarmonyJob
+{
+    harmony::Mode mode = harmony::Mode::off;
+    /** The song's keys in the target's take time (KeyMap::from); null: found from these two takes alone. */
+    std::shared_ptr<const harmony::KeyMap> keys;
+    /** harmony::Input::prior: what the rest of the track says about lines without a reference under them. */
+    double prior = 0.0;
+};
+
 struct Job
 {
     Take reference;
@@ -859,6 +876,7 @@ struct Job
     /** The reference's own edits (null = none): 'reference' is the recording, this what the notes of the reference track
         were moved by. The target follows them. */
     std::shared_ptr<const ReferenceMoves> referenceMoves;
+    HarmonyJob harmony;
     /** pipeline.correct's hold_edges: the sound may not leave the take at its start / end. Where the time map would move
         content past such an edge, it starts (ends) exactly there and catches up inside the take
         (Plan::headHeldSeconds). For every edge beyond which no other corrected event goes on with the same recording. */
@@ -1180,6 +1198,9 @@ Status renderRegion (const RegionJob& job, RegionResult& result, Progress* progr
 void splicePatch (float* published, int64_t publishedStart, int64_t publishedLength, const RegionPatch& patch,
                   int channel) noexcept;
 
+/** The notes of a recording as the search for the song's keys reads them (harmony::findKeys), in its take time. */
+Status keyNotes (const Analysis& analysis, const std::vector<OctaveSpan>& octaveSpans, std::vector<harmony::KeyNote>& out) noexcept;
+
 /** Identifies the engine build; part of every cache key in the shell, so a new engine invalidates old renders. */
 const char* engineVersion() noexcept;
 bool engineIsStub() noexcept;
@@ -1216,6 +1237,7 @@ struct EngineImpl
     Status (*addTimeHandle) (const Plan&, const NoteList&, const TakeEdits&, int64_t, double, double, TakeEdits&) noexcept;
     Status (*suggestKey) (const Analysis&, const std::vector<OctaveSpan>&, const std::vector<GhostNote>&,
                           KeySuggestion&) noexcept;
+    Status (*keyNotes) (const Analysis&, const std::vector<OctaveSpan>&, std::vector<harmony::KeyNote>&) noexcept;
 };
 
 const EngineImpl& realEngine() noexcept;     // the free functions above
@@ -1249,6 +1271,7 @@ namespace stub
     Status addTimeHandle (const Plan&, const NoteList&, const TakeEdits&, int64_t, double, double, TakeEdits&) noexcept;
     Status suggestKey (const Analysis&, const std::vector<OctaveSpan>&, const std::vector<GhostNote>&,
                        KeySuggestion&) noexcept;
+    Status keyNotes (const Analysis&, const std::vector<OctaveSpan>&, std::vector<harmony::KeyNote>&) noexcept;
 }
 
 } // namespace nazori

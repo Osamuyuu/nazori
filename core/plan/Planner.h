@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -220,6 +221,26 @@ struct RefEditInput
     const double* shiftCents = nullptr;
 };
 
+/** What is known when the pitch of a harmony voice is asked for (C++ only; PlanOptions::harmony). */
+struct HarmonyQuery
+{
+    /** Per grid point the reference time that sounds together with it: in a phrase the alignment is sure of tau (its own syllable),
+        elsewhere what plays when the point plays. */
+    const std::vector<double>& with;
+    const std::vector<uint8_t>& matched;     // 1 = in a phrase the alignment is sure of
+    bool gated = false;                      // the reference does not reach this take: the timing stays as recorded
+};
+
+/** The answer: where governs is not 0 the pitch to follow is 'follow' (cents; NaN = nothing to follow there) in place of the
+    reference's + K. 1: its bends are followed too (the detail knob); 2: a line, the singer's own detail stays. Both as long as the
+    grid, or both empty: no harmony, and the plan is what it is without the question, bit for bit. */
+struct HarmonyFollow
+{
+    std::vector<double> follow;
+    std::vector<uint8_t> governs;
+};
+using HarmonyAsk = std::function<void (const HarmonyQuery&, HarmonyFollow&)>;
+
 /** A stretch of the target that sings in another octave than the rest of it (C++ only): over the grid points [g0, g1) the
     reference is compared (and drawn) with 'cents' on top of K, a multiple of 1200. */
 struct OctaveStretch
@@ -293,6 +314,9 @@ struct PlanDebug
         the single interval above. */
     int64_t nRefExtentSpans = 0;
     PlanState state = PlanState::ok;     // state
+    /** C++ only: the reference does not match or reach the take, and its harmony notes were corrected all the same: state is ok, the
+        timing the recording's. */
+    bool pitchOnly = false;
     double matchedShare = 0.0;           // matched_share
     /** C++ only, for the display: how sure the match is, the covered sound's mean of smoothstep ((c_p - 0.4) / 0.3): what
         matched_share was while the confidence weighted the correction. */
@@ -417,6 +441,11 @@ struct PlanOptions
 
     /** The reference's own edits (see RefEditInput). */
     RefEditInput refEdit;
+
+    /** For a harmony voice (C++ only, docs/harmony.md): asked once, when the timing is known. The governed points follow the pitch it
+        gives (which has the reference's edits in it): they do not count for K and the octaves, the transposition comes on top of
+        them, and they are corrected also where the reference does not reach the take at all (PlanDebug::pitchOnly). */
+    HarmonyAsk harmony;
 };
 
 /** plan.build_plan (ref, tgt, alignment, params, tgt_offset_in_ref_s=offset, config=cfg, ref_octave, tgt_octave).
