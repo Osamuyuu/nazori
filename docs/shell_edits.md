@@ -445,3 +445,28 @@ pitch pins. So 자동 plays the per-note 디테일 but no gain or formant. No sh
 | H30 (unchanged) | 5-minute take, edit to published region patch: best 26.6 ms, median 28.4 ms, at CPU load 51 % mean / 76 % max (P2 group run); in the final full run best 25.9 ms, median 26.7 ms, at 37 % / 61 % |
 
 The final full `check_shell.py` run on `build_e4s`: 499 checks, 0 failed (the 425 of phase E2, H33-H36 65, H37 9).
+
+## 10. The note editor's window (1.2.0)
+
+`Source/NoteEditorView.*`. `NazoriUiShot out_prefix changes`, `input` and `letters` check what is written here.
+
+- **Letters**, in em px at a UI scale of 100 % (`shell.md`, "The window"). Simple: tools 18 bold, the chosen note with its cents and the value beside
+  a drag 20 bold, messages 15. Full: tools, names, values and messages 14. Both: the numbers at the scales and the small remarks 13. In Simple 음정 맞춤 and
+  스케일 have names of 18 and values of 20 where the note view is high enough for their tall form; the low form (three rows, over the toolbar) has 14 in both views.
+- **A short row** of tools: first every button gives up to 8 px of its width away, then the five kinds of snap close up, then they become a menu, then 음정 맞춤,
+  트랙 보기 and 스케일 go into 더 보기. The zoom buttons are left out where there is no room (Ctrl + wheel and H do the same). The inspector is there from a window
+  of 900 x 440 on. Simple has the chosen note's name and cents on its row from the smallest window on, Full only where there is no inspector (a window lower than 440 px) and
+  the row has room (from 1140 px of width on).
+- **Marks**: the ruler's ticks, the zero line of 박자, events' edges, a drag's limits, protected areas, time handles, formants, legato joints and the breath before a
+  note stand out 3 : 1 or more in both themes. A track's colour that is too close to the panel's is mixed towards the text's (`withContrast`): notes of a
+  white track in Sakura and of a black one in Dark are seen. The ruler's times have as many decimals as their step needs.
+- **Notes that change under the user's hands** (an undo, another window, an analysis that is done, in the track view any event's): every index the window holds
+  goes to its note's place in the new list, found by event and recorded onset (`followNotes`, `notesNow`). A drag goes on when all of its notes are there and
+  ends without an edit when one is gone; undo and redo end it first. What is typed or chosen in a menu is for the notes or the event it was opened on; when those
+  are gone nothing changes, and the hint bar says so.
+- **While a button is held on a note** the view stays: the wheel, H and Z rest (past an edge the view scrolls by itself). What the release applies is what was shown.
+- **The mouse**: only the left button changes anything. Shift, Ctrl and Cmd are fine movement: a quarter on the inspector's values, a tenth on the two amounts of
+  음정 맞춤. The wheel moves the view in pitch, sideways or with Shift in time; Ctrl zooms the time, Alt the pitch.
+- **Typed numbers** (`readNumber`) follow the rules of `typedNumber` in `shell.md`; besides, a comma or a blank with exactly three digits behind it separates
+  thousands where the values reach 1000 (cents, ms): "1,200" is 1200 cents, in 볼륨 "1,5" is 1.5 dB. Only the first number counts. Without one nothing changes,
+  and the hint bar says so.
