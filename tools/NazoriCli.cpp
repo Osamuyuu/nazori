@@ -800,17 +800,17 @@ namespace
                      hex16 (engine::archiveChecksum (targetBytes.data(), targetBytes.size())).c_str());
         if (const auto* h = result.plan.harmony.get())
         {
-            std::printf ("KEYS tuning=%.2f", h->keys.tuningCents);
+            std::printf ("KEYS tuning=%.2f evidence=%.1f", h->keys.tuningCents, h->keys.evidence);
             for (const auto& k : h->keys.spans)
                 std::printf (" %.3f:%d%s:%d:%.1f", std::max (-1.0e6, k.t0), k.scale, k.minor ? "m" : "", k.other, k.margin);
             std::printf ("\nHARMONY harmony_s=%.3f double_s=%.3f main_steps=%d main_share=%.3f on_top=%.1f pitch_only=%d notes=%zu\n",
                          h->harmonySeconds, h->doubleSeconds, h->mainSteps, h->mainShare, h->onTopCents, result.plan.pitchOnly ? 1 : 0,
                          h->notes.size());
             for (const auto& x : h->notes)
-                std::printf ("HNOTE %.4f %.4f %.2f %d %d %d %d %d %d %.2f %.2f %.2f\n", x.t0, x.t1, x.sung, x.harmony ? 1 : 0,
+                std::printf ("HNOTE %.4f %.4f %.2f %d %d %d %d %d %d %.2f %.2f %.2f %.2f %.3f\n", x.t0, x.t1, x.sung, x.harmony ? 1 : 0,
                              x.semitone == harmony::kNoSemitone ? -999 : x.semitone,
                              x.reference == harmony::kNoSemitone ? -999 : x.reference, x.steps, x.line ? 1 : 0, x.passing ? 1 : 0,
-                             x.wanted, x.margin, x.listed);
+                             x.wanted, x.margin, x.listed, x.interval, x.seconds);
         }
         // the note editor's results
         std::printf ("EDIT notes=%zu ghosts=%zu bound=%d orphans=%zu clamped=%zu layers=%d gain=%d no_reference=%d "

@@ -38,43 +38,6 @@ namespace
         return 0.0;
     }
 
-    /** The middle of a note's contour: the median, its ends counting less (a scoop, the way to the next note). First every value
-        goes into the octave of the plain median: a pitch track slips by an octave where a voice creaks. NaN without a value.
-        steady (optional): how much of it lies within 'range' of its middle, 0..1. */
-    double middleOf (std::vector<double>& v, std::vector<double>& work, std::vector<std::pair<double, double>>& weighted,
-                     double range = 0.0, double* steady = nullptr)
-    {
-        work.clear();
-        for (const double x : v)
-            if (std::isfinite (x))
-                work.push_back (x);
-        if (work.empty())
-            return kNaN;
-        std::nth_element (work.begin(), work.begin() + (std::ptrdiff_t) (work.size() / 2), work.end());
-        const double m = work[work.size() / 2];
-        weighted.clear();
-        for (size_t i = 0; i < v.size(); ++i)
-        {
-            if (! std::isfinite (v[i]))
-                continue;
-            v[i] -= 1200.0 * std::floor ((v[i] - m) / 1200.0 + 0.5);
-            const double x = ((double) i + 0.5) / (double) v.size();
-            weighted.push_back ({ v[i], 0.1 + 4.0 * x * (1.0 - x) });
-        }
-        const double middle = weightedMedian (weighted);
-        if (steady != nullptr)
-        {
-            double sum = 0.0, near = 0.0;
-            for (const auto& [x, w] : weighted)
-            {
-                sum += w;
-                near += std::fabs (x - middle) <= range ? w : 0.0;
-            }
-            *steady = near / sum;
-        }
-        return middle;
-    }
-
     /** A note of the reference under a note of the take: what it sings there (a long one may move on under an ornament). */
     struct Under
     {
@@ -146,31 +109,51 @@ namespace
         return n;
     }
 
-    /** Which lines are a harmony: two states along the notes, a change costs less at a rest. */
-    std::vector<uint8_t> harmonyLines (const Input& in, const std::vector<Fact>& facts, const Config& cfg)
+    /** What a line is: a double, a harmony, or neither (speech, another song). */
+    enum : uint8_t { kDouble = 0, kHarmony = 1, kNeither = 2, kStates = 3 };
+
+    /** The best way through the notes; a change costs less at a rest. */
+    std::vector<uint8_t> linesOf (const Input& in, const std::vector<Fact>& facts, const std::vector<double>& sung, const Config& cfg)
     {
         const auto& notes = *in.notes;
         const size_t n = notes.size();
-        std::vector<uint8_t> state (n, in.mode == Mode::on ? 1 : 0);
+        std::vector<uint8_t> state (n, in.mode == Mode::on ? kHarmony : kDouble);
         if (in.mode != Mode::automatic || n == 0)
             return state;
-        double s[2] = { 0.0, in.prior };
-        std::vector<uint8_t> from (2 * n, 0);
+        const double evidence = in.keys != nullptr ? in.keys->evidence : 0.0, tuning = in.keys != nullptr ? in.keys->tuningCents : 0.0;
+        const double entry = std::max (cfg.entryLeast, cfg.entry - cfg.perNat * evidence);
+        const double song = std::min (1.0, std::max (0.0, evidence / cfg.songNats));
+        double s[kStates] = { 0.0, in.prior - entry, 0.0 };
+        std::vector<uint8_t> from (kStates * n, 0);
         for (size_t i = 0; i < n; ++i)
         {
             if (i > 0)
             {
                 const double rest = std::min (1.0, std::max (0.0, (notes[i].t0 - notes[i - 1].t1) / cfg.restS));
                 const double price = cfg.changeLegato + (cfg.changeRest - cfg.changeLegato) * rest;
-                const double a = std::max (s[0], s[1] - price), b = std::max (s[1], s[0] - price);
-                from[2 * i] = s[1] - price > s[0] ? 1 : 0;
-                from[2 * i + 1] = s[0] - price > s[1] ? 0 : 1;
-                s[0] = a;
-                s[1] = b;
+                const auto top = (uint8_t) (std::max_element (s, s + kStates) - s);
+                const double best = s[top];
+                for (uint8_t a = 0; a < kStates; ++a)
+                {
+                    const double x = best - (a == kHarmony ? std::max (price, entry) : price);
+                    from[kStates * i + a] = x > s[a] ? top : a;
+                    s[a] = std::max (s[a], x);
+                }
             }
             const Fact& f = facts[i];
+            const double weight = std::min (1.0, f.seconds / 0.25);
+            const KeySpan* key = in.keys != nullptr ? in.keys->at (0.5 * (notes[i].t0 + notes[i].t1)) : nullptr;
+            if (key != nullptr && std::isfinite (sung[i]))               // against the pitch of anything
+            {
+                const double fit = weight * keyFit (*key, tuning, sung[i]);
+                s[kDouble] += fit;
+                s[kHarmony] += fit;
+            }
             if (! std::isfinite (f.interval))
                 continue;
+            const double words = weight * (f.matched * song * cfg.sameWords - (1.0 - f.matched) * cfg.otherWords);
+            s[kDouble] += words;
+            s[kHarmony] += words;
             const double d = f.interval - 1200.0 * std::floor (f.interval / 1200.0 + 0.5);      // within half an octave
             double h = 0.0, sum = 0.0;
             for (int j = -7; j <= 7; ++j)
@@ -181,20 +164,53 @@ namespace
             }
             for (int j = 0; j < 12; ++j)
                 sum += kInterval[j];
-            const double asDouble = (1.0 - cfg.doubleOther) * gauss (d, cfg.doubleSigmaC) + cfg.doubleOther / 1200.0;
-            const double weight = std::min (1.0, f.seconds / 0.25);
-            s[0] += weight * std::log (asDouble);
-            s[1] += weight * std::log (h / sum + 1.0e-6);
+            s[kDouble] += weight * std::log ((1.0 - cfg.doubleOther) * 1200.0 * gauss (d, cfg.doubleSigmaC) + cfg.doubleOther);
+            s[kHarmony] += weight * std::log ((1.0 - cfg.harmonyOther) * 1200.0 * h / sum + cfg.harmonyOther);
         }
-        size_t at = s[1] > s[0] ? 1 : 0;
+        uint8_t at = (uint8_t) (std::max_element (s, s + kStates) - s);
         for (size_t i = n; i-- > 0;)
         {
-            state[i] = (uint8_t) at;
-            at = from[2 * i + at];
+            state[i] = at;
+            at = i > 0 ? from[kStates * i + at] : at;
         }
         return state;
     }
 } // namespace
+
+double middleOf (std::vector<double>& v, double range, double* steady)
+{
+    std::vector<double> work;
+    work.reserve (v.size());
+    for (const double x : v)
+        if (std::isfinite (x))
+            work.push_back (x);
+    if (work.empty())
+        return kNaN;
+    std::nth_element (work.begin(), work.begin() + (std::ptrdiff_t) (work.size() / 2), work.end());
+    const double m = work[work.size() / 2];
+    std::vector<std::pair<double, double>> weighted;
+    weighted.reserve (work.size());
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        if (! std::isfinite (v[i]))
+            continue;
+        v[i] -= 1200.0 * std::floor ((v[i] - m) / 1200.0 + 0.5);
+        const double x = ((double) i + 0.5) / (double) v.size();
+        weighted.push_back ({ v[i], 0.1 + 4.0 * x * (1.0 - x) });
+    }
+    const double middle = weightedMedian (weighted);
+    if (steady != nullptr)
+    {
+        double sum = 0.0, near = 0.0;
+        for (const auto& [x, w] : weighted)
+        {
+            sum += w;
+            near += std::fabs (x - middle) <= range ? w : 0.0;
+        }
+        *steady = near / sum;
+    }
+    return middle;
+}
 
 //==============================================================================
 Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<uint8_t>* governs, const Config& cfg)
@@ -214,8 +230,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
     const auto& lead = in.referenceNotes != nullptr && in.reference != nullptr && in.with != nullptr ? *in.referenceNotes : kNone;
     const auto gridOf = [&] (double t) { return (size_t) std::min ((double) N, std::max (0.0, std::ceil (t / in.step - 1e-6))); };
 
-    std::vector<double> part, work;
-    std::vector<std::pair<double, double>> weighted;
+    std::vector<double> part;
     // which note of the reference sounds at a grid point ('with' seldom runs backwards, and then not far)
     std::vector<int32_t> under;
     std::vector<double> reference;                                       // its pitch, slips put right
@@ -249,7 +264,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
             for (size_t k = first[i]; k <= last[i]; ++k)
                 if (under[k] == (int32_t) i)
                     part[k - first[i]] = reference[k];
-            leadCentre[i] = middleOf (part, work, weighted);
+            leadCentre[i] = middleOf (part);
             for (size_t k = first[i]; k <= last[i]; ++k)
                 if (under[k] == (int32_t) i)
                     reference[k] = part[k - first[i]];
@@ -283,7 +298,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
         if (voiced == 0)
             continue;
         part.assign (in.target + f.k0, in.target + f.k1);
-        sung[i] = middleOf (part, work, weighted, cfg.steadyC, &f.steady);
+        sung[i] = middleOf (part, cfg.steadyC, &f.steady);
         f.cover = (double) covered / (double) voiced;
         f.matched = (double) same / (double) voiced;
         const std::vector<double> mineHere = part;                       // (slips put right)
@@ -296,7 +311,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
             for (size_t k = f.k0; k < f.k1; ++k)
                 if (under[k] == l)
                     part[k - f.k0] = reference[k];
-            u.centre = middleOf (part, work, weighted);
+            u.centre = middleOf (part);
             // its note's semitone unless it is somewhere else just here
             u.semitone = leadSemitone[(size_t) l];
             if (std::fabs (u.centre - leadCentre[(size_t) l]) > cfg.moved)
@@ -317,7 +332,7 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
         f.interval = diff[diff.size() / 2];
     }
 
-    const std::vector<uint8_t> state = harmonyLines (in, facts, cfg);
+    const std::vector<uint8_t> state = linesOf (in, facts, sung, cfg);
     out.notes.resize (n);
     std::vector<size_t> mine;                                            // the notes of a harmony
     for (size_t i = 0; i < n; ++i)
@@ -327,16 +342,18 @@ Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<u
         h.t1 = notes[i].t1;
         h.sung = sung[i];
         h.listed = notes[i].centre;
+        h.interval = facts[i].interval;
+        h.seconds = facts[i].seconds;
         if (facts[i].most >= 0 && facts[i].cover >= cfg.leastCover)
             h.reference = facts[i].leads[(size_t) facts[i].most].semitone;
-        if (state[i] != 0 && std::isfinite (h.sung) && facts[i].seconds > 0.0)
+        if (state[i] == kHarmony && std::isfinite (h.sung) && facts[i].seconds > 0.0)
         {
             h.harmony = true;
             h.passing = (notes[i].softBefore || notes[i].softAfter)
                      && (notes[i].t1 - notes[i].t0 < cfg.passingS || facts[i].steady < cfg.steadyShare);
             mine.push_back (i);
         }
-        else if (std::isfinite (facts[i].interval))
+        else if (state[i] == kDouble && std::isfinite (facts[i].interval))
             out.doubleSeconds += facts[i].seconds;
     }
     if (mine.empty())

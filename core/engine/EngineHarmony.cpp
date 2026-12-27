@@ -47,8 +47,22 @@ Status keyNotesOf (const AnalysisData& d, const std::vector<OctaveSpan>& spans, 
     NoteList nl;
     if (const Status s = segment (d, spans, {}, nl, error); s != Status::ok)
         return s;
-    const std::vector<double> steady = edit::noteStability (segInputOf (d), plannerSpans (spans), nl.notes);
-    harmony::addKeyNotes (out, nl.notes, steady, dt);
+    const std::vector<planner::OctaveSpan> known = plannerSpans (spans);
+    const std::vector<double> steady = edit::noteStability (segInputOf (d), known, nl.notes);
+    // the middle of what each one sings (its listed centre can be pulled away by an octave slip of the pitch track)
+    constexpr double kStep = 0.005;
+    std::vector<double> at, part;
+    for (size_t i = 0; i < nl.notes.size(); ++i)
+    {
+        const auto& x = nl.notes[i];
+        at.clear();
+        for (double t = x.t0 + 0.5 * kStep; t < x.t1; t += kStep)
+            at.push_back (t);
+        part = contourOf (d, known, at, nullptr);
+        const double c = harmony::middleOf (part);
+        if (std::isfinite (c))
+            out.push_back ({ x.t0 + dt, x.t1 + dt, c, i < steady.size() ? steady[i] : 1.0 });
+    }
     if (notes != nullptr)
         *notes = std::move (nl);
     return Status::ok;

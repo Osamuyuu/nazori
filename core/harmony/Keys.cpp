@@ -393,7 +393,23 @@ bool findKeys (const std::vector<KeyNote>& given, KeyMap& out, const KeyConfig& 
         out.spans.push_back (s);
         a = b;
     }
+    for (const auto& n : notes)
+        out.evidence += keyFit (*out.at (0.5 * (n.t0 + n.t1)), tuning, n.cents) * std::min (n.t1 - n.t0, cfg.longestS) / cfg.unitS;
     return true;
+}
+
+double keyFit (const KeySpan& key, double tuningCents, double cents) noexcept
+{
+    constexpr double kSigma = 35.0, kOther = 0.1;                        // (kOther: notes that lie anywhere)
+    const double x = cents - tuningCents;
+    const int n0 = (int) std::floor (x / 100.0);
+    double p = 0.0;
+    for (int n = n0 - 1; n <= n0 + 2; ++n)
+    {
+        const double d = (x - 100.0 * n) / kSigma;
+        p += std::exp (logShare (key, n) - 0.5 * d * d);
+    }
+    return std::log ((1.0 - kOther) * 1200.0 * p / (kSigma * 2.5066282746310002) + kOther);
 }
 
 } // namespace nazori::harmony

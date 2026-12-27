@@ -3,7 +3,9 @@
 //
 // A double sings the reference's notes; it is pulled to them as before. A harmony voice sings notes of its own that go with
 // them. Whether a line is one or the other is decided line by line from the interval between the two voices (a double is a
-// unison or an octave most of the time); a wrong note inside a double stays a wrong note of the double.
+// unison or an octave most of the time); a wrong note inside a double stays a wrong note of the double. Speech, and whatever else
+// has no pitch of the song's keys, is neither, and so is a line of its own (an ad-lib, a held "ooh") as long as nothing else on the
+// track is a harmony: both are left as a double is.
 //
 // For the notes of a harmony the intended semitone is the most likely one given four things: how near it is to what was sung, the
 // key of the song there (Keys.h), the interval it makes with the reference's note, and the number of scale steps between the
@@ -32,7 +34,7 @@ namespace nazori::harmony
 enum class Mode : uint8_t
 {
     off = 0,                            // a double: every note belongs to the reference's (all there was before 1.3)
-    automatic = 1,                      // decided line by line
+    automatic = 1,                      // decided line by line; what is not sung in a key is never a harmony
     on = 2                              // a harmony voice throughout
 };
 
@@ -47,6 +49,8 @@ struct HarmonyNote
     double sung = std::numeric_limits<double>::quiet_NaN();     // its pitch as recorded: the middle of its contour, octave slips
                                                                 // of the pitch track put right (cents)
     double listed = 0.0;                // edit::Note::centre, which such slips can pull away
+    double interval = std::numeric_limits<double>::quiet_NaN();     // how far from the reference it is sung (cents; NaN: alone)
+    double seconds = 0.0;               // of it that is voiced
     bool harmony = false;               // it belongs to a harmony line (false: a double's note, or nothing to say)
     bool line = false;                  // it follows a line (below), not the reference's own bends
     int semitone = kNoSemitone;         // what it is meant to be (a harmony's note)
@@ -93,8 +97,14 @@ struct Config
 {
     // double or harmony
     double doubleSigmaC = 45.0, doubleOther = 0.07;             // a double's notes: near the reference, some of them wrong
-    double harmonySigmaC = 35.0;
+    double harmonySigmaC = 35.0, harmonyOther = 0.05;
     double changeLegato = 9.0, changeRest = 4.5, restS = 0.25;  // the price of a change between two notes / over a rest
+    /** A harmony has to be sung in the keys of the song (keyFit). What it takes to believe in one falls with what the key map
+        knows: at 0 nats of KeyMap::evidence 'entry', 'perNat' less for each (more for each below), not below 'entryLeast'. */
+    double entry = 8.0, perNat = 0.4, entryLeast = 3.0;
+    double sameWords = 0.45, otherWords = 0.6;                  // for and against, per 0.25 s sung with / beside the reference's syllables
+    double songNats = 20.0;                                     // (the same words are for it in a song only, KeyMap::evidence: speech
+                                                                // is doubled, too)
     double leastCover = 0.4;                                    // share of a note that has the reference under it, to compare
     double moved = 60.0;                                        // a note of the reference is elsewhere where it is this far from its centre
     // the semitone
@@ -113,6 +123,11 @@ struct Config
     'governs' is not 0 (1: with the reference's bends, 2: a line; NaN: nothing to follow there), as planner::HarmonyFollow has
     them; both empty when no note is a harmony. */
 Harmony findHarmony (const Input& in, std::vector<double>* follow, std::vector<uint8_t>* governs, const Config& cfg = {});
+
+/** The middle of a note's contour (cents, NaN where unvoiced): the median, its ends counting less (a scoop, the way to the next
+    note), after the octave slips of the pitch track are put right in v. NaN without a value. steady (optional): the share of it
+    that lies within 'range' cents of the middle. */
+double middleOf (std::vector<double>& v, double range = 0.0, double* steady = nullptr);
 
 /** What the key search reads of a take's notes (stability: edit::noteStability of them; empty = 1). dt is added to the times. */
 void addKeyNotes (std::vector<KeyNote>& out, const std::vector<edit::Note>& notes, const std::vector<double>& stability, double dt = 0.0);

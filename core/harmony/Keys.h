@@ -53,13 +53,19 @@ struct KeyMap
 {
     std::vector<KeySpan> spans;         // in order, without gaps; empty: nothing known
     double tuningCents = 0.0;           // the song's semitones lie at 100 n + tuningCents
+    /** How much better these keys explain the notes than no key at all does (nats, a sum over them). Singing: some 5 for every
+        second of it; speech stays around 0 however long it is. */
+    double evidence = 0.0;
 
     bool empty() const noexcept { return spans.empty(); }
     /** The span t lies in, nullptr when nothing is known. */
     const KeySpan* at (double t) const noexcept;
     /** The same map on an axis that starts dt later: t -> t - dt. */
     KeyMap from (double dt) const;
-    bool operator== (const KeyMap& o) const noexcept { return spans == o.spans && tuningCents == o.tuningCents; }
+    bool operator== (const KeyMap& o) const noexcept
+    {
+        return spans == o.spans && tuningCents == o.tuningCents && evidence == o.evidence;
+    }
     bool operator!= (const KeyMap& o) const noexcept { return ! operator== (o); }
 };
 
@@ -78,6 +84,9 @@ struct KeyConfig
 /** The key map of these notes (any order; notes of several voices may sound together, the same pitch class at the same time counts
     once). False (out empty) when there is no usable note. */
 bool findKeys (const std::vector<KeyNote>& notes, KeyMap& out, const KeyConfig& cfg = {});
+
+/** How much better a pitch fits a key (its semitones at 100 n + tuningCents) than none, in nats. */
+double keyFit (const KeySpan&, double tuningCents, double cents) noexcept;
 
 /** log P (pitch class | the key): how often the melodies and other voices of pop songs sing each degree. scale 0..11. */
 double logShare (int scale, bool minor, int pitchClass) noexcept;
