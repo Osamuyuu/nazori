@@ -1754,13 +1754,13 @@ int HintBar::maxLines() const { return juce::jmax (1, getHeight() / lineOf (kHin
 
 juce::StringArray HintBar::linesOf (const juce::String& text) const
 {
-    const auto font = getFont();
+    const auto letters = getFont();
     juce::StringArray lines;
     juce::String line;
     for (const auto& word : juce::StringArray::fromTokens (text, " ", {}))
     {
         const auto longer = line.isEmpty() ? word : line + " " + word;
-        if (line.isNotEmpty() && textWidth (longer, font) > (float) getWidth())
+        if (line.isNotEmpty() && textWidth (longer, letters) > (float) getWidth())
         {
             lines.add (line);
             line = word;
@@ -2710,11 +2710,12 @@ void MainView::layoutFullControls (int W)
     advancedTitle.setVisible (! oneRow);
     rowToggle.setVisible (oneRow);
     rowToggle.setButtonText (showAdvanced ? ko (u8"< 기본") : ko (u8"고급 >"));
-    rowToggle.setBounds (6, row1 + middle, 56, 30);
+    rowToggle.setBounds (12, row1 + middle, 56, 30);
     mainTitle.setBounds (14, row1, 44, 20);
     advancedTitle.setBounds (14, row2, 44, 20);
 
-    int x = 66;
+    const int left = oneRow ? 70 : 66;                      // (behind the toggle, behind the rows' titles)
+    int x = left;
     place (timingKnob, x, row1, knobW, knobH);
     x += 4;
     linkButton.setBounds (x, row1 + middle + 1, 58, 28);
@@ -2732,7 +2733,7 @@ void MainView::layoutFullControls (int W)
     place (transposeKnob, x, row1, knobW, knobH);
     place (fineKnob, x, row1, knobW, knobH);
 
-    x = 66;
+    x = left;
     place (maxShiftKnob, x, row2, knobW, knobH);
     x += 8;
     place (timingTolKnob, x, row2, knobW + 16, knobH);

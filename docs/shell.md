@@ -14,7 +14,7 @@ document the plug-in was written from; it is not part of this repository.)
 | Document controller | `Source/DocumentController.*` | roles, jobs, snapshots, host notifications, persistence |
 | Renderer | `Source/PlaybackRenderer.*` | real-time safe copy from snapshots / source cache; bounce path |
 | Shared state | `Source/SharedState.*` | `Rcu` (epoch reclamation), `Published<T>`, `EditGate`, `JobTicket` (with its outcome), one shared `ThreadPool`, `AnalysisCache`, per-source / per-region state and snapshot slots |
-| Editor | `Source/EditorView.*`, `ViewState.h`, `PluginEditor.*`, theme, look-and-feel | view built on a plain `ViewState` + `EditorActions`; ARA adapter polls the document controller. Two views of the same controls, Simple (간단히) and Full (전체): `ThemeManager::getView`, key `view` in the settings file (`simple` / `full`; nothing saved: Simple), changes every open window and nothing of the document. `MainView::hiddenSettings()` lists what only the full view shows, is not at its default and has an effect now (the number on the switch) |
+| Editor | `Source/EditorView.*`, `ViewState.h`, `PluginEditor.*`, theme, look-and-feel | view built on a plain `ViewState` + `EditorActions`; ARA adapter polls the document controller. Two views of the same controls, Simple (간단히) and Full (전체): `ThemeManager::getView`, key `view` in the settings file (`simple` / `full`; nothing saved: Simple), changes every open window and nothing of the document. `MainView::hiddenSettings()` lists what only the full view shows, is not at its default and has an effect now (the number on the switch while Simple is shown) |
 
 - **Readers** are created only in `didEnableAudioSourceSamplesAccess (true)` and used one chunk at a time under a
   per-source mutex by workers (and by a bounce thread when it must); `willEnableAudioSourceSamplesAccess (false)`
@@ -88,7 +88,8 @@ document the plug-in was written from; it is not part of this repository.)
   unshared events of a track with a chosen role store that role (the host is told).
   - While the song is open the track itself keeps its role (`trackRoles`, message thread), whatever happens to its events:
     deleted, replaced, all moved away, brought back by the host's undo. What is put on it takes its role: moved, copied,
-    new, or pasted from another song. While the chosen reference track is empty there is no reference and nothing is corrected.
+    new, or pasted from another song. While the chosen reference track is empty there is no reference and nothing is corrected; the status
+    line names the empty track (`emptyReference`).
   - The reference goes along only when nothing is left of what the track had: all of its events on another track that has none
     of its own (`NazoriPlaybackRegion::lastTrack`: the track an event was on at the last resolution). Then an event put on
     the track it left is a target. Dragged onto a target's track with events of its own, the reference is given up: the
@@ -134,3 +135,26 @@ document the plug-in was written from; it is not part of this repository.)
   fails (out-of-memory test). `NAZORI_TEST_SETTINGS` names the settings file (theme, view), so that a test never reads or writes the
   user's. All are compiled out with `-DNAZORI_TEST_HOOKS=OFF` (default ON, as the tests need
   them); use that for a release build.
+
+## The window
+
+- **Letters** are measured in em px at a UI scale of 100 % (`frameFont`; a JUCE height is 1.33 times that in this font). Simple: names 18 or more,
+  values 20, captions and the hint bar 15. Full: names and values 14, the hint bar 15. Track rows: names 14, the rest 13. Outside the note editor nothing is
+  smaller than 13. Boxes and rows are made for the letters: where a text has no room it has a shorter form, it is never squeezed. `NazoriUiShot ... frame` measures all
+  of it, and the contrast, and that everything fits with letters 12 % wider.
+- **The hint bar** has two lines below a width of 1380 px and one from there on; every hint fits (`MainView::hintFits`).
+- **Size and UI scale.** The chosen scale (`chosenScale`, 75 to 200 %) is saved on the computer. The window opens, and asks for a new size when the
+  scale is changed, at 1040 x 640 times the scale, no larger than the work area of the screen less 80 px for the host's title bar (`openingSize`).
+  Whatever size it gets, it is drawn at the chosen scale or at the largest one with room for the smallest view, 900 x 330 (`fittingScale`); the settings
+  menu says so. A host may keep its panel's size when it is asked for another one, and need not say so: 0.5 s after asking, the window takes
+  the size of what holds it (`takePanelSize`).
+- **The settings file** that exists but cannot be read is read again once a second, up to five times. A change made before that writes every value the window
+  shows. "nan" is no scale.
+- **Knobs, bars and number boxes** (`mouse::FineSlider`): Ctrl, Cmd or Shift moves finely, small wheel messages add up to a notch, the wheel does nothing
+  during a drag, and 0.7 s of rest end a run of the wheel as one step of the history (`kGestureMs`). With 연동 on, the two amounts keep the distance they
+  had when the drag or the run began, also when one of them was at an end meanwhile. A right or a middle click changes nothing.
+- **Typed numbers** (`typedNumber`): the first number of the text; full-width digits are digits, a comma without a dot is a decimal comma, every kind of
+  dash is a minus. A text without a number changes nothing.
+- **The track list** brings a newly selected track into view, and keeps it there when the size changes. Beside the note editor it is narrow and can be widened
+  at every size; without the room for both it lies over the editor's left part until it is folded back.
+- **Listening** to the original, or to the automatic correction alone, is marked by a red ground with white letters in both themes; a click ends it.
