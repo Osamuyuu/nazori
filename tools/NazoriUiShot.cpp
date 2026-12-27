@@ -7564,8 +7564,8 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
 
     //------------------------------------------------------------------ letters 12 % wider (another system's font)
     {
-        StringArray wrong;
-        int looked = 0;
+        StringArray wrong, cut;
+        int looked = 0, hints = 0;
         setFontStretchForTesting (1.12f);
         {
             Component holder;
@@ -7591,6 +7591,40 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                             wrong.addIfNotAlreadyThere ("no room for the inspector" + at);
                         if (mode == ViewMode::simple && scene == noteChosen && ! panel.pitchBox.isVisible())
                             wrong.addIfNotAlreadyThere ("no room for the chosen note's cents" + at);
+                        // what the hint bar says of each part, of the places in the note view, and of what is dragged there
+                        auto bar = [&] (const String& said)
+                        {
+                            if (said.isNotEmpty() && ! fitsBar (wide, said))
+                                cut.addIfNotAlreadyThere (said);
+                            hints += said.isNotEmpty() ? 1 : 0;
+                        };
+                        Array<Component*> all;
+                        collect (panel, all);
+                        for (auto* c : all)
+                            if (c->isVisible())
+                                bar (wide.hintFor (c));
+                        if (h == kMinHeight && (scene == noteChosen || scene == secondPage || scene == wholeTrack))
+                        {
+                            auto& canvas = panel.canvas;
+                            const auto area = canvas.getLocalBounds().toFloat();
+                            for (int tool = 0; tool < kNumEditTools; ++tool)
+                            {
+                                canvas.setTool ((EditTool) tool);
+                                for (int x = 0; x < 60; ++x)
+                                    for (int y = 0; y < 16; ++y)
+                                        bar (canvas.hoverHintAt ({ area.getWidth() * ((float) x + 0.5f) / 60.0f, area.getHeight() * ((float) y + 0.5f) / 16.0f }));
+                                for (int note : { 1, 4, 6 })
+                                    for (const auto by : { Point<float> (12.0f, 0.0f), Point<float> (-12.0f, 0.0f), Point<float> (0.0f, 12.0f), Point<float> (0.0f, -12.0f),
+                                                           Point<float> (150.0f, 0.0f), Point<float> (-150.0f, 0.0f), Point<float> (0.0f, 400.0f), Point<float> (0.0f, -400.0f) })
+                                    {
+                                        const auto from = canvas.noteBox (note).getCentre();
+                                        canvas.beginGesture (from, {});
+                                        canvas.dragGesture (from + by, {});
+                                        bar (canvas.getFeedback());
+                                        canvas.cancelGesture();
+                                    }
+                            }
+                        }
                     }
             wide.getNotePanel().canvas.cancelGesture();
             holder.setLookAndFeel (nullptr);
@@ -7598,6 +7632,8 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
         setFontStretchForTesting (1.0f);
         check ("letters 12 % wider: every text of the note editor has its place, nothing over another part, at every size from 900x330, the inspector is there from 900 px on",
                wrong.isEmpty() && looked > 2000, String (looked) + " texts, " + String (wrong.size()) + " wrong: " + wrong.joinIntoString ("; ").substring (0, 1200));
+        check ("letters 12 % wider: the hint bar has room for the hint of every part of the note editor, of every place in the note view and for what a drag says",
+               cut.isEmpty() && hints > 5000, String (hints) + " hints, " + String (cut.size()) + " too long: " + cut.joinIntoString (" | ").substring (0, 1500));
     }
 
     //------------------------------------------------------------------ the row of the Simple view in the smallest window
