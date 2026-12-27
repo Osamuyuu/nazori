@@ -29,7 +29,7 @@ Nazori 음 편집 화면 (E2 + P2 단계) — 그림 설명
 - ui_note_drag_semitone.png : [반음] — 끈 음이 가장 가까운 반음에 맞춰짐 (말풍선과 설명 줄에 지금 값)
 - ui_note_drag_semitone_alt.png : [반음]에서 Alt를 누른 채 — 1센트 단위로 자유롭게
 - ui_note_drag_relative.png : [반음·상대] — 반음 단위로 옮기되 원래의 센트 차이(-4¢)는 그대로
-- ui_note_drag_free.png : [자유] — 1센트 단위
+- ui_note_drag_free.png : [센트] — 1센트 단위
 - ui_note_drag_reference.png : [기준 음] — 겹치는 기준 음(파란 점선)의 음높이에 정확히 붙음
 - (E2) 음이 칸 위쪽에 붙어 있으면 값 말풍선은 음 아래에 나옵니다 (음을 가리지 않게)
 
@@ -110,7 +110,7 @@ Nazori 음 편집 화면 (E2 + P2 단계) — 그림 설명
 - ↑ ↓ 반음 (Alt: 1센트, Shift: 10센트), ← → 10 ms (Shift: 1 ms), Delete: 선택한 음을 자동으로 되돌리기
 - Ctrl+Z 실행 취소, Ctrl+Shift+Z / Ctrl+Y 다시 실행, Ctrl+A 모두 선택, Esc 선택 해제
 - 1 / 2 / 3 원본 / 자동 / 최종, H 전체 보기, Z 선택한 음 확대, O 원래 곡선 보이기·숨기기
-- 휠: 음높이 스크롤, Shift+휠: 시간 스크롤, Ctrl+휠: 시간 확대, Alt+휠: 음높이 확대
+- 휠: 음높이 스크롤, Shift+휠이나 옆으로 굴리기: 시간 스크롤, Ctrl+휠: 시간 확대, Alt+휠: 음높이 확대
 - Space(Shift·Ctrl과 함께여도), Enter, 숫자 패드, Shift·Alt·Ctrl을 누른 글자·숫자 키는 쓰지 않고
   Studio One으로 넘깁니다
 

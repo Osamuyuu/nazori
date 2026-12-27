@@ -457,7 +457,7 @@ The final full `check_shell.py` run on `build_e4s`: 499 checks, 0 failed (the 42
 - **A short row** of tools: first every button gives up to 8 px of its width away, then the five kinds of snap close up, then they become a menu, then 음정 맞춤,
   트랙 보기 and 스케일 go into 더 보기. The zoom buttons and the one that shows the whole event (a picture beside the magnifiers: the word 전체 names the view in the
   header right above) are left out where there is no room (Ctrl + wheel and H do the same). The inspector is there from a window of 900 x 440 on. Simple has the chosen note's name and cents on its row from the smallest window on, Full only where there is no inspector (a window lower than 440 px) and
-  the row has room (from 1140 px of width on).
+  the row has room (from 1120 px of width on).
 - **Marks**: the ruler's ticks, the zero line of 박자, events' edges, a drag's limits, protected areas, time handles, formants, legato joints and the breath before a
   note stand out 3 : 1 or more in both themes. A track's colour that is too close to the panel's is mixed towards the text's (`withContrast`): notes of a
   white track in Sakura and of a black one in Dark are seen. The ruler's times have as many decimals as their step needs.

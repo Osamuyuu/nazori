@@ -18,8 +18,8 @@
 | **원본 듣기 (A/B)** | 보정하기 전 소리를 들려줍니다. 한 번 더 누르면 보정한 소리로 돌아옵니다. | 보정이 나은지 비교할 때 누릅니다. |
 | **간단히 / 전체** | 창에 얼마나 보여 줄지 고릅니다. 소리는 바뀌지 않습니다. | 조옮김, 디테일, 최대 이동 같은 설정이 필요하면 [전체]를 누릅니다. |
 
-[전체]에서 바꾼 설정이 지금 소리에 영향을 주고 있으면 간단히에서도 버튼에 "전체 (3)"처럼 개수가 나오고, 마우스를 올리면 무엇을 바꿨는지
-보입니다.
+[전체]에서 바꾼 설정이 지금 소리에 영향을 주고 있으면, 간단히를 보는 동안 버튼에 "전체 (3)"처럼 개수가 나오고, 마우스를 올리면 무엇을
+바꿨는지 보입니다.
 
 ## 이렇게 쓰세요
 
@@ -46,8 +46,8 @@
 
 The window opens in the Simple view (간단히): the tracks, the curves or the note editor, and one row with the controls that are needed most. The
 switch beside the gear shows everything (전체) and goes back. The choice is saved on the computer; it changes neither the sound nor the song. A
-setting that only the full view shows, is not at its default and has an effect now, is counted on the switch, and the hint names it with its
-value. The rest of this page is about the full view.
+setting that only the full view shows, is not at its default and has an effect now, is counted on the switch while the Simple view is shown,
+and the hint names it with its value. The rest of this page is about the full view.
 
 | Simple, Dark theme | Full, Dark theme |
 |---|---|
@@ -71,7 +71,9 @@ the other tracks then follow the changed reference by themselves. It is an ARA 2
    ARA only sees events that carry the plug-in, so the reference needs it too.
 3. In the Nazori window, the track list shows every track with Nazori on it. One track is the **기준** (reference);
    all others are **보정 대상** (targets). Until you choose, the top-most track is the reference, marked "(자동)". One
-   click on [기준] or [보정 대상] changes it; the choice is stored with the song.
+   click on [기준] or [보정 대상] changes it; the choice is stored with the song. It belongs to the track: its events can be
+   deleted, replaced or added to and it stays the reference. While it is empty the targets play their recordings. Move all of
+   its events to an empty track and the reference goes with them.
 4. The reference plays its recording, with the notes that were changed by hand; targets play their correction once it is
    computed (meanwhile the recording; after a change the previous correction until the new one is ready). A bounce or Event
    FX rendering never contains uncorrected audio: what is still missing is computed first.
@@ -109,7 +111,7 @@ Event FX instead:
 | 자음·숨 보호 | protect | on/off | on | consonants and breaths are moved, not stretched or shifted |
 
 The Simple view has 박자 강도, 연동, 음정 강도 and 레벨 맞춤; the others are in the full view only. A knob is turned by dragging or with the wheel, a
-double click brings the default back, a click on its value types one.
+double click brings the default back, a click on its value types one. Shift, Ctrl or Cmd held down turns it at a tenth.
 
 Settings are ARA state, stored with the song, not host parameters (Event FX are not automatable). A knob's change is a step
 of Nazori's own undo history, like an edit.
@@ -134,9 +136,79 @@ An event that the host stretches (Studio One: a Speedup other than 1.00) plays a
 offer ARA's time-stretch transformation, and Studio One neither stretches the result nor tells the plug-in. Bounce such an event first.
 
 The window is resizable down to 900 × 330: below 440 px of height the full view's controls show one row at a time, for Studio One's edit panel
-(the Simple view has one row at every size):
+(the Simple view has one row at every size). It is drawn at the UI scale chosen in the gear menu; where the host's panel is too small for that,
+at the largest scale at which 900 × 330 fit:
 
 ![Compact layout at 900 x 330](docs/screenshot_compact.png)
+
+## Changes in 1.2.0
+
+New:
+
+- Two views, switched beside the gear: Simple (간단히, the default) shows the tracks, the curves or the notes, and one row with 박자
+  강도, 연동, 음정 강도, 레벨 맞춤 and [음 편집], large and with a few words on what each does; Full (전체) shows everything, arranged as before.
+  The choice is kept per computer. `전체 (3)` in the Simple view: three settings that only Full shows are changed and have an effect
+  now; the hint bar names them. While the original, or the automatic correction alone, is what one hears, a red mark says so and
+  ends it with a click.
+- Larger letters. At 100 % and in em px, what a text program calls "15 px": names and values had 11.3, in the window and in the
+  note editor; they have 14 in Full, 18 and 20 in Simple, the hint bar has 15, and nothing is under 13.
+- Easier to read, measured on the picture of the window: every text has 4.6 : 1 or more against its background, a switched-off one
+  3.3 : 1 (Sakura's grey had 2.7 : 1, white on a lit button 2.9 : 1). Curves, arcs, needles, the ruler's ticks, the limits of a
+  drag and the edges of events and of protected areas have 3 : 1 or more in both themes. The notes of a very light or very dark
+  track stand out from the background.
+- The hint bar explains whatever name, number, scale or status text the mouse is over. In a window narrower than 1380 px it has
+  two lines, and no hint is cut off.
+- A click on a knob's number types it. Shift, Ctrl or Cmd held down moves knobs and the tracks' bars at a tenth, by drag and by
+  wheel, and the note editor's values at a quarter.
+- In a window too small for the chosen UI scale everything is drawn smaller, down to what fits, and the gear menu names the scale
+  in use. The window does not open larger than the screen.
+- With the note editor open the track list can be widened at every window size, to press [기준] there.
+- The chosen reference belongs to its track: its events can be deleted, replaced, moved or copied and it stays the reference.
+  While that track is empty the targets play their recordings, and the status line says why.
+- The track view of a track with more than 256 events is faster.
+
+Fixed (reproduced on 1.1.1 or shown by a test that fails with its code):
+
+- Ctrl+Z or Ctrl+Y with the mouse button down on a note could end the host: the window kept a note that was gone.
+- The wheel, H or Z during a note's drag moved the view under it, and the release applied another value than the one shown, 300
+  cents more for one notch of the wheel.
+- Track view: when the analysis of another event was done during a drag, the edit went to another note or was lost.
+- An event with edits and no reference under it (or of the reference track itself) played the wrong part of the recording, or
+  silence, after it was moved in a song of another sample rate than the recording's; at equal rates it did so in an export at
+  another rate.
+- The note editor opened just after a deleted reference event was brought back: the target was corrected against silence, and
+  stayed so.
+- Undo did nothing once for each edit of a deleted event. Undoing a note edit, or moving or pasting an event, could change the
+  track's scale.
+- Two edited events of the reference over each other: the earlier one's level stayed where the later one had none of its own.
+- Where the pitch tracker was an octave off, the pitch lines were drawn an octave away from the notes. (The sound was right.)
+- Typed values: `-1,5` was read as -15, and a dash instead of a minus lost the sign.
+- With 연동 on, turning one amount to 0 and back changed the distance between the two.
+- The track list did not scroll to the selected track.
+- The ruler said 0:12.2 at 12.25 s, and 1:60.0 for two minutes.
+- A touchpad, or a wheel without notches, moved knobs too far. A sideways wheel moved the note view in pitch; it moves the time
+  now.
+- A right or middle click turned knobs, moved bars and pressed buttons like a left one.
+- Shift+click after a split began at the wrong note. The hint bar kept the text of the last drag over other notes.
+- The marks above the highest note were cut off in a low window, the timing strips had stripes where the view was zoomed in or the
+  event short, and from 100 events on the event's number was cut to `120/…`.
+- `설치.bat` / `제거.bat`: an apostrophe in the folder's path no longer ends in "permission was not granted" without a prompt. From
+  folders in which Windows cannot start a batch file as administrator (`&` or `^` in the path, `( , ; =` in a path without a
+  blank, `@` in one with a blank) the scripts say so before the prompt, and what to do, instead of "in use". A path that is too
+  long to copy from is refused before the installed version is touched.
+
+What sounds different:
+
+- 레벨 맞춤: a quiet take that follows a louder reference could go over -1 dBFS (sample peaks of the corrected sound); it does not any
+  more. Such places are softer by as much as they were over, usually less than 1 dB in the takes measured, up to about 3 dB in
+  takes transposed down.
+- The moved, the overlapping and the brought back events named above sound as they should.
+- Everything else is 1.1.1 bit for bit: 456 renders of 15 scripted songs (five pairs of sample rates, knobs, the tracks' shares, a
+  key, note edits, undo, stored and opened again), the songs stored by 1.1.1 opened by both, and 276 renders of 23 sung pairs at
+  their recorded levels.
+
+Sessions saved with earlier versions open as they are: compared on songs stored by 1.1.1, and the reader of the stored data is
+unchanged.
 
 ## Install
 

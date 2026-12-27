@@ -1207,6 +1207,19 @@ static StringArray canvasTextProblems (const NoteEditorView& canvas)
     return out;
 }
 
+// a drag of eight steps that all come at the same moment: with the real clock the view would begin to scroll by itself near an edge on a slow
+// machine, and the drag would go further than asked (the checks of that scrolling have a clock of their own)
+static void dragAtOnce (NoteEditorView& canvas, Point<float> a, Point<float> b, ModifierKeys mods, bool finish)
+{
+    const auto clock = std::exchange (canvas.clock, [now = canvas.clock()] { return now; });
+    canvas.beginGesture (a, mods);
+    for (int s = 1; s <= 8; ++s)
+        canvas.dragGesture (a + (b - a) * ((float) s / 8.0f), mods);
+    if (finish)
+        canvas.endGesture (b, mods);
+    canvas.clock = clock;
+}
+
 static void noteEditorTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
                              const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
                              const CheckFn& checkFn, bool editing, bool states)
@@ -1280,14 +1293,7 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         check (what + ": laid out at 8 sizes / scales without clipping or overlap", bad == 0, first);
     };
     auto fitsHintBar = [&] (const String& s) { return fitsBar (view, s); };
-    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true)
-    {
-        canvas.beginGesture (a, mods);
-        for (int s = 1; s <= 8; ++s)
-            canvas.dragGesture (a + (b - a) * ((float) s / 8.0f), mods);
-        if (finish)
-            canvas.endGesture (b, mods);
-    };
+    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true) { dragAtOnce (canvas, a, b, mods, finish); };
     auto clickNote = [&] (int i, ModifierKeys mods = {})
     {
         const auto c = canvas.noteBox (i).getCentre();
@@ -3293,14 +3299,7 @@ static void noteEditorP2Tests (const String& prefix, Component& frame, MainView&
     const std::tuple<int, int, float> sizes[] = { { kMinWidth, kMinHeight, 1.0f }, { 1000, 380, 1.0f }, { kMinWidth, 560, 1.0f },
                                                   { kDefaultWidth, kDefaultHeight, 0.75f }, { kDefaultWidth, kDefaultHeight, 1.0f },
                                                   { kDefaultWidth, kDefaultHeight, 2.0f }, { 1600, 1000, 1.0f }, { 2400, 1300, 1.0f } };
-    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true)
-    {
-        canvas.beginGesture (a, mods);
-        for (int s = 1; s <= 8; ++s)
-            canvas.dragGesture (a + (b - a) * ((float) s / 8.0f), mods);
-        if (finish)
-            canvas.endGesture (b, mods);
-    };
+    auto gesture = [&] (Point<float> a, Point<float> b, ModifierKeys mods, bool finish = true) { dragAtOnce (canvas, a, b, mods, finish); };
     auto clickNote = [&] (int i, ModifierKeys mods = {})
     {
         const auto c = canvas.noteBox (i).getCentre();
