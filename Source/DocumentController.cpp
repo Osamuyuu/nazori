@@ -4150,8 +4150,8 @@ namespace
             {
                 txt << "keys " << juce::String::formatted ("%.17g %.17g", m->tuningCents, m->evidence);
                 for (const auto& k : m->spans)
-                    txt << " " << juce::String::formatted ("%.17g:%d%s/%d/%.17g", std::isfinite (k.t0) ? k.t0 : -1.0e6, k.scale,
-                                                            k.minor ? "m" : "", k.other, std::isfinite (k.margin) ? k.margin : 1.0e9);
+                    txt << " " << juce::String::formatted ("%.17g:%d", std::isfinite (k.t0) ? k.t0 : -1.0e6, k.scale) << (k.minor ? "m" : "")
+                        << juce::String::formatted ("/%d/%.17g", k.other, std::isfinite (k.margin) ? k.margin : 1.0e9);
                 txt << "\n";
             }
             txt << "edits_hash " << juce::String::toHexString ((juce::int64) job.edits.hash()).paddedLeft ('0', 16) << "\n";
