@@ -60,7 +60,7 @@ jobs:
     if: ${{ !cancelled() && (inputs.intel || needs.no-machine.outputs.lost == 'true') }}
     uses: ./.github/workflows/mac.yml
     with:
-      runner: macos-15-intel
+      runner: macos-26-intel
       ref: ${{ github.sha }}
 
   windows:
