@@ -7,6 +7,11 @@
 
 #include "EditorView.h"
 
+#include <limits>
+#include <optional>
+#include <tuple>
+#include <utility>
+
 namespace nazori::ui
 {
 
@@ -438,6 +443,10 @@ private:
     EditCommand last, lastPreviewCommand;
     int numApplied = 0, numPreviews = 0, externalChanges = 0;
     juce::String feedback, hover, notice;
+    /** Where the mouse was when 'feedback' was said: the note or area under it, and the part of the view. */
+    using MousePlace = std::tuple<int, int, int>;
+    MousePlace placeAt (juce::Point<float>) const;
+    std::optional<MousePlace> saidOver;
     double noticeSince = 0.0;                       // (on 'clock')
     bool feedbackIsLimit = false, clamped = false;
     uint64_t fittedEvent = 0;
@@ -488,7 +497,53 @@ private:
 };
 
 //==============================================================================
-/** A value of the inspector: drag up / down to change it (Shift: fine), double-click to type it. */
+/** The right or the middle button of the mouse: JUCE's buttons and sliders take it for the left one; here it changes nothing. */
+inline bool isOtherButton (const juce::MouseEvent& e) { return e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown(); }
+/** Shift, Ctrl or Cmd: fine movement of a value. */
+inline bool isFineKeyDown (const juce::MouseEvent& e) { return e.mods.isShiftDown() || e.mods.isCtrlDown() || e.mods.isCommandDown(); }
+
+/** A button that only the left button of the mouse presses. */
+class EditorButton : public juce::TextButton
+{
+public:
+    using juce::TextButton::TextButton;
+    void mouseDown (const juce::MouseEvent& e) override { held = ! isOtherButton (e); if (held) juce::TextButton::mouseDown (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { if (held) juce::TextButton::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override   { if (std::exchange (held, false)) juce::TextButton::mouseUp (e); }
+
+private:
+    bool held = false;
+};
+
+/** An amount of 음정 맞춤: only the left button moves it, finely with Shift, Ctrl or Cmd; the wheel moves it as far as it is turned, in
+    however many messages that comes (juce::Slider goes a whole step for each of a touchpad's). */
+class AmountSlider : public juce::Slider
+{
+public:
+    AmountSlider();
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+
+private:
+    bool held = false;
+    juce::Point<float> last, fed;           // the mouse, and the position juce::Slider is told
+    double place = 0.0, leftAt = std::numeric_limits<double>::quiet_NaN();      // where the wheel is between two values, and the value it left
+};
+
+/** The inspector's rows scroll with the wheel, but not under a value that is being dragged. */
+class InspectorViewport : public juce::Viewport
+{
+public:
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (! e.mods.isAnyMouseButtonDown())
+            juce::Viewport::mouseWheelMove (e, w);
+    }
+};
+
+/** A value of the inspector: drag up / down to change it (Shift, Ctrl, Cmd: fine), double-click to type it. */
 class ValueField : public juce::Label
 {
 public:
@@ -496,9 +551,12 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
     void paint (juce::Graphics&) override;
 
-    /** Pixels moved up since the press (fine: Shift held). */
+    static constexpr float kFine = 0.25f;
+    /** Pixels moved up since the press, those with a key for fine movement held counted as kFine of a pixel ('fine': all of them are
+        still to be counted so). */
     std::function<void (float pixels, bool fine)> onDrag;
     std::function<void()> onDragEnd;
     /** The box to type in opened. */
@@ -524,8 +582,8 @@ private:
     void editorAboutToBeHidden (juce::TextEditor*) override;
     EndKeys endKeys;
     void textWasEdited() override;
-    float startY = 0.0f;
-    bool dragging = false;
+    float lastY = 0.0f, moved = 0.0f;
+    bool held = false, dragging = false;
 };
 
 /** The inspector (DESIGN_edit 8.4): the selection's values; drag, type, reset. */
@@ -568,14 +626,14 @@ public:
     juce::Label centLabel;
     ValueField centValue;
     IconButton centDown, centUp;
-    juce::TextButton linkButton, resetButton, matchButton, offButton;
+    EditorButton linkButton, resetButton, matchButton, offButton;
     IconButton resetMenuButton;
     // the 고급 page (P2); under 전환 속도 how fast a slow transition really gets or that it cannot be changed, under 어택
     // the speeds the note can reach
     juce::Label gainLabel, formantLabel, transitionLabel, attackLabel, detailLabel, transitionReach, attackReach;
     ValueField gainValue, formantValue, transitionValue, attackValue, detailValue;
     IconButton gainReset, formantReset, transitionReset, attackReset, detailReset;
-    juce::TextButton muteButton;
+    EditorButton muteButton;
 
     /** The menu 종류별로 되돌리기 (built and answered without a window, for the tests). Its answer is for the event it was opened on. */
     juce::PopupMenu createResetMenu() const;
@@ -714,9 +772,9 @@ public:
     static constexpr int kHeight = 214, kWideHeight = 106;
 
     juce::Label title, centreLabel, centreValue, driftLabel, driftValue, targetLabel, scopeLabel, countLabel;
-    juce::Slider centreSlider, driftSlider;
+    AmountSlider centreSlider, driftSlider;
     ChoiceButtons targetChoice, scopeChoice;
-    juce::TextButton includeEdited, applyButton, cancelButton;
+    EditorButton includeEdited, applyButton, cancelButton;
     std::function<void()> onClosed;
 
 private:
@@ -755,8 +813,8 @@ public:
     static constexpr int kHeight = 214, kWideHeight = 106;
 
     juce::Label title, keyLabel, typeLabel, suggestionLabel, degreesLabel;
-    juce::OwnedArray<juce::TextButton> keyButtons, degreeButtons, suggestionButtons;
-    juce::TextButton typeButton, suggestButton, noneButton, applyButton, cancelButton;
+    juce::OwnedArray<EditorButton> keyButtons, degreeButtons, suggestionButtons;
+    EditorButton typeButton, suggestButton, noneButton, applyButton, cancelButton;
     std::function<void()> onClosed;
     /** Its height changed (the custom degrees' row came or went): the owner places it again. */
     std::function<void()> onLayoutChanged;
@@ -855,26 +913,26 @@ public:
                          kMenuFit = 204, kMenuSnapBase = 300;
 
     TrackViewAdapter trackAdapter;      // (before the canvas: its actions)
-    juce::OwnedArray<juce::TextButton> toolButtons;
-    juce::TextButton toolMoreButton;    // the P2 tools as a menu when the row has no room for them
+    juce::OwnedArray<EditorButton> toolButtons;
+    EditorButton toolMoreButton;    // the P2 tools as a menu when the row has no room for them
     juce::Label snapLabel;
     ChoiceButtons snapChoice;
-    juce::TextButton snapMenuButton;    // the snap choice as a menu (the compact layout, or a short row)
-    juce::TextButton scaleButton;       // the key / scale (F5)
-    juce::TextButton trackViewButton;   // 트랙 보기 (F8): on = the track view
-    juce::TextButton macroButton;       // 음정 맞춤 (F4)
+    EditorButton snapMenuButton;    // the snap choice as a menu (the compact layout, or a short row)
+    EditorButton scaleButton;       // the key / scale (F5)
+    EditorButton trackViewButton;   // 트랙 보기 (F8): on = the track view
+    EditorButton macroButton;       // 음정 맞춤 (F4)
     IconButton prevButton, nextButton;
     juce::Label eventLabel;
     IconButton zoomOutButton, zoomInButton;
-    juce::TextButton fitButton, originalButton;
+    EditorButton fitButton, originalButton;
     IconButton closeButton;
     juce::Label bannerLabel;
-    juce::TextButton bannerButton;
+    EditorButton bannerButton;
     NoteEditorView canvas;
     IconButton inspectorFold;
     juce::Label inspectorTitle;
     ChoiceButtons inspectorPage;        // 기본 | 고급
-    juce::Viewport inspectorView;
+    InspectorViewport inspectorView;
     NoteInspector inspector;
     PitchBox pitchBox;                  // (after the inspector: it shows the inspector's values)
     ModalShade shade;

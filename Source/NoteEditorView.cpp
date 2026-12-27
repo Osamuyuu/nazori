@@ -38,6 +38,13 @@ namespace
         l.setInterceptsMouseClicks (false, false);
     }
 
+    /** A caption says in the hint bar what the control beside it says. */
+    void captionOf (juce::Label& caption, const juce::Component& control)
+    {
+        caption.setInterceptsMouseClicks (true, false);
+        setHint (caption, control.getProperties()["hint"].toString());
+    }
+
     float textWidth (const juce::String& s, const juce::Font& f) { return juce::GlyphArrangement::getStringWidth (f, s); }
 
     int buttonWidth (const juce::String& text, float height = 15.0f) { return (int) std::ceil (textWidth (text, uiFont (height, true))) + 18; }
@@ -58,6 +65,18 @@ namespace
         g.setColour (c);
         for (float x = r.getX() - r.getHeight(); x < r.getRight(); x += spacing)
             g.drawLine (x, r.getBottom(), x + r.getHeight(), r.getY(), thickness);
+    }
+
+    /** The colour of the notes' bodies: the track's, as far towards the theme's text colour as it takes to be seen on the panel (a
+        white track in Sakura, a black one in Dark). */
+    juce::Colour noteBodyColour (juce::Colour track)
+    {
+        const auto& p = pal();
+        const auto solid = track.withAlpha (1.0f);
+        for (float t = 0.0f; t < 1.0f; t += 0.05f)
+            if (const auto c = solid.interpolatedWith (p.text, t); contrast (c, p.panel) >= 2.5f)
+                return c;
+        return p.text;
     }
 
     void dashedRect (juce::Graphics& g, juce::Rectangle<float> r, float thickness, float corner)
@@ -431,14 +450,82 @@ namespace
 
     juce::String secondsLabel (double t, double step)
     {
-        const bool negative = t < 0.0;
-        t = std::abs (t);
-        const int minutes = (int) std::floor (t / 60.0);
-        const double s = t - 60.0 * minutes;
-        juce::String sec = step < 0.999 ? juce::String (s, step < 0.0999 ? 2 : 1) : juce::String (juce::roundToInt (s));
-        if (s < 10.0)
-            sec = "0" + sec;
-        return (negative ? "-" : "") + juce::String (minutes) + ":" + sec;
+        // as many decimals as the step has (0.25 s: two), and rounded to them before the minutes are taken off (59.99 s is 1:00)
+        const bool tenths = std::abs (step * 10.0 - std::round (step * 10.0)) < 1.0e-6;
+        const int decimals = step > 0.999 ? 0 : tenths ? 1 : 2, unit = decimals == 0 ? 1 : decimals == 1 ? 10 : 100;
+        const auto n = (juce::int64) std::llround (std::abs (t) * unit), seconds = n / unit;
+        auto s = juce::String (t < 0.0 && n > 0 ? "-" : "") + juce::String (seconds / 60) + ":" + juce::String (seconds % 60).paddedLeft ('0', 2);
+        return decimals == 0 ? s : s + "." + juce::String (n % unit).paddedLeft ('0', decimals);
+    }
+
+    //==============================================================================
+    // typed numbers (the same rules in all sister plug-ins)
+
+    /** What was typed in plain characters: an input method types full-width ones, and there are many kinds of dash. */
+    juce::String plainText (const juce::String& typed)
+    {
+        juce::String out;
+        for (auto p = typed.getCharPointer(); ! p.isEmpty();)
+        {
+            auto c = p.getAndAdvance();
+            if (c >= 0xff01 && c <= 0xff5e)
+                c -= 0xfee0;
+            else if (c == 0x2212 || (c >= 0x2010 && c <= 0x2015))                   // the minus sign, hyphens and dashes
+                c = '-';
+            else if (c == 0x3000 || c == 0x00a0 || c == 0x2009 || c == 0x202f)      // wide, no-break and thin spaces
+                c = ' ';
+            else if (c == 0x266f)
+                c = '#';
+            else if (c == 0x266d)
+                c = 'b';
+            out += c;
+        }
+        return out;
+    }
+
+    /** The first number in a plain text ("1/3" is 1), false: there is none. A comma is a decimal comma; it separates thousands ("1,200",
+        also "1 200") where exactly three digits follow and the value can reach 1000 ('most'), or a decimal point comes after them. */
+    bool readNumber (const juce::String& text, double most, double& value)
+    {
+        const int length = text.length();
+        auto at = [&] (int k) { return k >= 0 && k < length ? text[k] : (juce::juce_wchar) 0; };
+        auto digit = [&] (int k) { return at (k) >= '0' && at (k) <= '9'; };
+        int i = 0;
+        while (i < length && ! digit (i))
+            ++i;
+        if (i == length)
+            return false;
+        // in front of it: the point of ".5", the sign (also of "- 3")
+        const int first = i;
+        const bool pointFirst = at (i - 1) == '.' || at (i - 1) == ',';
+        int before = pointFirst ? i - 2 : i - 1;
+        while (at (before) == ' ' || at (before) == '+')
+            --before;
+        juce::String number (at (before) == '-' ? "-" : "");
+        if (pointFirst)
+            number += "0.";
+        while (digit (i))
+            number += at (i++);
+        if (! pointFirst)
+        {
+            int end = i;
+            if (i - first <= 3 && ! (i - first == 1 && at (first) == '0'))
+                while ((at (end) == ',' || at (end) == ' ') && digit (end + 1) && digit (end + 2) && digit (end + 3) && ! digit (end + 4))
+                    end += 4;
+            const bool pointAfter = at (end) == '.' && digit (end + 1);
+            if (end > i && (pointAfter || most >= 1000.0))
+                for (; i < end; ++i)
+                    if (digit (i))
+                        number += at (i);
+            if ((at (i) == '.' || at (i) == ',') && digit (i + 1))
+            {
+                number += '.';
+                for (++i; digit (i); ++i)
+                    number += at (i);
+            }
+        }
+        value = number.getDoubleValue();
+        return true;
     }
 }
 
@@ -2779,6 +2866,7 @@ void NoteEditorView::endGesture (juce::Point<float> pos, juce::ModifierKeys mods
         return;                             // (an external edit ends with endExternal only)
     dragTo (pos, mods, false);              // the release: the value under the pointer, no further scroll
     finishDrag();
+    saidOver = placeAt (pos);
 }
 
 void NoteEditorView::finishDrag()
@@ -3661,6 +3749,7 @@ void NoteEditorView::setFeedback (const juce::String& text, bool limit)
 {
     feedback = text;
     feedbackIsLimit = limit;
+    saidOver.reset();
     setHint (*this, getFeedback());
     if (onFeedbackChanged)
         onFeedbackChanged();
@@ -3708,7 +3797,7 @@ void NoteEditorView::changed (bool fb)
 
 void NoteEditorView::mouseDown (const juce::MouseEvent& e)
 {
-    if (e.mods.isPopupMenu())
+    if (e.mods.isPopupMenu() || isOtherButton (e))
         return;
     beginGesture (e.position, e.mods, e.getNumberOfClicks());
     // while the button is held, drag events keep coming without a mouse move: the auto-scroll at an edge goes on
@@ -3734,6 +3823,20 @@ void NoteEditorView::mouseMove (const juce::MouseEvent& e)
         hover = text;
         changed (false);
     }
+    // what a drag or a key said was about the thing under the mouse then: over the next one it is over (a notice: once it was read)
+    if (feedback.isEmpty() || isDragging())
+        return;
+    const auto now = placeAt (e.position);
+    if (! saidOver.has_value())
+        saidOver = now;
+    else if (*saidOver != now && getNotice().isEmpty())
+        setFeedback ({}, false);
+}
+
+NoteEditorView::MousePlace NoteEditorView::placeAt (juce::Point<float> p) const
+{
+    const auto h = hitAt (p);
+    return { h.note, h.area, plotArea().contains (p) ? 1 : stripArea().contains (p) ? 2 : rulerArea().contains (p) ? 3 : 0 };
 }
 
 void NoteEditorView::mouseExit (const juce::MouseEvent&)
@@ -3871,6 +3974,13 @@ juce::MouseCursor NoteEditorView::cursorAt (juce::Point<float> pos) const
 
 void NoteEditorView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
+    // sideways (a tilting wheel, two fingers): along the time. With a key for it either direction does the same (a Mac makes the wheel
+    // go sideways while Shift is held)
+    if (std::abs (w.deltaX) > std::abs (w.deltaY) && ! e.mods.isCommandDown() && ! e.mods.isAltDown())
+    {
+        scrollTime (-(double) w.deltaX * 4.0 * 0.15 * (double) plotArea().getWidth() / pxPerSec);
+        return;
+    }
     const float dy = w.deltaY != 0.0f ? w.deltaY : w.deltaX;
     if (dy == 0.0f)
         return;
@@ -4134,7 +4244,7 @@ void NoteEditorView::paintNotes (juce::Graphics& g, juce::Rectangle<float> plot,
     g.fillPath (ghostShapes);
 
     // blobs
-    const auto colour = context.noteColour;
+    const auto colour = noteBodyColour (context.noteColour);
     const int first = firstVisibleNote (e, uLeft);
     juce::Path fills, hoverFill, connectors;
     for (int i = juce::jmax (0, first - 1); i < (int) e.notes.size(); ++i)
@@ -4670,13 +4780,15 @@ void NoteEditorView::paintRuler (juce::Graphics& g, juce::Rectangle<float> ruler
         }
     const double uLeft = timeForX (ruler.getX()), uRight = timeForX (ruler.getRight());
     // labels in song time (the event starts at songStart)
-    const double first = std::ceil ((e->songStart + uLeft) / step) * step;
     juce::Graphics::ScopedSaveState save (g);
     g.reduceClipRegion (ruler.getSmallestIntegerContainer());
     g.setColour (p.panelLine);
     g.drawHorizontalLine (juce::roundToInt (ruler.getY()), ruler.getX(), ruler.getRight());
-    for (double s = first; s - e->songStart <= uRight; s += step)
+    for (auto k = (juce::int64) std::ceil ((e->songStart + uLeft) / step - 1.0e-6);; ++k)
     {
+        const double s = (double) k * step;     // (not one step after the other: the rounding would add up)
+        if (s - e->songStart > uRight)
+            break;
         const float x = xForTime (s - e->songStart);
         if (x > paintTo || x + 100.0f < paintFrom)
             continue;                       // (a label is at most 80 px wide)
@@ -4706,24 +4818,37 @@ ValueField::ValueField()
 
 void ValueField::mouseDown (const juce::MouseEvent& e)
 {
-    startY = e.position.y;
+    held = ! isOtherButton (e);
+    lastY = e.position.y;
+    moved = 0.0f;
     dragging = false;
 }
 
 void ValueField::mouseDrag (const juce::MouseEvent& e)
 {
-    if (! isEnabled() || isBeingEdited())
+    if (! held || ! isEnabled() || isBeingEdited())
         return;
-    const float dy = startY - e.position.y;
+    const float dy = lastY - e.position.y;
     if (! dragging && std::abs (dy) < 3.0f)
         return;
     dragging = true;
+    // each movement counts by the keys held during it: one pressed or let go of in the middle of a drag makes no jump
+    lastY = e.position.y;
+    moved += dy * (isFineKeyDown (e) ? kFine : 1.0f);
     if (onDrag)
-        onDrag (dy, e.mods.isShiftDown());
+        onDrag (moved, false);
+}
+
+void ValueField::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (! isOtherButton (e))
+        juce::Label::mouseDoubleClick (e);
 }
 
 void ValueField::mouseUp (const juce::MouseEvent& e)
 {
+    if (! std::exchange (held, false))
+        return;
     if (dragging)
     {
         dragging = false;
@@ -4891,6 +5016,17 @@ NoteInspector::NoteInspector (NoteEditorView& c)
     setHint (attackReach, ko (u8"이 음에서 낼 수 있는 어택 빠르기 (음 시작의 자음·숨은 그대로 두고 0.5 ~ 2배까지). 범위 없음: 그대로 낼 수 있는 빠르기가 없음"));
     setHint (detailValue, ko (u8"디테일 — 이 음만 기준의 비브라토·잔떨림을 옮겨오는 정도 (0 ~ 100 %, 자동 = 디테일 노브)"));
     setHint (muteButton, ko (u8"음소거 — 이 음을 재생하지 않습니다 (볼륨 도구로 음을 두 번 클릭해도 됩니다)"));
+    for (auto [caption, value] : std::initializer_list<std::pair<juce::Label*, juce::Component*>> {
+             { &pitchLabel, &pitchValue }, { &centLabel, &centValue }, { &timingLabel, &timingValue }, { &lengthLabel, &lengthValue },
+             { &driftLabel, &driftValue }, { &vibratoLabel, &vibratoValue }, { &pitchStrengthLabel, &pitchStrengthValue },
+             { &timingStrengthLabel, &timingStrengthValue }, { &gainLabel, &gainValue }, { &formantLabel, &formantValue },
+             { &transitionLabel, &transitionValue }, { &attackLabel, &attackValue }, { &detailLabel, &detailValue } })
+        captionOf (*caption, *value);
+    for (auto* l : { &originalLabel, &autoLabel, &emptyLabel, &gatedNote })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (originalLabel, ko (u8"원래 — 녹음된 음높이 (음 이름 + 센트)"));
+    setHint (autoLabel, ko (u8"자동 — 자동 보정이 맞춘 음높이, 손으로 고치기 전 (음 이름 + 센트)"));
+    setHint (emptyLabel, ko (u8"속성 — 고른 음의 값이 나오는 곳입니다. 음을 누르면 고르고, Shift+클릭은 거기까지, Ctrl+클릭은 하나씩 더합니다"));
     muteButton.setButtonText (ko (u8"음소거"));
     muteButton.setClickingTogglesState (true);
     muteButton.onClick = [this]
@@ -5186,6 +5322,7 @@ void NoteInspector::refreshValues()
                                   : transitionRefusal());
     transitionReach.setVisible (page == 1 && transitionReach.getText().isNotEmpty() && canvas.hasFeature (feature::transition));
     setHint (transitionValue, legato > 0 && transitions == 0 ? transitionRefusal() : transitionHint());
+    captionOf (transitionLabel, transitionValue);
     // (the model's reach of each selected note: EditView's, else asked now, on this page only). A note that takes no
     // attack anchor ([1, 1]) or whose range is empty (computed, nothing reachable) does not narrow the others'
     double reachLo = range::attackMin, reachHi = range::attackMax;
@@ -5443,7 +5580,7 @@ void NoteInspector::dragValue (int row, float pixels, bool fine)
     }
     else if (canvas.externalBase() == nullptr)
         return;                             // Esc, an undo or another event ended it: the held button moves nothing any more
-    const double scale = fine ? 0.25 : 1.0;
+    const double scale = fine ? (double) ValueField::kFine : 1.0;
     const double steps = (double) juce::roundToInt ((double) pixels * scale);
     const bool linked = link;
     switch (row)
@@ -5591,19 +5728,22 @@ void NoteInspector::typed (int row, const juce::String& rawText)
             return;
         }
     }
-    const auto text = rawText.trim().replace (ko (u8"−"), "-");
+    const auto text = plainText (rawText).trim();
     const auto* e = canvas.shownEdit();
     if (e == nullptr || notes.empty())
         return;
     const juce::ScopedValueSetter<const std::vector<int>*> scope (typedFor, &notes, nullptr);
     const bool autoWord = text.isEmpty() || text == ko (u8"자동");
-    const double number = text.retainCharacters ("0123456789.-+").getDoubleValue();
+    // (how far the values go: +-1200 cents, +-1000 ms, else some hundreds)
+    const double most = row == rowPitch || row == rowCents ? kMaxPitchCents : row == rowTiming ? kMaxMoveSeconds * 1000.0 : 0.0;
+    double number = 0.0;
+    const bool read = readNumber (text, most, number);
     const auto unread = [this, row]
     {
         canvas.showNotice (row == rowPitch ? ko (u8"음 이름을 읽지 못해 바꾸지 않았습니다 — 예: A4, A4 +20, +1 (반음), -30c")
                                            : ko (u8"숫자를 읽지 못해 바꾸지 않았습니다"));
     };
-    if (! autoWord && ! text.containsAnyOf ("0123456789"))
+    if (! autoWord && ! read)
     {
         unread();
         refresh();
@@ -5621,7 +5761,7 @@ void NoteInspector::typed (int row, const juce::String& rawText)
             // "A4 +3" / "a#3 -20": absolute; "+2" / "-1": semitones added; "+30c" / "-5¢": cents added
             // (the 센트 field below: cents from the note's name)
             const auto lower = text.toLowerCase();
-            const bool cents = lower.endsWithChar ('c') || text.endsWith (ko (u8"¢")) || lower.endsWith ("cent");
+            const bool cents = lower.endsWithChar ('c') || text.endsWith (ko (u8"¢")) || lower.endsWith ("cent") || text.endsWith (ko (u8"센트"));
             if (text.startsWithChar ('+') || text.startsWithChar ('-'))
             {
                 const double add = cents ? number : 100.0 * number;
@@ -5661,7 +5801,8 @@ void NoteInspector::typed (int row, const juce::String& rawText)
                 break;
             }
             const int octave = octaveText.getIntValue();
-            const double off = rest.substring (octaveText.length()).retainCharacters ("0123456789.-+").getDoubleValue();
+            double off = 0.0;
+            readNumber (rest.substring (octaveText.length()), most, off);
             const double centre = 100.0 * (double) ((octave + 1) * 12 + pc) + off;
             sendChange ([this, centre] (NoteChange& ch, const EditNote& n)
             {
@@ -6018,6 +6159,8 @@ PitchBox::PitchBox (NoteInspector& i) : down (IconButton::Icon::minus), up (Icon
     setHint (cents, ko (u8"센트 — 고른 음이 음 이름에서 벗어난 정도 (100센트 = 반음). 위아래로 끌면 1센트씩, 두 번 클릭해 입력: 0, -12, +30"));
     setHint (down, ko (u8"고른 음 1센트 내리기 (Shift+클릭: 10센트) — 키는 Alt+↓ 1센트, Shift+↓ 10센트"));
     setHint (up, ko (u8"고른 음 1센트 올리기 (Shift+클릭: 10센트) — 키는 Alt+↑ 1센트, Shift+↑ 10센트"));
+    name.setInterceptsMouseClicks (true, false);
+    setHint (name, ko (u8"고른 음의 이름 — 오른쪽 칸은 거기서 벗어난 정도입니다 (100센트 = 반음)"));
     refresh();
 }
 
@@ -6377,6 +6520,48 @@ namespace
     }
 }
 
+AmountSlider::AmountSlider()
+{
+    setVelocityModeParameters (1.0, 1, 0.0, false);         // (no mode of JUCE's own for a drag with Ctrl)
+}
+
+void AmountSlider::mouseDown (const juce::MouseEvent& e)
+{
+    held = ! isOtherButton (e);
+    if (! held)
+        return;
+    last = fed = e.position;
+    juce::Slider::mouseDown (e);
+}
+
+void AmountSlider::mouseDrag (const juce::MouseEvent& e)
+{
+    if (! held)
+        return;
+    fed += (e.position - last) * (isFineKeyDown (e) ? ValueField::kFine : 1.0f);
+    last = e.position;
+    juce::Slider::mouseDrag (e.withNewPosition (fed));
+}
+
+void AmountSlider::mouseUp (const juce::MouseEvent& e)
+{
+    if (std::exchange (held, false))
+        juce::Slider::mouseUp (e);
+}
+
+void AmountSlider::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (held || e.mods.isAnyMouseButtonDown() || ! isEnabled())
+        return;
+    const float turned = (std::abs (w.deltaX) > std::abs (w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f);
+    if (! juce::exactlyEqual (getValue(), leftAt))          // (moved in another way since)
+        place = getValue();
+    const double range = getMaximum() - getMinimum();
+    place = juce::jlimit (getMinimum(), getMaximum(), place + 0.15 * range * (double) (turned * (isFineKeyDown (e) ? ValueField::kFine : 1.0f)));
+    setValue (place, juce::sendNotificationSync);
+    leftAt = getValue();
+}
+
 PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
     : targetChoice ({ ko (u8"반음"), ko (u8"스케일"), ko (u8"기준 음") }), scopeChoice ({ ko (u8"선택한 음"), ko (u8"모든 음") }),
       canvas (c)
@@ -6414,6 +6599,14 @@ PitchMacroPanel::PitchMacroPanel (NoteEditorView& c)
     setHint (includeEdited, ko (u8"손으로 고친 음도 포함 — 끄면 음높이·흔들림을 손으로 바꾼 음은 그대로 둡니다"));
     setHint (applyButton, ko (u8"적용 — 미리 보이는 결과를 한 단계로 적용합니다 (Ctrl+Z로 되돌림)"));
     setHint (cancelButton, ko (u8"취소 — 아무것도 바꾸지 않고 닫습니다"));
+    for (auto [caption, control] : std::initializer_list<std::pair<juce::Label*, juce::Component*>> {
+             { &centreLabel, &centreSlider }, { &centreValue, &centreSlider }, { &driftLabel, &driftSlider }, { &driftValue, &driftSlider },
+             { &targetLabel, &targetChoice }, { &scopeLabel, &scopeChoice } })
+        captionOf (*caption, *control);
+    for (auto* l : { &title, &countLabel })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (title, ko (u8"음정 맞춤 — 음들의 음높이 가운데와 흔들림을 한 번에 맞춥니다. 결과가 미리 보이고, [적용]을 눌러야 남습니다"));
+    setHint (countLabel, ko (u8"[적용]을 누르면 바뀌는 음의 수"));
     for (auto* comp : std::initializer_list<juce::Component*> { &title, &centreLabel, &centreSlider, &centreValue, &driftLabel,
                                                                &driftSlider, &driftValue, &targetLabel, &targetChoice, &scopeLabel,
                                                                &scopeChoice, &includeEdited, &countLabel, &applyButton, &cancelButton })
@@ -6621,7 +6814,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     styleText (suggestionLabel, 15.0f);
     for (int k = 0; k < 12; ++k)
     {
-        auto* b = keyButtons.add (new juce::TextButton (keyName (k)));
+        auto* b = keyButtons.add (new EditorButton (keyName (k)));
         b->onClick = [this, k]
         {
             current.key = k;
@@ -6630,7 +6823,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
             refresh();
         };
         addAndMakeVisible (b);
-        auto* d = degreeButtons.add (new juce::TextButton (juce::String (k + 1)));
+        auto* d = degreeButtons.add (new EditorButton (juce::String (k + 1)));
         d->onClick = [this, k]
         {
             if (k == 0)
@@ -6642,7 +6835,7 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     }
     for (int i = 0; i < 3; ++i)
     {
-        auto* b = suggestionButtons.add (new juce::TextButton());
+        auto* b = suggestionButtons.add (new EditorButton());
         b->onClick = [this, i]
         {
             if (i < (int) seen.size())
@@ -6681,6 +6874,19 @@ ScaleChooser::ScaleChooser (NoteEditorView& c, EditorActions& a) : canvas (c), a
     setHint (noneButton, ko (u8"스케일 없음 — 음 칸을 반음으로만 보여 주고, 맞춤 '스케일'은 반음처럼 됩니다"));
     setHint (applyButton, ko (u8"적용 — 고른 스케일을 정합니다 (음 칸의 음영, 맞춤 '스케일', 음정 맞춤에 쓰임; Ctrl+Z로 되돌림)"));
     setHint (cancelButton, ko (u8"취소 — 스케일을 바꾸지 않고 닫습니다"));
+    const auto keyHint = ko (u8"으뜸음 — 음계가 시작하는 음을 고릅니다 (C = 도)"),
+               degreeHint = ko (u8"음 — 사용자 지정 스케일에 넣을 음을 눌러 켜고 끕니다 (첫 음은 으뜸음이라 늘 켜져 있음)");
+    for (auto* b : keyButtons)
+        setHint (*b, keyHint);
+    for (auto* b : degreeButtons)
+        setHint (*b, degreeHint);
+    captionOf (typeLabel, typeButton);
+    captionOf (suggestionLabel, suggestButton);
+    for (auto* l : { &title, &keyLabel, &degreesLabel })
+        l->setInterceptsMouseClicks (true, false);
+    setHint (title, ko (u8"스케일 — 지금 고른 조와 음계. 괄호 안의 센트는 기준 트랙의 조율이 어긋난 정도입니다"));
+    setHint (keyLabel, keyHint);
+    setHint (degreesLabel, degreeHint);
     for (auto* comp : std::initializer_list<juce::Component*> { &title, &keyLabel, &typeLabel, &typeButton, &suggestButton,
                                                                &suggestionLabel, &noneButton, &applyButton, &cancelButton })
         addAndMakeVisible (comp);
@@ -7034,7 +7240,7 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
 {
     for (int i = 0; i < kNumEditTools; ++i)
     {
-        auto* b = toolButtons.add (new juce::TextButton (toolName ((EditTool) i)));
+        auto* b = toolButtons.add (new EditorButton (toolName ((EditTool) i)));
         b->setClickingTogglesState (false);
         b->onClick = [this, i] { canvas.setTool ((EditTool) i); };
         setHint (*b, toolHint ((EditTool) i));
@@ -7165,6 +7371,8 @@ NoteEditorPanel::NoteEditorPanel (EditorActions& a)
     setHint (macroButton, ko (u8"음정 맞춤 — 선택한 음(없으면 모든 음)의 음높이 가운데와 흔들림을 한 번에 맞춥니다 (미리 보고 적용)"));
     setHint (inspectorPage, ko (u8"속성 — 기본: 음높이·박자·흔들림·비브라토·강도 / 고급: 볼륨·포먼트·전환 속도·어택·디테일"));
     styleText (inspectorTitle, 15.0f, true);
+    inspectorTitle.setInterceptsMouseClicks (true, false);
+    setHint (inspectorTitle, ko (u8"고른 음의 수 — 속성의 값을 바꾸면 고른 음이 모두 바뀝니다 (Ctrl+A: 모든 음 고르기)"));
 
     for (auto* c : std::initializer_list<juce::Component*> {
              &snapLabel, &snapChoice, &prevButton, &eventLabel, &nextButton, &zoomOutButton, &zoomInButton, &fitButton,

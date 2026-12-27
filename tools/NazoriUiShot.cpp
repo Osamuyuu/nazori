@@ -5412,6 +5412,554 @@ static void noteEditorChangeTests (const String& prefix, Component& frame, MainV
 }
 
 //==============================================================================
+/** What the hands do in the note editor and what it answers (window hunt W2, W3, W5, W6, W10, W12, W14): numbers as people type them,
+    the mouse's other buttons, the keys for fine movement, the wheel, a hint on everything, the hint bar after a drag, the ruler's times
+    and the colour a track gives its notes. */
+static void noteEditorInputTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                                  const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                                  const CheckFn& checkFn)
+{
+    say ("the note editor's input");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    auto& panel = view.getNotePanel();
+    auto& canvas = panel.canvas;
+    auto& insp = panel.inspector;
+    SharedResourcePointer<ThemeManager> theme;
+    auto refresh = [&] { view.setState (model.state); settle(); };
+    auto begin = [&] (const FakeEvent& e, std::vector<FakeEvent> others = {})
+    {
+        canvas.cancelGesture();
+        panel.setTrackView (false);
+        model.decorate = nullptr;
+        model.state = sampleState();
+        model.state.params.pitchAmount = 0.7;
+        model.state.params.timingAmount = 0.8;
+        model.state.params.link = false;
+        model.state.features = feature::all;
+        model.startEditing (e, std::move (others));
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+        refresh();
+        canvas.setTool (EditTool::select);
+        canvas.setSnap (SnapMode::semitone);
+        canvas.setSelection ({});
+        canvas.fitEvent();
+        refresh();
+    };
+    auto shown = [&] () -> const EditView& { return *canvas.shownEdit(); };
+    auto change = [&] { return model.lastApplied.changes.empty() ? NoteChange() : model.lastApplied.changes[0]; };
+    auto listed = [] (const std::vector<int>& v)
+    {
+        StringArray s;
+        for (int i : v)
+            s.add (String (i));
+        return "[" + s.joinIntoString (" ") + "]";
+    };
+    const ModifierKeys none, shift (ModifierKeys::shiftModifier), ctrl (ModifierKeys::ctrlModifier), cmd (ModifierKeys::commandModifier),
+                       alt (ModifierKeys::altModifier);
+    const int left = ModifierKeys::leftButtonModifier, right = ModifierKeys::rightButtonModifier, middle = ModifierKeys::middleButtonModifier;
+    auto src = Desktop::getInstance().getMainMouseSource();
+    int64 clock = Time::currentTimeMillis();
+    auto mouse = [&] (Component& c, Point<float> at, Point<float> down, int mods, int clicks = 1, bool dragged = false)
+    {
+        const Time t (++clock);
+        return MouseEvent (src, at, ModifierKeys (mods), MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation,
+                           MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &c, &c, t, down, t, clicks, dragged);
+    };
+    auto asComponent = [] (Component& c) -> Component& { return c; };
+    auto wheel = [&] (Component& c, Point<float> at, ModifierKeys mods, float dx, float dy)
+    {
+        MouseWheelDetails w;
+        w.deltaX = dx;
+        w.deltaY = dy;
+        w.isReversed = w.isSmooth = w.isInertial = false;
+        c.mouseWheelMove (mouse (c, at, at, mods.getRawFlags(), 0), w);
+    };
+
+    //------------------------------------------------------------------ W5: the range of Shift+click after a split before it
+    {
+        begin (sampleEvent());
+        auto click = [&] (int i, ModifierKeys mods = {})
+        {
+            const auto c = canvas.noteBox (i).getCentre();
+            canvas.beginGesture (c, mods);
+            canvas.endGesture (c, mods);
+            refresh();
+        };
+        click (4);
+        canvas.setTool (EditTool::split);
+        click (1);
+        canvas.setTool (EditTool::select);
+        click (7, shift);
+        check ("Shift+click after a split before the note clicked first: the range begins at that note, not at its old place in the row",
+               canvas.getSelection() == std::vector<int> { 5, 6, 7 }, listed (canvas.getSelection()));
+    }
+
+    //------------------------------------------------------------------ W6: what a drag said is over with the next note
+    {
+        begin (sampleEvent());
+        canvas.setTool (EditTool::pitch);
+        auto over = [&] (Point<float> p) { canvas.mouseMove (mouse (canvas, p, p, 0, 0)); return canvas.getFeedback(); };
+        const auto from = canvas.noteBox (3).getCentre();
+        const auto to = from.translated (0.0f, -2.0f * canvas.laneHeight());
+        over (from);
+        canvas.beginGesture (from, none);
+        canvas.dragGesture (to, none);
+        refresh();
+        canvas.endGesture (to, none);
+        refresh();
+        const auto dragged = canvas.getFeedback();
+        const auto still = over (to.translated (1.0f, 0.0f));
+        const auto other = over (canvas.noteBox (5).getCentre());
+        const auto wanted = canvas.hoverHintAt (canvas.noteBox (5).getCentre());
+        const auto back = over (canvas.noteBox (3).getCentre());
+        check ("the hint bar after a drag: its result while the mouse stays on the note, the next note's own hint over that one",
+               dragged.contains (ko (u8"원래보다")) && still == dragged && other == wanted && wanted.isNotEmpty() && back != dragged,
+               dragged + " | " + still + " | " + other);
+        // a notice of a moment ago is read to its end
+        canvas.showNotice (ko (u8"아무것도 바꾸지 않았습니다"));
+        over (canvas.noteBox (3).getCentre());
+        const auto kept = over (canvas.noteBox (6).getCentre());
+        check ("... a notice that has just been said stays, whatever the mouse is over", kept == ko (u8"아무것도 바꾸지 않았습니다"), kept);
+        canvas.setTool (EditTool::select);
+    }
+
+    //------------------------------------------------------------------ W14: the wheel sideways
+    {
+        begin (sampleEvent());
+        canvas.zoomTime (4.0, canvas.plotArea().getCentreX());
+        canvas.scrollTime (1.0);
+        const auto at = canvas.plotArea().getCentre();
+        StringArray bad;
+        auto turn = [&] (const String& what, ModifierKeys mods, float dx, float dy, int time, int pitch, int zoom = 0)
+        {
+            const double u0 = canvas.viewStart(), c0 = canvas.topCents(), z0 = canvas.pixelsPerSecond();
+            wheel (canvas, at, mods, dx, dy);
+            const double u = canvas.viewStart() - u0, c = canvas.topCents() - c0, z = canvas.pixelsPerSecond() - z0;
+            auto sign = [] (double v) { return v > 1.0e-9 ? 1 : v < -1.0e-9 ? -1 : 0; };
+            if ((zoom == 0 && sign (u) != time) || sign (c) != pitch || sign (z) != zoom)
+                bad.add (what + ": time " + String (u, 3) + " s, pitch " + String (c, 0) + " cents, zoom " + String (z, 1));
+        };
+        turn ("sideways to the left", none, 0.2f, 0.0f, -1, 0);
+        turn ("sideways to the right", none, -0.2f, 0.0f, 1, 0);
+        turn ("slanted, more sideways", none, -0.2f, 0.05f, 1, 0);
+        turn ("slanted, more up", none, 0.05f, 0.2f, 0, 1);
+        turn ("up", none, 0.0f, 0.2f, 0, 1);
+        turn ("Shift, down", shift, 0.0f, -0.2f, 1, 0);
+        turn ("Shift, as a Mac sends it", shift, -0.2f, 0.0f, 1, 0);
+        turn ("Ctrl, up", cmd, 0.0f, 0.2f, 0, 0, 1);
+        check ("the wheel turned or swiped sideways moves the view in time, up and down in pitch; with Shift and Ctrl as before",
+               bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+
+    //------------------------------------------------------------------ W10: numbers as they are typed
+    {
+        StringArray bad;
+        struct Typed { ValueField* field; const char* text; double want; const char* what; };
+        const double nothing = -1.0e9;
+        int page = 0;
+        const Typed cases[] = {
+            // the gain: -60 .. +12 dB
+            { &insp.gainValue, u8"-1,5", -1.5, "dB" }, { &insp.gainValue, u8"−6", -6.0, "dB" }, { &insp.gainValue, u8"–5", -5.0, "dB" },
+            { &insp.gainValue, u8"—5", -5.0, "dB" }, { &insp.gainValue, u8"－３", -3.0, "dB" }, { &insp.gainValue, u8"＋３．５", 3.5, "dB" },
+            { &insp.gainValue, u8"１０", 10.0, "dB" }, { &insp.gainValue, u8"1/3", 1.0, "dB" }, { &insp.gainValue, u8"4:1", 4.0, "dB" },
+            { &insp.gainValue, u8"3 4", 3.0, "dB" }, { &insp.gainValue, u8"2~5", 2.0, "dB" }, { &insp.gainValue, u8"0,125", 0.1, "dB" },
+            { &insp.gainValue, u8"-1,500", -1.5, "dB" }, { &insp.gainValue, u8"약 2 dB", 2.0, "dB" },
+            { &insp.gainValue, u8"-1.5 dB", -1.5, "dB" }, { &insp.gainValue, u8"+3 dB", 3.0, "dB" }, { &insp.gainValue, u8"-6", -6.0, "dB" },
+            { &insp.gainValue, u8"- 5", -5.0, "dB" }, { &insp.gainValue, u8".5", 0.5, "dB" }, { &insp.gainValue, u8"-,5", -0.5, "dB" },
+            { &insp.gainValue, u8"-", nothing, "dB" }, { &insp.gainValue, u8"dB", nothing, "dB" }, { &insp.gainValue, u8",", nothing, "dB" },
+            { &insp.formantValue, u8"+120", 120.0, "c" }, { &insp.formantValue, u8"–50c", -50.0, "c" }, { &insp.formantValue, u8"１２０", 120.0, "c" },
+            // the time: +-1000 ms
+            { &insp.timingValue, u8"12,5", 12.5, "ms" }, { &insp.timingValue, u8"-1,5", -1.5, "ms" }, { &insp.timingValue, u8"+20 ms", 20.0, "ms" },
+            { &insp.timingValue, u8"0,125", 0.125, "ms" }, { &insp.timingValue, u8"–8", -8.0, "ms" }, { &insp.timingValue, u8"15/20", 15.0, "ms" },
+            { &insp.lengthValue, u8"97,5 %", 97.5, "%" }, { &insp.lengthValue, u8"９５％", 95.0, "%" }, { &insp.lengthValue, u8"98", 98.0, "%" },
+            { &insp.driftValue, u8"62,5", 62.5, "%" }, { &insp.driftValue, u8"100 %", 100.0, "%" }, { &insp.vibratoValue, u8"１２０", 120.0, "%" },
+            { &insp.pitchStrengthValue, u8"62,5 %", 62.5, "%" }, { &insp.timingStrengthValue, u8"40", 40.0, "%" }, { &insp.detailValue, u8"37,5", 37.5, "%" },
+            { &insp.transitionValue, u8"150", 150.0, "%" },
+            // cents: +-1200
+            { &insp.centValue, u8"12,5", 12.5, "c" }, { &insp.centValue, u8"−7", -7.0, "c" }, { &insp.centValue, u8"+30", 30.0, "c" },
+            { &insp.centValue, u8"20-30", 20.0, "c" }, { &insp.centValue, u8"없음", nothing, "c" },
+            // the pitch: a name with cents, semitones, cents
+            { &insp.pitchValue, u8"A4 +20", 6920.0, "" }, { &insp.pitchValue, u8"A4 –20", 6880.0, "" }, { &insp.pitchValue, u8"Ａ４　＋２０", 6920.0, "" },
+            { &insp.pitchValue, u8"a4 12,5", 6912.5, "" }, { &insp.pitchValue, u8"g♯4", 6800.0, "" }, { &insp.pitchValue, u8"B♭4", 7000.0, "" },
+            { &insp.pitchValue, u8"bb4", 7000.0, "" }, { &insp.pitchValue, u8"a#4 -20", 6980.0, "" }, { &insp.pitchValue, u8"A4 5/7", 6905.0, "" },
+            { &insp.pitchValue, u8"hello", nothing, "" }, { &insp.pitchValue, u8"12", nothing, "" } };
+        for (const auto& c : cases)
+        {
+            begin (sampleEvent());
+            page = c.field == &insp.gainValue || c.field == &insp.formantValue || c.field == &insp.detailValue || c.field == &insp.transitionValue ? 1 : 0;
+            insp.setPage (page);
+            const int note = c.field == &insp.transitionValue ? 4 : 5;
+            int index = note;
+            if (c.field == &insp.transitionValue)
+                for (index = 1; index < (int) shown().notes.size() && ! (shown().notes[(size_t) index].softBefore && shown().notes[(size_t) index].transitionWorks);)
+                    ++index;
+            canvas.setSelection ({ index });
+            refresh();
+            const auto n = shown().notes[(size_t) index];
+            const int edits = model.applyCalls;
+            model.lastApplied = {};
+            c.field->onTyped (ko (c.text));
+            const auto ch = change();
+            double got = nothing;
+            if (model.applyCalls > edits && ! model.lastApplied.changes.empty())
+                got = c.field == &insp.gainValue ? ch.gainDb : c.field == &insp.formantValue ? ch.formantCents
+                      : c.field == &insp.timingValue ? (ch.onsetOut - n.autoU0) * 1000.0
+                      : c.field == &insp.lengthValue ? (ch.endOut - n.u0) / (n.autoU1 - n.autoU0) * 100.0
+                      : c.field == &insp.driftValue ? ch.driftPct : c.field == &insp.vibratoValue ? ch.vibratoPct
+                      : c.field == &insp.pitchStrengthValue ? ch.pitchStrength * 100.0 : c.field == &insp.timingStrengthValue ? ch.timingStrength * 100.0
+                      : c.field == &insp.detailValue ? ch.detail * 100.0 : c.field == &insp.transitionValue ? ch.transitionIn * 100.0
+                      : c.field == &insp.centValue ? ch.centre - 100.0 * std::round ((double) n.centre / 100.0) : ch.centre;
+            // (a whole number of tenths of a dB, of cents of formant: as they are stored)
+            if (std::abs (got - c.want) > 0.02)
+                bad.add ("\"" + ko (c.text) + "\" " + (got == nothing ? String ("nothing") : String (got, 3)) + " for " + (c.want == nothing ? String ("nothing") : String (c.want, 3)) + " " + c.what);
+        }
+        insp.setPage (0);
+        check ("typed numbers: decimal commas, every kind of dash, full-width characters; the first number counts, no digits are glued together; "
+               "without a number nothing changes", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        // a thousands separator only where a value can reach 1000: the time (+-1000 ms) and cents (+-1200)
+        StringArray bad;
+        begin (sampleEvent());
+        canvas.setSelection ({ 5 });
+        refresh();
+        const double centre = 100.0 * std::round (shown().notes[5].centre / 100.0);
+        auto cents = [&] (const char* text) { model.lastApplied = {}; insp.centValue.onTyped (ko (text)); const double c = change().centre - centre; model.undo(); refresh(); return c; };
+        for (const auto& [text, want] : { std::pair<const char*, double> { u8"1,100", 1100.0 }, { u8"1 100", 1100.0 }, { u8"-1,100", -1100.0 }, { u8"1,100.5", 1100.5 },
+                                          { u8"0,125", 0.125 }, { u8"1,25", 1.25 }, { u8"1,1000", 1.1 } })
+            if (const double got = cents (text); std::abs (got - want) > 0.02)
+                bad.add (ko (text) + ": " + String (got, 3));
+        check ("a comma with three digits behind it is a thousands separator where the values reach 1000", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+
+    //------------------------------------------------------------------ the mouse: its other buttons, the keys for fine movement, the wheel
+    {
+        StringArray bad;
+        begin (sampleEvent());
+        auto& f = insp.centValue;
+        const Point<float> p (20.0f, 10.0f);
+        auto dragOf = [&] (int button, std::vector<std::pair<float, int>> steps)        // each: how far up from the press, the modifiers
+        {
+            begin (sampleEvent());
+            canvas.setSelection ({ 5 });
+            refresh();
+            const double was = shown().notes[5].centre;
+            const int edits = model.applyCalls;
+            f.mouseDown (mouse (f, p, p, button));
+            for (const auto& [up, mods] : steps)
+            {
+                f.mouseDrag (mouse (f, p.translated (0.0f, -up), p, button | mods, 1, true));
+                refresh();
+            }
+            f.mouseUp (mouse (f, p.translated (0.0f, -steps.back().first), p, button, 1, true));
+            refresh();
+            return model.applyCalls == edits ? 0.0 : change().centre - was;
+        };
+        auto expect = [&] (const String& what, double got, double want) { if (std::abs (got - want) > 0.6) bad.add (what + ": " + String (got, 1) + " for " + String (want, 1)); };
+        expect ("left", dragOf (left, { { 40.0f, 0 } }), 40.0);
+        expect ("right", dragOf (right, { { 40.0f, 0 } }), 0.0);
+        expect ("middle", dragOf (middle, { { 40.0f, 0 } }), 0.0);
+        for (const auto& [name, mods] : { std::pair<const char*, int> { "Shift", ModifierKeys::shiftModifier }, { "Ctrl", ModifierKeys::ctrlModifier }, { "Cmd", ModifierKeys::commandModifier } })
+            expect (name, dragOf (left, { { 40.0f, mods } }), 10.0);
+        expect ("Shift pressed after 40", dragOf (left, { { 40.0f, 0 }, { 40.0f, ModifierKeys::shiftModifier }, { 60.0f, ModifierKeys::shiftModifier } }), 45.0);
+        expect ("Shift let go after 40", dragOf (left, { { 40.0f, ModifierKeys::shiftModifier }, { 40.0f, 0 }, { 60.0f, 0 } }), 30.0);
+        check ("a value box is dragged with the left button only; Shift, Ctrl and Cmd are fine movement, and pressing or letting go of one never makes the value jump",
+               bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+    {
+        StringArray bad;
+        begin (sampleEvent());
+        canvas.setSelection ({ 5 });
+        refresh();
+        auto& f = insp.centValue;
+        const Point<float> p (20.0f, 10.0f);
+        for (int button : { right, middle })
+        {
+            asComponent (f).mouseDoubleClick (mouse (f, p, p, button, 2));
+            if (f.isBeingEdited())
+                bad.add (String (button == right ? "right" : "middle") + " double click opens a box");
+            f.hideEditor (true);
+        }
+        asComponent (f).mouseDoubleClick (mouse (f, p, p, left, 2));
+        if (! f.isBeingEdited())
+            bad.add ("a left double click opens none");
+        f.hideEditor (true);
+        // the buttons of the editor and its panels
+        struct Pressed : Button::Listener
+        {
+            void buttonClicked (Button*) override { ++clicks; }
+            int clicks = 0;
+        };
+        int seen = 0;
+        std::function<void (Component&)> press = [&] (Component& c)
+        {
+            for (auto* child : c.getChildren())
+                press (*child);
+            auto* b = dynamic_cast<Button*> (&c);
+            if (b == nullptr || dynamic_cast<ChoiceButtons*> (c.getParentComponent()) != nullptr || dynamic_cast<IconButton*> (&c) != nullptr)
+                return;                                 // (those two kinds are the window's, not the editor's)
+            ++seen;
+            Pressed pressed;
+            const bool on = b->isEnabled(), visible = b->isVisible();
+            b->setEnabled (true);
+            b->setVisible (true);
+            const auto action = std::exchange (b->onClick, nullptr);
+            const bool toggles = b->getClickingTogglesState();
+            b->setClickingTogglesState (false);
+            b->addListener (&pressed);
+            const auto at = c.getLocalBounds().getCentre().toFloat();
+            for (int button : { right, middle })
+            {
+                c.mouseDown (mouse (c, at, at, button));
+                c.mouseUp (mouse (c, at, at, button));
+            }
+            const int wrong = pressed.clicks;
+            c.mouseDown (mouse (c, at, at, left));
+            c.mouseUp (mouse (c, at, at, left));
+            if (wrong != 0 || pressed.clicks - wrong != 1)
+                bad.add ("[" + b->getButtonText() + "] " + String (wrong) + " / " + String (pressed.clicks - wrong));
+            b->removeListener (&pressed);
+            b->setClickingTogglesState (toggles);
+            b->onClick = action;
+            b->setVisible (visible);
+            b->setEnabled (on);
+        };
+        press (panel);
+        // the notes themselves
+        const auto c = canvas.noteBox (3).getCentre();
+        for (int button : { right, middle })
+        {
+            canvas.mouseDown (mouse (canvas, c, c, button));
+            if (canvas.isDragging())
+                bad.add (String (button == right ? "right" : "middle") + " button takes hold of a note");
+            canvas.cancelGesture();
+        }
+        check ("the right and the middle button change nothing: no box opens, none of the " + String (seen) + " buttons is pressed, no note is taken",
+               bad.isEmpty() && seen > 30, bad.joinIntoString (" | "));
+    }
+    {
+        // the wheel in the middle of a value's drag: the rows would go away under the mouse
+        begin (sampleEvent());
+        applySize (kDefaultWidth, kCompactBelowHeight, 1.0f);
+        canvas.setSelection ({ 5 });
+        refresh();
+        const auto at = panel.inspectorView.getLocalBounds().getCentre().toFloat();
+        panel.inspectorView.setViewPosition (0, 0);
+        wheel (panel.inspectorView, at, ModifierKeys (left), 0.0f, -0.5f);
+        const int held = panel.inspectorView.getViewPositionY();
+        wheel (panel.inspectorView, at, none, 0.0f, -0.5f);
+        const int freely = panel.inspectorView.getViewPositionY();
+        check ("the wheel does not scroll the inspector while a button is held on a value", held == 0 && freely > 0, String (held) + " / " + String (freely));
+        applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    }
+    {
+        // a touchpad on the two amounts of 음정 맞춤: many small messages are together as far as one notch
+        begin (sampleEvent());
+        panel.openPitchMacro();
+        settle();
+        auto& s = panel.macroPanel.centreSlider;
+        const auto at = s.getLocalBounds().getCentre().toFloat();
+        s.setValue (50.0, sendNotificationSync);
+        wheel (s, at, none, 0.0f, 0.25f);
+        const double notch = s.getValue() - 50.0;
+        s.setValue (50.0, sendNotificationSync);
+        for (int k = 0; k < 25; ++k)
+            wheel (s, at, none, 0.0f, 0.01f);
+        const double fine = s.getValue() - 50.0;
+        s.setValue (50.0, sendNotificationSync);
+        s.mouseDown (mouse (s, at, at, right));
+        s.mouseDrag (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
+        s.mouseUp (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
+        const double byRight = s.getValue() - 50.0;
+        check (ko (u8"음정 맞춤: ") + "25 small messages of the wheel go as far as one of their sum, and the right button moves no slider",
+               notch > 0.5 && std::abs (fine - notch) <= 1.01 && byRight == 0.0, String (notch, 1) + " / " + String (fine, 1) + " / " + String (byRight, 1));
+        panel.macroPanel.close (false);
+        settle();
+    }
+
+    //------------------------------------------------------------------ a hint on everything
+    {
+        StringArray bad;
+        int parts = 0;
+        auto look = [&] (const String& where)
+        {
+            settle();
+            std::function<void (Component&)> walk = [&] (Component& c)
+            {
+                if (! c.isVisible())
+                    return;
+                const bool text = dynamic_cast<Label*> (&c) != nullptr, button = dynamic_cast<Button*> (&c) != nullptr, slider = dynamic_cast<Slider*> (&c) != nullptr;
+                if ((text || button || slider) && c.getWidth() > 0 && c.getHeight() > 0)
+                {
+                    if (auto* l = dynamic_cast<Label*> (&c); l != nullptr && l->getText().isEmpty())
+                        return;
+                    const auto middleOf = panel.getLocalArea (&c, c.getLocalBounds()).getCentre();
+                    auto* under = panel.getComponentAt (middleOf);
+                    if (under == nullptr || (under != &c && ! under->isParentOf (&c)))
+                        return;                         // (something lies over it)
+                    ++parts;
+                    auto* told = under;
+                    while (told != nullptr && told != &panel && ! told->getProperties().contains ("hint"))
+                        told = told->getParentComponent();
+                    if (told == nullptr || told == &panel || view.hintFor (told).isEmpty())
+                    {
+                        const auto name = text ? dynamic_cast<Label*> (&c)->getText() : button ? "[" + dynamic_cast<Button*> (&c)->getButtonText() + "]" : String ("slider");
+                        bad.addIfNotAlreadyThere (where + " " + name);
+                    }
+                    return;
+                }
+                for (auto* child : c.getChildren())
+                    walk (*child);
+            };
+            walk (panel);
+        };
+        for (const bool simple : { false, true })
+        {
+            theme->setView (simple ? ViewMode::simple : ViewMode::full);
+            const String in = simple ? "simple" : "full";
+            begin (sampleEvent());
+            if (simple && ! view.showsNoteEditor())
+                view.setNoteEditorOpen (true);
+            settle();
+            look (in + ", none chosen:");
+            canvas.setSelection ({ 5 });
+            refresh();
+            for (int page = 0; page < 2; ++page)
+            {
+                insp.setPage (page);
+                look (in + ", page " + String (page + 1) + ":");
+            }
+            insp.setPage (0);
+            applySize (kMinWidth, kMinHeight, 1.0f);
+            look (in + ", low:");
+            applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+            panel.openPitchMacro();
+            look (in + ko (u8", 음정 맞춤:"));
+            panel.macroPanel.close (false);
+            panel.openScaleChooser();
+            EditScale custom;
+            custom.type = EditScale::Type::custom;
+            custom.key = 2;
+            custom.customDegrees = 0x5ab;
+            panel.scaleChooser.setScale (custom);
+            look (in + ko (u8", 스케일:"));
+            panel.scaleChooser.close (false);
+        }
+        theme->setView (ViewMode::full);
+        settle();
+        check ("every control and every caption of the note editor has a hint (" + String (parts) + " looked at)", parts > 150 && bad.isEmpty(),
+               bad.joinIntoString (" | "));
+    }
+
+    //------------------------------------------------------------------ W2, W3: the ruler's times
+    {
+        StringArray bad;
+        int labels = 0;
+        std::set<String> steps;
+        for (double start : { 0.0, 7.0, 12.0, 53.0, 118.3, 3595.0 })
+        {
+            auto e = sampleEvent();
+            e.songStart = start;
+            e.length = 8.0;
+            begin (e);
+            for (double pps : { 60.0, 160.0, 300.0, 400.0, 700.0, 900.0, 1700.0 })
+            {
+                canvas.zoomTime (pps / canvas.pixelsPerSecond(), canvas.plotArea().getX());
+                for (double at = 0.0; at < 8.0; at += 1.0)
+                {
+                    canvas.scrollTime (at - canvas.viewStart());
+                    (void) canvas.createComponentSnapshot (canvas.getLocalBounds(), true, 1.0f);
+                    const auto ruler = canvas.rulerArea();
+                    double before = -1.0;
+                    for (const auto& t : canvas.lastPaint().texts)
+                    {
+                        if (! ruler.contains (t.box.getCentre()) || ! t.text.containsChar (':'))
+                            continue;
+                        ++labels;
+                        // the time the label says against the one it stands at (its tick is 3 px to the left of it)
+                        const auto seconds = t.text.fromFirstOccurrenceOf (":", false, false);
+                        const double says = 60.0 * t.text.upToFirstOccurrenceOf (":", false, false).getDoubleValue() + seconds.getDoubleValue();
+                        const double is = start + canvas.timeForX (t.box.getX() - 3.0f);
+                        if (std::abs (says - is) > 0.0015 + 1.0 / canvas.pixelsPerSecond() || seconds.upToFirstOccurrenceOf (".", false, false).length() != 2
+                            || seconds.getDoubleValue() >= 60.0 || (before >= 0.0 && says <= before))
+                            bad.addIfNotAlreadyThere (t.text + " at " + String (is, 3));
+                        if (before >= 0.0)
+                            steps.insert (String (says - before, 2));
+                        before = says;
+                    }
+                }
+            }
+        }
+        check ("the ruler: every label says the time it stands at, two digits of seconds under 60 (" + String (labels) + " labels)",
+               labels > 500 && steps.count ("0.25") > 0 && steps.count ("0.05") > 0 && bad.isEmpty(), bad.joinIntoString (" | ").substring (0, 700));
+    }
+
+    //------------------------------------------------------------------ W12: the track's colour
+    {
+        StringArray bad, seen;
+        auto luminance = [] (Colour c)
+        {
+            auto lin = [] (float v) { return v <= 0.04045f ? v / 12.92f : std::pow ((v + 0.055f) / 1.055f, 2.4f); };
+            return 0.2126f * lin (c.getFloatRed()) + 0.7152f * lin (c.getFloatGreen()) + 0.0722f * lin (c.getFloatBlue());
+        };
+        auto ratio = [&] (Colour a, Colour b) { const float x = luminance (a), y = luminance (b); return (jmax (x, y) + 0.05f) / (jmin (x, y) + 0.05f); };
+        for (auto id : { ThemeId::Sakura, ThemeId::Dark })
+            for (const auto& [name, argb] : { std::pair<const char*, uint32> { "white", 0xffffffff }, { "panel", 0 }, { "yellow", 0xfffff9b0 }, { "black", 0xff000000 },
+                                              { "charcoal", 0xff1f232b }, { "grey", 0xff808080 }, { "clear", 0x00000000 }, { "blue", 0xff4060ff }, { "orange", 0xffe08020 } })
+            {
+                theme->setTheme (id);
+                begin (sampleEvent());
+                const bool panelColour = String (name) == "panel";
+                model.state.tracks[(size_t) model.state.selectedTrack].colour = panelColour ? pal().panel : Colour (argb);
+                model.state.tracks[(size_t) model.state.selectedTrack].hasColour = true;
+                canvas.setTool (EditTool::select);
+                refresh();
+                const auto img = snapshot (canvas);
+                // the body of a note (its most frequent colour: the curves run through it) against that of the lane under it, and its
+                // outline: in every column the strongest of the rows at its lower edge, the middle one of the columns
+                const auto box = canvas.noteBox (7);
+                auto mostOf = [&] (Rectangle<int> r)
+                {
+                    std::map<uint32, int> count;
+                    for (int y = r.getY(); y < r.getBottom(); ++y)
+                        for (int x = r.getX(); x < r.getRight(); ++x)
+                            ++count[img.getPixelAt (x, y).getARGB()];
+                    return Colour (std::max_element (count.begin(), count.end(), [] (const auto& a, const auto& b) { return a.second < b.second; })->first);
+                };
+                const auto inside = box.reduced (6.0f, 2.5f).toNearestInt();
+                const auto lane = mostOf (inside.withY (roundToInt (box.getBottom()) + 3).withHeight (5));
+                const float body = ratio (mostOf (inside), lane);
+                std::vector<float> edges;
+                for (int x = inside.getX(); x < inside.getRight(); ++x)
+                {
+                    edges.push_back (1.0f);
+                    for (int dy = -1; dy <= 1; ++dy)
+                        edges.back() = jmax (edges.back(), ratio (img.getPixelAt (x, roundToInt (box.getBottom()) + dy), lane));
+                }
+                std::nth_element (edges.begin(), edges.begin() + (int) edges.size() / 2, edges.end());
+                const float edge = edges[edges.size() / 2];
+                seen.add (String (themeName (id)) + " " + name + " " + String (body, 2) + " / " + String (edge, 2));
+                if (body < 1.25f || edge < 2.4f)
+                    bad.add (seen[seen.size() - 1]);
+                if (panelColour || String (name) == "black" || String (name) == "white")
+                    if (prefix.isNotEmpty())
+                    {
+                        String error;
+                        savePng (frame, File (prefix + "_colour_" + String (themeName (id)) + "_" + name + ".png"), error);
+                    }
+            }
+        theme->setTheme (ThemeId::Sakura);
+        say ("      body and outline of a note against its lane: " + seen.joinIntoString (", "));
+        check ("notes of a track with any colour are seen in both themes: their body and their outline stand out from the lane", bad.isEmpty(), bad.joinIntoString (" | "));
+    }
+
+    model.stopEditing();
+    model.state = sampleState();
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    refresh();
+}
+
+//==============================================================================
 /** The play position (its line, the ruler, the button), cents, and the keys that take manual edits back. */
 static void playAndCentTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
                               const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
@@ -8536,6 +9084,8 @@ int main (int argc, char* argv[])
         noteEditorUseTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("changes"))
         noteEditorChangeTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("input"))
+        noteEditorInputTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("play"))
         playAndCentTests (prefix, frame, view, model, applySize, settle, check);
 
@@ -8544,7 +9094,7 @@ int main (int argc, char* argv[])
     if (runs ("marks"))
         marksTests (prefix, frame, view, model, applySize, settle, check);
 
-    check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "changes" ? -1 : part == "play" ? 100 : 1000),
+    check ("no text of any scene holds wrongly decoded letters", seenTexts.garbled.isEmpty() && seenTexts.texts > (part == "changes" ? -1 : part == "play" || part == "input" ? 100 : 1000),
            String (seenTexts.texts) + " texts looked at; " + seenTexts.garbled.joinIntoString (" | ").substring (0, 400));
 
     // the user's real settings must be untouched

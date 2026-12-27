@@ -2464,7 +2464,7 @@ def check_uishot(build: Path, work: Path):
     shots.mkdir(exist_ok=True)
     # its parts are independent of each other (each has a window of its own): side by side
     with ThreadPoolExecutor(6) as pool:
-        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "changes", "play", "simple", "marks")}
+        parts = {p: pool.submit(run, [exe, shots / "ui", p], 600) for p in ("main", "notes", "states", "p2", "use", "changes", "input", "play", "simple", "marks")}
     for p, job in parts.items():
         code, text = job.result()
         (work / f"uishot_{p}.log").write_text(text, encoding="utf-8")
