@@ -5784,6 +5784,42 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
         applySize (kDefaultWidth, kDefaultHeight, 1.0f);
     }
     {
+        // the view moved in the middle of a note's drag (by the wheel, by a key): the release applies what was shown, not another value
+        StringArray bad;
+        struct Move { const char* name; ModifierKeys mods; float dx, dy; int key; };
+        for (const auto& m : { Move { "wheel", none, 0.0f, 0.25f, 0 }, Move { "wheel sideways", none, 0.25f, 0.0f, 0 }, Move { "Shift + wheel", shift, 0.0f, 0.25f, 0 },
+                               Move { "Ctrl + wheel", ctrl, 0.0f, 0.25f, 0 }, Move { "Alt + wheel", alt, 0.0f, 0.25f, 0 }, Move { "H", none, 0.0f, 0.0f, 'h' },
+                               Move { "Z", none, 0.0f, 0.0f, 'z' } })
+            for (auto tool : { EditTool::pitch, EditTool::time })
+            {
+                begin (sampleEvent());
+                canvas.zoomTime (2.0, canvas.noteBox (4).getCentreX());
+                canvas.setTool (tool);
+                canvas.setSnap (SnapMode::free);
+                const auto from = canvas.noteBox (4).getCentre(),
+                           to = from + (tool == EditTool::pitch ? Point<float> (0.0f, -1.3f * canvas.laneHeight()) : Point<float> (11.0f, 0.0f));
+                canvas.beginGesture (from, {});
+                canvas.dragGesture (to, {});
+                refresh();
+                const double centre = shown().notes[4].centre, onset = shown().notes[4].u0, start = canvas.viewStart(), top = canvas.topCents();
+                const int applies = model.applyCalls;
+                if (m.key != 0)
+                    (void) canvas.keyCommand (KeyPress (m.key));
+                else
+                    wheel (canvas, to, ModifierKeys (m.mods.getRawFlags() | left), m.dx, m.dy);
+                const bool moved = canvas.viewStart() != start || canvas.topCents() != top;
+                canvas.endGesture (to, {});
+                refresh();
+                const double centreAfter = shown().notes[4].centre, onsetAfter = shown().notes[4].u0;
+                if (model.applyCalls != applies + 1 || std::abs (centreAfter - centre) > 0.6 || std::abs (onsetAfter - onset) > 0.001)
+                    bad.add (String (m.name) + (tool == EditTool::pitch ? ", pitch: " + String (centre, 1) + " shown, " + String (centreAfter, 1) + " applied"
+                                                                        : ", time: " + String (onset, 3) + " shown, " + String (onsetAfter, 3) + " applied")
+                             + (moved ? " (the view moved)" : ""));
+            }
+        check ("the wheel and the keys H and Z in the middle of a note's drag: the release applies what was shown", bad.isEmpty(), bad.joinIntoString (" | "));
+        canvas.setTool (EditTool::select);
+    }
+    {
         // a touchpad on the two amounts of 음정 맞춤: many small messages are together as far as one notch
         begin (sampleEvent());
         panel.openPitchMacro();

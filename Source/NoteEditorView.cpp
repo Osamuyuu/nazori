@@ -3291,6 +3291,9 @@ bool NoteEditorView::keyCommand (const juce::KeyPress& key)
             cancelGesture();
         else if (edits)
             return true;
+        // (nor does the view move away under it: see mouseWheelMove)
+        if (drag.kind != DragKind::none && drag.kind != DragKind::external && ! mods.isCommandDown() && (code == 'H' || code == 'Z'))
+            return true;
     }
     if (mods.isCommandDown())
     {
@@ -3982,6 +3985,10 @@ juce::MouseCursor NoteEditorView::cursorAt (juce::Point<float> pos) const
 
 void NoteEditorView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
+    // while a button is held on something here the view stays under it (the release would apply another value than the one shown);
+    // past an edge it scrolls by itself
+    if (seeking || (isDragging() && drag.kind != DragKind::external))
+        return;
     // sideways (a tilting wheel, two fingers): along the time. With a key for it either direction does the same (a Mac makes the wheel
     // go sideways while Shift is held)
     if (std::abs (w.deltaX) > std::abs (w.deltaY) && ! e.mods.isCommandDown() && ! e.mods.isAltDown())
