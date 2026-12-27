@@ -80,6 +80,8 @@ public:
     SnapMode getSnap() const noexcept { return snap; }
     void setShowOriginal (bool);
     bool isShowingOriginal() const noexcept { return showOriginal; }
+    /** The Simple view's letters: the value beside a drag and what there is to read instead of notes. */
+    void setLarge (bool);
     /** The model takes this P2 part (feature::); else its tool / field is refused with featureRefusal (). */
     bool hasFeature (uint32_t f) const noexcept { return (context.features & f) != 0; }
     static juce::String featureRefusal();
@@ -267,6 +269,7 @@ public:
         // and off it (a scale set), event borders (the track view)
         int handles = 0, transitionMarks = 0, muted = 0, formantMarks = 0, scaleLanes = 0, offScaleLanes = 0, eventBorders = 0;
         int lockedTransitions = 0;      // marks drawn crossed: the speed cannot be changed there
+        std::vector<float> guides;      // where a time drag's limits are drawn (x)
         float minBlobHeight = 0.0f, maxBlobHeight = 0.0f;   // F9: the blobs' heights (loudness)
     };
     const PaintStats& lastPaint() const noexcept { return stats; }      // (of the last whole paint)
@@ -348,7 +351,6 @@ private:
         bool hitLo = false, hitHi = false;
     };
 
-    static juce::Font uFont15();
     void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override;
     /** The host plays at 'songSeconds', where the view does not reach: the page with it (its left part). */
     void followPlayhead (double songSeconds);
@@ -416,8 +418,9 @@ private:
     void paintRuler (juce::Graphics&, juce::Rectangle<float> ruler, const EditView*);
     void paintDragOverlay (juce::Graphics&, juce::Rectangle<float> plot, const EditView&);
     void drawText (juce::Graphics&, const juce::String&, juce::Rectangle<float>, juce::Justification, juce::Colour,
-                   bool bold = false);
-    void drawPill (juce::Graphics&, const juce::String&, juce::Point<float> anchor, juce::Colour textColour,
+                   bool bold = false, float em = 13.0f);
+    /** The value of a drag beside its note. */
+    void drawPill (juce::Graphics&, const juce::String&, juce::Rectangle<float> note, juce::Colour textColour,
                    juce::Colour fill);
     int firstVisibleNote (const EditView&, double u) const;
 
@@ -483,6 +486,7 @@ private:
     std::vector<std::pair<int, std::pair<double, double>>> attackAsked;    // attackReach's answers for 'base'
     int attackRequests = 0;
     bool modal = false;                             // a panel over the view (setModal)
+    bool large = false;                             // the letters of the Simple view
     bool seeking = false;                           // a press in the ruler is held
     float soughtX = 0.0f;                           // where it last asked for
     // what paint draws: the notes and curves between these x, the note names. The play position moving over the view has
@@ -561,7 +565,7 @@ public:
     /** The height the rows need at this width (in the current form, or in the dense form or not). */
     int idealHeight (int width) const { return idealHeight (width, dense); }
     int idealHeight (int width, bool denseForm) const;
-    /** The dense form, for a column too low for the rows (window heights 440 - 640 px): rows of 20 px instead of 22,
+    /** The dense form, for a column too low for the rows (window heights 440 - 640 px): rows of 20 px instead of 24,
         원래 and 자동 on one line where both fit the width, buttons of 26 px. */
     void setDense (bool);
     bool isDense() const noexcept { return dense; }
@@ -729,12 +733,15 @@ public:
     int changedNotes() const noexcept { return changed; }
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than kHeight: the compact layout). */
+    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
     void setWide (bool);
     bool isWide() const noexcept { return wide; }
+    /** The Simple view's letters (in the tall form). */
+    void setLarge (bool);
     int idealWidth() const;
+    int idealHeight() const;
     int wideWidth() const;
-    static constexpr int kHeight = 214, kWideHeight = 106;
+    static constexpr int kWideHeight = 106;
 
     juce::Label title, centreLabel, centreValue, driftLabel, driftValue, targetLabel, scopeLabel, countLabel;
     mouse::FineSlider centreSlider, driftSlider;
@@ -744,9 +751,14 @@ public:
 
 private:
     void update();
+    void setLetters();
+    int rowHeight() const;
+    int labelColumn() const;
+    int valueColumn() const;
     NoteEditorView& canvas;
     int changed = 0, changesSeen = 0;
-    bool updating = false, wide = false;
+    bool updating = false, wide = false, large = false;
+    float em = 14.0f;                   // the names' and the buttons' letters now
     double transition = std::numeric_limits<double>::quiet_NaN();     // PitchMacro::transition (setMacro)
 };
 
@@ -768,14 +780,17 @@ public:
     void typeMenuChosen (int);
     void resized() override;
     void paint (juce::Graphics&) override;
-    /** Tall (the default) or wide and low (a view lower than kHeight: the compact layout). */
+    /** Tall (the default) or wide and low (a view lower than the tall form: the compact layout). */
     void setWide (bool);
     bool isWide() const noexcept { return wide; }
+    /** The Simple view's letters (in the tall form). */
+    void setLarge (bool);
     int idealWidth() const;
     int wideWidth() const;
-    /** The tall form's height: kHeight with the custom degrees' row, one row less without it. */
-    int idealHeight() const noexcept;
-    static constexpr int kHeight = 214, kWideHeight = 106;
+    /** The tall form's height, with the custom degrees' row or not. */
+    int heightWith (bool degreesRow) const;
+    int idealHeight() const;
+    static constexpr int kWideHeight = 106;
 
     juce::Label title, keyLabel, typeLabel, suggestionLabel, degreesLabel;
     juce::OwnedArray<mouse::PushButton> keyButtons, degreeButtons, suggestionButtons;
@@ -787,7 +802,14 @@ public:
 private:
     void refresh();
     /** The width of the widest suggestion button (any key, major or minor, its score). */
-    static int suggestionWidth();
+    int suggestionWidth() const;
+    void setLetters();
+    int rowHeight() const;
+    int keyWidth() const;
+    int labelColumn() const;
+    int typeWidth() const;
+    bool large = false;
+    float em = 14.0f;                   // the letters now
     /** The custom degrees and the suggestion: in the wide form they share the third row (the degrees while custom). */
     void updateVisibility();
     NoteEditorView& canvas;
@@ -820,6 +842,8 @@ public:
     explicit PitchBox (NoteInspector&);
     /** As the inspector shows it now. */
     void refresh();
+    /** The Simple view's letters. */
+    void setLarge (bool);
     int getIdealWidth() const;
     void resized() override;
 
@@ -828,7 +852,10 @@ public:
     IconButton down, up;
 
 private:
+    int centsWidth() const;
+    int buttonSize() const noexcept { return large ? 32 : 26; }
     NoteInspector& inspector;
+    bool large = false;
 };
 
 class NoteEditorPanel : public juce::Component
@@ -854,7 +881,7 @@ public:
     bool isInspectorShown() const noexcept { return inspectorNow; }
     /** The narrowest the editor column may be for the toolbar's required buttons (more: optional ones). */
     int toolbarMinWidth() const;
-    static constexpr int kInspectorW = 206;
+    static constexpr int kInspectorW = 236;
     void resized() override;
     void paint (juce::Graphics&) override;
     /** Every part with a name, for the layout tests. */
@@ -908,6 +935,8 @@ public:
 private:
     void refreshToolbar();
     void refreshBanner();
+    /** The letters of the view: em px. */
+    void setLetters();
     void refreshInspectorTitle();
     /** The inspector's rows at their height for the selection (the view scrolls when they are taller). */
     void fitInspector();

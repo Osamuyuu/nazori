@@ -2303,7 +2303,7 @@ static void noteEditorTests (const String& prefix, Component& frame, MainView& v
         const bool gone = ! insp.gatedNote.isVisible() && ! canvas.hoverHintAt (canvas.noteBox (2).getCentre()).contains (ko (u8"소리가 적어"));
         check (ko (u8"a note that was not corrected says so in the inspector and under the mouse, with what to do; not one with nothing to hear, nor one set by hand"),
                one == ko (u8"기준 소리 적음: 보정 안 함") && hover.contains (ko (u8"음정을 그대로 두었습니다")) && hover.contains (ko (u8"[기준에 맞추기]")) && fitsHintBar (hover)
-                   && ! plainHover.contains (ko (u8"소리가 적어")) && quiet && more == ko (u8"기준 소리 적은 음 2개: 보정 안 함") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
+                   && ! plainHover.contains (ko (u8"소리가 적어")) && quiet && more == ko (u8"기준 소리 적은 2음: 보정 안 함") && fitsHintBar (view.hintFor (&insp.gatedNote)) && gone,
                one + " | " + more + " | " + hover + " | " + String ((int) quiet) + String ((int) gone));
         model.decorate = nullptr;
     }
@@ -7251,6 +7251,521 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
 }
 
 //==============================================================================
+static float emOf (const DrawnText&);
+
+/** The note editor's letters and marks (window plan D1), measured on its pictures in em px: the size a text program gives its letters (JUCE's
+    font height is that of a line, a third more). Simple: tools 18 bold, the chosen note and the value beside a drag 20 bold, messages 15,
+    everything else 13. Full: names, values, buttons and messages 14, everything else 12.5. No text over another, under something or cut
+    off, in any window, in any panel of a host, at any UI scale, nor with letters 12 % wider. Marks that say something: 3 : 1. */
+static void noteEditorLetterTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
+                                   const std::function<void (int, int, float)>& applySize, const std::function<void()>& settle,
+                                   const CheckFn& checkFn)
+{
+    say ("the note editor's letters and marks");
+    auto check = [&] (const String& what, bool ok, const String& detail = {}) { checkFn (what, ok, detail); };
+    SharedResourcePointer<ThemeManager> theme;
+
+    // everything the editor can show; in this window or in another one of the same model
+    enum Scene { noteChosen, secondPage, nothingChosen, orphaned, readOnly, noReference, pitchDrag, timeDrag, correctPitch, keyPanel, customKey, noNotes,
+                 analysing, wholeTrack, numScenes };
+    const char* const sceneNames[] = { "a note chosen", "its second page", "nothing chosen", "orphans", "read only", "no reference", "a pitch drag",
+                                       "a time drag", "correct pitch", "key", "own key", "no notes", "analysing", "the track" };
+    auto make = [&] (MainView& v, int scene)
+    {
+        auto& panel = v.getNotePanel();
+        auto& canvas = panel.canvas;
+        canvas.cancelGesture();
+        if (panel.macroPanel.isVisible())
+            panel.macroPanel.close (false);
+        if (panel.scaleChooser.isVisible())
+            panel.scaleChooser.close (false);
+        panel.setTrackView (false);
+        panel.setInspectorShown (true);
+        model.decorate = nullptr;
+        model.state = sampleState();
+        model.state.features = feature::all;
+        auto e = scene == secondPage ? p2Event() : sampleEvent();
+        e.count = 3;
+        e.scale.type = EditScale::Type::naturalMinor;
+        e.scale.key = 10;                                       // (a long name on its button)
+        if (scene == orphaned)
+            e.orphans = { { 1.02, 1.30, 7071.0f, prop::centre }, { 2.40, 2.66, 7380.0f, prop::onsetOut | prop::endOut } };
+        if (scene == readOnly)
+            e.mode = EditMode::readOnly;
+        e.noReference = scene == noReference;
+        if (scene == noNotes || scene == analysing)
+        {
+            e.rec.clear();
+            e.pins.clear();
+        }
+        if (scene == analysing)
+        {
+            e.mode = EditMode::analysing;
+            e.ghosts.clear();
+        }
+        std::vector<FakeEvent> others;
+        if (scene == wholeTrack)
+            others = { otherEvent (21, 0, 5.0, 5.0, -200.0, 6), otherEvent (22, 2, 19.5, 5.0, 100.0, 6) };
+        model.startEditing (e, others);
+        v.setNoteEditorOpen (true);
+        v.setState (model.state);
+        settle();
+        panel.inspector.setPage (scene == secondPage ? 1 : 0);
+        panel.inspectorPage.setSelected (panel.inspector.getPage());
+        if (scene == wholeTrack)
+        {
+            panel.setTrackView (true);
+            v.setState (model.state);
+        }
+        canvas.setTool (scene == pitchDrag ? EditTool::pitch : scene == timeDrag ? EditTool::time : EditTool::select);
+        canvas.fitEvent();
+        canvas.setSelection (e.rec.empty() || scene == nothingChosen ? std::vector<int>() : std::vector<int> { scene == secondPage ? 1 : 4 });
+        v.setState (model.state);
+        settle();
+        if (scene == pitchDrag || scene == timeDrag)
+        {
+            const auto from = canvas.noteBox (4).getCentre(),
+                       by = scene == pitchDrag ? Point<float> (0.0f, -2.2f * canvas.laneHeight()) : Point<float> (18.0f, 0.0f);
+            canvas.beginGesture (from, {});
+            for (int i = 1; i <= 4; ++i)
+                canvas.dragGesture (from + by * (0.25f * (float) i), {});
+            v.setState (model.state);
+        }
+        if (scene == correctPitch)
+            panel.openPitchMacro();
+        if (scene == keyPanel || scene == customKey)
+        {
+            panel.openScaleChooser();
+            panel.scaleChooser.suggestButton.onClick();
+            v.setState (model.state);
+            if (scene == customKey)
+            {
+                EditScale own;
+                own.type = EditScale::Type::custom;
+                own.key = 10;
+                panel.scaleChooser.setScale (own);
+            }
+        }
+        settle();
+    };
+    // the panel over the notes, where one is open: what lies under it is out of reach (and in its shade)
+    auto over = [] (NoteEditorPanel& panel) -> Component*
+    {
+        return panel.macroPanel.isVisible() ? (Component*) &panel.macroPanel : panel.scaleChooser.isVisible() ? (Component*) &panel.scaleChooser : nullptr;
+    };
+    auto isLow = [] (NoteEditorPanel& panel) { return panel.macroPanel.isVisible() ? panel.macroPanel.isWide() : panel.scaleChooser.isWide(); };
+    /** The texts of the panel over the notes, or all of the editor's (those under the panel are painted, too). */
+    auto textsOf = [&] (NoteEditorPanel& panel, const Reading& r)
+    {
+        auto* top = over (panel);
+        if (top == nullptr)
+            return r.in (frame, panel);
+        Array<Component*> parts;
+        collect (*top, parts);
+        std::vector<const DrawnText*> out;
+        for (const auto* t : r.in (frame, *top))
+            for (auto* c : parts)
+            {
+                auto* l = dynamic_cast<Label*> (c);
+                auto* b = dynamic_cast<TextButton*> (c);
+                const auto text = l != nullptr ? l->getText() : b != nullptr ? b->getButtonText() : String();
+                if (c->isVisible() && text.isNotEmpty() && text.removeCharacters (" ") == t->text.removeCharacters (" ")
+                    && frame.getLocalArea (c, c->getLocalBounds()).toFloat().contains (t->box.getCentre()))
+                {
+                    out.push_back (t);
+                    break;
+                }
+            }
+        return out;
+    };
+    auto problemsOf = [] (NoteEditorPanel& panel, int& texts)
+    {
+        auto p = layoutProblems (panel, panel.layoutParts(), texts);
+        p.addArray (canvasTextProblems (panel.canvas));
+        return p;
+    };
+    /** Whose a text is: what is asked of it. */
+    struct Asked { const char* kind; float em; bool bold; };
+    auto askedOf = [&] (NoteEditorPanel& panel, const DrawnText& t, bool simple) -> Asked
+    {
+        const auto at = t.box.getCentre();
+        auto in = [&] (const Component& c)
+        {
+            for (auto* k = &c; k != &panel; k = k->getParentComponent())
+                if (! k->isVisible())
+                    return false;
+            return frame.getLocalArea (&c, c.getLocalBounds()).toFloat().contains (at);
+        };
+        if (over (panel) != nullptr)
+        {
+            if (! simple || isLow (panel))
+                return { "the panels over the notes", 14.0f, false };
+            auto &m = panel.macroPanel;
+            if (in (m.countLabel) || in (panel.scaleChooser.suggestionLabel))
+                return { "messages", 15.0f, false };
+            return in (m.centreValue) || in (m.driftValue) ? Asked { "the panels' values", 20.0f, true } : Asked { "the panels' names", 18.0f, true };
+        }
+        if (in (panel.canvas))
+        {
+            const auto plot = frame.getLocalArea (&panel.canvas, panel.canvas.plotArea().toNearestInt()).toFloat();
+            if (! plot.contains (at))
+                return { "scales", simple ? 13.0f : 12.5f, false };
+            return t.bold ? Asked { "the value beside a drag", simple ? 20.0f : 14.0f, true } : Asked { "messages", simple ? 15.0f : 14.0f, false };
+        }
+        if (in (panel.pitchBox))
+            return { "the chosen note", simple ? 20.0f : 14.0f, true };
+        if (in (panel.eventLabel) || in (panel.bannerLabel))
+            return { "messages", simple ? 15.0f : 14.0f, false };
+        if (in (panel.inspector))
+        {
+            auto& i = panel.inspector;
+            for (const auto* l : { &i.originalLabel, &i.autoLabel, &i.gatedNote, &i.transitionReach, &i.attackReach })
+                if (in (*l))
+                    return { "remarks", 12.5f, false };
+            return { "the inspector", 14.0f, false };
+        }
+        return { "buttons", simple ? 18.0f : 14.0f, true };
+    };
+
+    //------------------------------------------------------------------ sizes and contrast at 100 %
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+        {
+            theme->setTheme (themeId);
+            theme->setView (mode);
+            const bool simple = mode == ViewMode::simple;
+            struct Least { float em = 1000.0f, contrast = 100.0f; String text, faint; };
+            std::map<String, Least> least;
+            StringArray small, faint;
+            int texts = 0;
+            for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight }, { 1600, 1000 } })
+                for (int scene = 0; scene < numScenes; ++scene)
+                {
+                    applySize (w, h, 1.0f);
+                    make (view, scene);
+                    auto& panel = view.getNotePanel();
+                    (void) readTexts (frame, 1.0f);                     // (a part may take its colours when it is painted first)
+                    const auto r = readTexts (frame, 1.0f);
+                    for (const auto* t : textsOf (panel, r))
+                    {
+                        const auto a = askedOf (panel, *t, simple);
+                        const auto where = " (" + String (sceneNames[scene]) + ", " + String (w) + "x" + String (h) + ")";
+                        const float em = emOf (*t);
+                        auto& l = least[a.kind];
+                        ++texts;
+                        if (em < l.em) { l.em = em; l.text = t->text; }
+                        if (em < a.em - 0.05f || (a.bold && ! t->bold))
+                            small.addIfNotAlreadyThere (String (a.kind) + " \"" + t->text + "\" " + String (em, 1) + (a.bold && ! t->bold ? " not bold" : "") + where);
+                        const auto* c = view.getComponentAt (t->box.getCentre().roundToInt());
+                        const bool off = c != nullptr && ! c->isEnabled();
+                        if (! off && t->contrast < l.contrast) { l.contrast = t->contrast; l.faint = t->text; }
+                        if (t->contrast < (off ? 3.0f : 4.5f))
+                            faint.addIfNotAlreadyThere ("\"" + t->text + "\" " + String (t->contrast, 2) + (off ? " off" : "") + where);
+                    }
+                }
+            const String where = String (themeName (themeId)) + (simple ? ", Simple" : ", Full");
+            check (where + ": the note editor's letters are large enough, in em px: "
+                       + (simple ? "tools 18 bold, the chosen note and the value beside a drag 20 bold, messages 15, everything else 13"
+                                 : "names, values, buttons and messages 14, scales and remarks 12.5"),
+                   small.isEmpty() && texts > 300, String (small.size()) + " too small of " + String (texts) + ": " + small.joinIntoString ("; ").substring (0, 900));
+            check (where + ": every text of the note editor stands out 4.5 : 1, switched off 3 : 1", faint.isEmpty(), faint.joinIntoString ("; ").substring (0, 900));
+            String measured;
+            for (const auto& [kind, l] : least)
+                measured << kind << " " << String (l.em, 1) << " px (\"" << l.text << "\"), " << String (l.contrast, 1) << " : 1 (\"" << l.faint << "\"); ";
+            say ("      MEASURED " + where + ", the smallest and the faintest of each kind: " + measured + String (texts) + " texts");
+        }
+    theme->setTheme (ThemeId::Sakura);
+
+    //------------------------------------------------------------------ nothing over another text, under something or cut off
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        theme->setView (mode);
+        StringArray wrong;
+        int texts = 0;
+        for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { 1902, 402 }, { kMinWidth, 440 }, { kMinWidth, 620 }, { kDefaultWidth, kDefaultHeight }, { 1600, 1000 } })
+            for (float scale : kScales)
+                for (int scene = 0; scene < numScenes; ++scene)
+                {
+                    if (scale != 1.0f && (h == 402 || h == 440 || h == 620 || h == 1000))
+                        continue;
+                    applySize (w, h, scale);
+                    make (view, scene);
+                    auto& panel = view.getNotePanel();
+                    const auto r = readTexts (frame, scale);
+                    const auto at = " (" + String (sceneNames[scene]) + ", " + String (w) + "x" + String (h) + " at " + String (roundToInt (scale * 100.0f)) + " %)";
+                    std::vector<const DrawnText*> looked;
+                    for (const auto* t : textsOf (panel, r))
+                    {
+                        // (the inspector's rows scroll where its column is low: one that is half out ends there)
+                        auto* c = view.getComponentAt ((t->box.getCentre() / scale).roundToInt());
+                        if (c != nullptr && panel.inspector.isParentOf (c) && ! panel.inspectorView.getViewArea().contains (panel.inspector.getLocalArea (c, c->getLocalBounds())))
+                            continue;
+                        ++texts;
+                        looked.push_back (t);
+                        if (! t->clip.toFloat().expanded (0.75f).contains (t->box))
+                            wrong.addIfNotAlreadyThere ("\"" + t->text + "\" cut off" + at);
+                        if (t->squeezed)
+                            wrong.addIfNotAlreadyThere ("\"" + t->text + "\" squeezed" + at);
+                        if (t->covered > 0.1f && (scale == 1.0f || scale == 2.0f))
+                            wrong.addIfNotAlreadyThere ("\"" + t->text + "\" under something" + at);
+                        if (t->text.endsWith ("...") || t->text.endsWith (ko (u8"…")))
+                            wrong.addIfNotAlreadyThere ("\"" + t->text + "\" shortened" + at);
+                    }
+                    for (size_t i = 0; i < looked.size(); ++i)
+                        for (size_t j = i + 1; j < looked.size(); ++j)
+                            if (const auto x = looked[i]->box.getIntersection (looked[j]->box); x.getWidth() > 0.75f && x.getHeight() > 0.75f)
+                                wrong.addIfNotAlreadyThere ("\"" + looked[i]->text + "\" over \"" + looked[j]->text + "\"" + at);
+                    int n = 0;
+                    if (scale == 1.0f)
+                        for (const auto& problem : problemsOf (panel, n))
+                            wrong.addIfNotAlreadyThere (problem + at);
+                }
+        check (String (mode == ViewMode::simple ? "Simple" : "Full") + ": no text of the note editor over another, under something, cut off, squeezed or shortened, in any scene, at every UI scale and window size",
+               wrong.isEmpty() && texts > 1000, String (texts) + " texts, " + String (wrong.size()) + " wrong: " + wrong.joinIntoString ("; ").substring (0, 1200));
+    }
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+
+    //------------------------------------------------------------------ letters 12 % wider (another system's font)
+    {
+        StringArray wrong;
+        int looked = 0;
+        setFontStretchForTesting (1.12f);
+        {
+            Component holder;
+            holder.setLookAndFeel (&frame.getLookAndFeel());
+            MainView wide (model);
+            holder.addAndMakeVisible (wide);
+            for (auto mode : { ViewMode::simple, ViewMode::full })
+                for (auto [w, h] : { std::pair<int, int> { kMinWidth, kMinHeight }, { kMinWidth, 440 }, { kMinWidth, 620 }, { kDefaultWidth, kDefaultHeight }, { 1902, 402 } })
+                    for (int scene = 0; scene < numScenes; ++scene)
+                    {
+                        theme->setView (mode);
+                        holder.setBounds (0, 0, w, h);
+                        wide.setBounds (0, 0, w, h);
+                        make (wide, scene);
+                        (void) snapshot (holder);
+                        auto& panel = wide.getNotePanel();
+                        int texts = 0;
+                        const auto at = " (" + String (mode == ViewMode::simple ? "Simple, " : "Full, ") + sceneNames[scene] + ", " + String (w) + "x" + String (h) + ")";
+                        for (const auto& problem : problemsOf (panel, texts))
+                            wrong.addIfNotAlreadyThere (problem + at);
+                        looked += texts + (int) panel.canvas.lastPaint().texts.size();
+                        if (mode == ViewMode::full && h >= 440 && ! panel.isInspectorShown())
+                            wrong.addIfNotAlreadyThere ("no room for the inspector" + at);
+                    }
+            wide.getNotePanel().canvas.cancelGesture();
+            holder.setLookAndFeel (nullptr);
+        }
+        setFontStretchForTesting (1.0f);
+        check ("letters 12 % wider: every text of the note editor has its place, nothing over another part, at every size from 900x330, the inspector is there from 900 px on",
+               wrong.isEmpty() && looked > 2000, String (looked) + " texts, " + String (wrong.size()) + " wrong: " + wrong.joinIntoString ("; ").substring (0, 1200));
+    }
+
+    //------------------------------------------------------------------ the row of the Simple view in the smallest window
+    {
+        theme->setView (ViewMode::simple);
+        applySize (kMinWidth, kMinHeight, 1.0f);
+        make (view, noteChosen);
+        auto& panel = view.getNotePanel();
+        const bool several = panel.prevButton.isVisible() && panel.eventLabel.isVisible() && panel.nextButton.isVisible();
+        const bool note = panel.pitchBox.isVisible() && panel.pitchBox.name.getText().isNotEmpty();
+        auto one = sampleEvent();
+        one.count = 1;
+        one.index = 0;
+        model.startEditing (one);
+        view.setState (model.state);
+        settle();
+        panel.canvas.setSelection ({ 4 });
+        settle();
+        const bool zoom = panel.pitchBox.isVisible() && panel.zoomInButton.isVisible() && panel.zoomOutButton.isVisible() && panel.fitButton.isVisible();
+        check ("Simple in 900x330: the chosen note's name and cents are on the row, with the arrows between a track's events, and with the zoom where there is one event",
+               several && note && zoom, String ((int) several) + (note ? " note" : " no note") + (zoom ? " zoom" : " no zoom"));
+    }
+
+    //------------------------------------------------------------------ marks
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+    {
+        theme->setTheme (themeId);
+        theme->setView (ViewMode::full);
+        applySize (1600, 900, 1.0f);
+        auto& panel = view.getNotePanel();
+        auto& canvas = panel.canvas;
+        StringArray wrong, measured;
+        // how much a mark stands out from the most frequent colour of its area: what this share of the area's pixels reaches
+        auto stands = [&] (const Image& im, Rectangle<float> inCanvas, float share)
+        {
+            const auto area = frame.getLocalArea (&canvas, inCanvas.getSmallestIntegerContainer()).getIntersection (im.getBounds());
+            std::map<uint32, int> often;
+            std::vector<Colour> pixels;
+            for (int y = area.getY(); y < area.getBottom(); ++y)
+                for (int x = area.getX(); x < area.getRight(); ++x)
+                {
+                    pixels.push_back (im.getPixelAt (x, y));
+                    ++often[pixels.back().getARGB()];
+                }
+            if (pixels.empty())
+                return 0.0f;
+            auto most = often.begin();
+            for (auto i = often.begin(); i != often.end(); ++i)
+                if (i->second > most->second)
+                    most = i;
+            std::vector<float> ratios;
+            for (const auto c : pixels)
+                ratios.push_back (contrast (c, Colour (most->first)));
+            std::sort (ratios.rbegin(), ratios.rend());
+            return ratios[(size_t) jlimit (0, (int) ratios.size() - 1, (int) (share * (float) ratios.size()))];
+        };
+        auto need = [&] (const String& what, const Image& im, Rectangle<float> inCanvas, float share)
+        {
+            const float r = stands (im, inCanvas, share);
+            measured.add (what + " " + String (r, 2));
+            if (r < 3.0f)
+                wrong.add (what + " " + String (r, 2) + " : 1");
+        };
+        auto column = [] (float x, float y0, float y1) { return Rectangle<float> (std::floor (x) - 3.0f, y0, 7.0f, y1 - y0); };
+
+        make (view, nothingChosen);
+        {
+            const auto im = snapshot (frame);
+            const auto ruler = canvas.rulerArea(), strip = canvas.stripArea();
+            const double start = canvas.shownEdit()->songStart;
+            need ("ruler's tick", im, column (canvas.xForTime (13.0 - start), ruler.getY() + 1.0f, ruler.getY() + 5.0f), 0.1f);
+            // the strip's zero line: where the offset's curve is off it
+            std::vector<float> line;
+            for (float x = strip.getX() + 2.0f; x < strip.getRight() - 6.0f; x += 5.0f)
+                line.push_back (stands (im, Rectangle<float> (x, strip.getCentreY() - 1.0f, 4.0f, 4.0f), 0.2f));
+            std::nth_element (line.begin(), line.begin() + (std::ptrdiff_t) line.size() / 4, line.end());
+            const float zero = line.empty() ? 0.0f : line[line.size() / 4];
+            measured.add ("strip's zero line " + String (zero, 2));
+            if (zero < 3.0f)
+                wrong.add ("strip's zero line " + String (zero, 2) + " : 1");
+        }
+        make (view, wholeTrack);
+        {
+            const auto im = snapshot (frame);
+            const auto plot = canvas.plotArea();
+            const auto spans = canvas.shownEdit()->eventSpans;
+            int seen = 0;
+            for (const auto& s : spans)
+                for (const double u : { s.first, s.second })
+                    if (const float x = canvas.xForTime (u); x > plot.getX() + 6.0f && x < plot.getRight() - 6.0f)
+                    {
+                        // (above and below the notes)
+                        need ("event's edge", im, column (x, plot.getY() + 2.0f, plot.getY() + 40.0f), 0.05f);
+                        ++seen;
+                    }
+            if (seen == 0)
+                wrong.add ("no event's edge in view");
+        }
+        // a time drag's guides, and the note it is at
+        make (view, timeDrag);
+        {
+            const auto im = snapshot (frame);
+            const auto plot = canvas.plotArea();
+            int seen = 0;
+            for (const float x : canvas.lastPaint().guides)
+                if (x > plot.getX() + 6.0f && x < plot.getRight() - 6.0f)
+                {
+                    need ("a drag's limit", im, column (x, plot.getY() + 2.0f, plot.getY() + 40.0f), 0.05f);
+                    ++seen;
+                }
+            if (seen == 0)
+                wrong.add ("no limits of a drag in view");
+        }
+        // the marks on notes: a time handle, a formant, a legato joint with the pitch tool, a protected area
+        make (view, nothingChosen);
+        {
+            auto e = p2Event();
+            e.areas = { { 2.80, 3.02, 2.80, 3.02 } };
+            model.startEditing (e);
+            view.setState (model.state);
+            settle();
+            canvas.fitEvent();
+            for (auto tool : { EditTool::select, EditTool::pitch })
+            {
+                canvas.setTool (tool);
+                settle();
+                const auto im = snapshot (frame);
+                const auto& shown = *canvas.shownEdit();
+                const auto plot = canvas.plotArea();
+                const String with = tool == EditTool::pitch ? " (pitch tool)" : "";
+                if (tool == EditTool::select && ! shown.notes[0].timeHandles.empty())
+                {
+                    const float x = canvas.xForTime (shown.notes[0].timeHandles[0].second), below = canvas.noteBox (0).getBottom();
+                    need ("time handle", im, Rectangle<float> (x - 4.0f, below + 2.0f, 9.0f, 5.0f), 0.1f);
+                }
+                if (tool == EditTool::select)
+                {
+                    const auto box = canvas.noteBox (6);
+                    const float off = (float) (shown.notes[6].formantCents / range::formantMaxCents) * (box.getHeight() * 0.5f - 1.5f);
+                    need ("formant", im, Rectangle<float> (box.getX() + 6.0f, box.getCentreY() - off - 3.0f, 14.0f, 6.0f), 0.1f);
+                    const float x = canvas.xForTime (shown.protectedAreas[0].u0);
+                    need ("protected area's edge", im, Rectangle<float> (x - 5.0f, plot.getY() + 2.0f, 7.0f, 30.0f), 0.1f);
+                }
+                else
+                {
+                    const auto m = canvas.transitionMark (2);
+                    need ("legato joint" + with, im, Rectangle<float> (9.0f, 9.0f).withCentre (m), 0.12f);
+                }
+            }
+            // what comes before and after a note's sung part (moved with it, never shifted in pitch), and the line between two of a legato
+            for (const auto track : { Colour (0xffe0457b), Colour (0xfff7e27a), Colour (0xff20242c), Colour (0xffffffff) })
+            {
+                model.state.tracks[1].colour = track;
+                view.setState (model.state);
+                settle();
+                const auto im = snapshot (frame);
+                const auto& n = canvas.shownEdit()->notes[4];
+                const auto box = canvas.noteBox (4);
+                const float x0 = canvas.xForTime (n.u0 - n.leadIn);
+                // (hatched: its darkest tenth against its lightest one)
+                const auto area = frame.getLocalArea (&canvas, Rectangle<float> (x0, box.getY() + 2.0f, box.getX() - x0 - 1.0f, box.getHeight() - 4.0f).getSmallestIntegerContainer());
+                std::vector<Colour> pixels;
+                for (int y = area.getY(); y < area.getBottom(); ++y)
+                    for (int x = area.getX(); x < area.getRight(); ++x)
+                        pixels.push_back (im.getPixelAt (x, y));
+                std::sort (pixels.begin(), pixels.end(), [] (Colour a, Colour b) { return contrast (a, Colours::black) < contrast (b, Colours::black); });
+                const float hatched = pixels.size() < 20 ? 0.0f : contrast (pixels[pixels.size() / 10], pixels[pixels.size() - 1 - pixels.size() / 10]);
+                measured.add ("breath before a note, track " + track.toDisplayString (false) + " " + String (hatched, 2));
+                if (hatched < 3.0f)
+                    wrong.add ("breath before a note, track " + track.toDisplayString (false) + " " + String (hatched, 2) + " : 1");
+            }
+        }
+        check (String (themeName (themeId)) + ": the note editor's marks stand out 3 : 1 (the ruler's ticks, the strip's zero line, events' edges, a drag's limits, time handles, formants, "
+                                              "legato joints, protected areas, the breath before a note)",
+               wrong.isEmpty(), wrong.joinIntoString ("; ").substring (0, 1000));
+        say ("      MEASURED " + String (themeName (themeId)) + ": " + measured.joinIntoString (", "));
+    }
+
+    //------------------------------------------------------------------ pictures
+    for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        for (auto mode : { ViewMode::simple, ViewMode::full })
+            for (int scene : { (int) noteChosen, (int) secondPage, (int) pitchDrag, (int) correctPitch, (int) customKey, (int) wholeTrack })
+                for (auto [w, h] : { std::pair<int, int> { kDefaultWidth, kDefaultHeight }, { kMinWidth, kMinHeight } })
+                {
+                    if (themeId == ThemeId::Dark && scene != noteChosen && scene != customKey)
+                        continue;
+                    theme->setTheme (themeId);
+                    theme->setView (mode);
+                    applySize (w, h, 1.0f);
+                    make (view, scene);
+                    String err;
+                    const auto name = "letters_" + String (themeName (themeId)) + (mode == ViewMode::simple ? "_simple_" : "_full_") + String (scene) + "_" + String (w) + "x" + String (h);
+                    (void) snapshot (frame);
+                    check ("wrote " + name + ".png", savePng (frame, File (prefix + "_" + name + ".png"), err), err);
+                }
+
+    make (view, nothingChosen);
+    model.stopEditing();
+    model.state = sampleState();
+    theme->setTheme (ThemeId::Sakura);
+    theme->setView (ViewMode::full);
+    applySize (kDefaultWidth, kDefaultHeight, 1.0f);
+    view.setState (model.state);
+    settle();
+}
+
+//==============================================================================
 // the Simple view (간단히) and the switch in the header
 
 static void simpleTests (const String& prefix, Component& frame, MainView& view, FakeModel& model,
@@ -8885,7 +9400,7 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
 int main (int argc, char* argv[])
 {
     ScopedJuceInitialiser_GUI init;
-    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|input|play|simple|marks|frame]"); return 1; }
+    if (argc < 2) { say ("usage: NazoriUiShot out_prefix [main|notes|states|p2|use|changes|input|play|simple|marks|letters|frame]"); return 1; }
     const String prefix (argv[1]);
     const String part (argc > 2 ? argv[2] : "all");         // one part of the tests (each on its own window), or all
     auto runs = [&part] (const char* name) { return part == "all" || part == name; };
@@ -9917,6 +10432,8 @@ int main (int argc, char* argv[])
         simpleTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("marks"))
         marksTests (prefix, frame, view, model, applySize, settle, check);
+    if (runs ("letters"))
+        noteEditorLetterTests (prefix, frame, view, model, applySize, settle, check);
     if (runs ("frame"))
         frameTests (prefix, frame, view, model, applySize, settle, check);
 
