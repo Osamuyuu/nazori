@@ -932,6 +932,14 @@ void ShareBar::paint (juce::Graphics& g)
 {
     const auto& p = pal();
     const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    const auto t = texts();
+    const auto font = frameFont (kTextEm);
+    const auto inside = getLocalBounds().reduced (6, 0).translated (0, -1);         // (the letters' ink in the middle)
+    // from where to where the texts go: the name at the left and the value at the right, or one text in the middle
+    using Span = juce::Range<float>;
+    const float first = textWidth (t.front(), font), last = textWidth (t.back(), font), middle = inside.toFloat().getCentreX();
+    const auto left = t.size() > 1 ? Span::withStartAndLength ((float) inside.getX(), first) : Span::withStartAndLength (middle - 0.5f * first, first);
+    const auto right = t.size() > 1 ? Span::withStartAndLength ((float) inside.getRight() - last, last) : left;
     g.setColour (p.button);
     g.fillRoundedRectangle (r, 4.0f);
     if (const float w = r.getWidth() * (float) getValue(); w >= 1.0f)
@@ -942,15 +950,24 @@ void ShareBar::paint (juce::Graphics& g)
         g.reduceClipRegion (shape);
         g.setColour (p.accent.withAlpha (0.24f));
         g.fillRect (r.withWidth (w));
-        g.setColour (p.accent);                             // (where the value is: the fill alone is too faint to read it off)
-        g.fillRect (r.withWidth (w).removeFromRight (2.5f));
+        // where the value is: the fill alone is too faint to read it off. Behind a text only the line's two ends show, above and
+        // below the letters: a line in them reads as another digit
+        g.setColour (p.accent);
+        const auto line = r.withWidth (w).removeFromRight (2.5f);
+        const Span across (line.getX() - 1.0f, line.getRight() + 1.0f);
+        if (left.intersects (across) || right.intersects (across))
+        {
+            const auto ends = line.expanded (0.75f, 0.0f);
+            g.fillRect (ends.withHeight (2.5f));
+            g.fillRect (ends.withTop (r.getBottom() - 2.5f));
+        }
+        else
+            g.fillRect (line);
     }
     g.setColour (isMouseOverOrDragging() ? p.accent : p.panelLine);
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
     g.setColour (p.text);
-    g.setFont (frameFont (kTextEm));
-    const auto t = texts();
-    const auto inside = getLocalBounds().reduced (6, 0);
+    g.setFont (font);
     g.drawText (t.front(), inside, t.size() > 1 ? juce::Justification::centredLeft : juce::Justification::centred, false);
     if (t.size() > 1)
         g.drawText (t.back(), inside, juce::Justification::centredRight, false);

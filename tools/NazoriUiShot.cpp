@@ -9471,6 +9471,79 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
         say ("      SHOWN " + shown.joinIntoString (" | "));
     }
 
+    // ---------------------------------------------------------------- the line at a track's value keeps off the letters of its bar
+    {
+        std::vector<std::pair<int, int>> sizes;                     // (as the bars are in the list: the narrow list's, the wide one's)
+        for (const bool editor : { false, true })
+        {
+            fresh (ViewMode::full, editor, kDefaultWidth, kDefaultHeight);
+            for (const auto* row : view.trackList.rows)
+                for (const auto* b : { &row->pitchMix, &row->timingMix, &row->levelMix, &row->allMix })
+                    if (b->isVisible() && std::find (sizes.begin(), sizes.end(), std::pair<int, int> (b->getWidth(), b->getHeight())) == sizes.end())
+                        sizes.push_back ({ b->getWidth(), b->getHeight() });
+        }
+        StringArray struck, lost;
+        int looked = 0;
+        float least = 1000.0f;
+        for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
+        {
+            theme->setTheme (themeId);
+            const auto& colours = paletteFor (themeId);
+            for (const auto& [w, h] : sizes)
+                for (const char* mixed : { "", u8"100·70·30", u8"5·100·60" })
+                    for (const float scale : { 1.0f, 2.0f })
+                    {
+                        Component holder;
+                        holder.setLookAndFeel (&frame.getLookAndFeel());
+                        ShareBar bar (ko (u8"박자"));
+                        holder.addAndMakeVisible (bar);
+                        holder.setSize (roundToInt ((float) w * scale), roundToInt ((float) h * scale));
+                        bar.setBounds (0, 0, w, h);
+                        bar.setTransform (AffineTransform::scale (scale));
+                        for (int percent = 0; percent <= 100; ++percent)
+                        {
+                            bar.show (0.01 * percent, ko (mixed));
+                            const auto r = readTexts (holder, scale);
+                            const auto at = String (percent) + " %" + (*mixed != 0 ? " (three values)" : "") + ", " + String (w) + " px at " + String (scale, 0) + ", " + themeName (themeId);
+                            // how far a pixel is on the way from the bar's ground to the accent: the fill goes 0.24 of it
+                            const auto ground = colours.button, accent = colours.accent;
+                            const float dr = accent.getFloatRed() - ground.getFloatRed(), dg = accent.getFloatGreen() - ground.getFloatGreen(), db = accent.getFloatBlue() - ground.getFloatBlue();
+                            auto share = [&] (Colour c)
+                            {
+                                return ((c.getFloatRed() - ground.getFloatRed()) * dr + (c.getFloatGreen() - ground.getFloatGreen()) * dg + (c.getFloatBlue() - ground.getFloatBlue()) * db)
+                                       / (dr * dr + dg * dg + db * db);
+                            };
+                            for (const auto& t : r.texts)
+                            {
+                                ++looked;
+                                const auto area = t.box.expanded (0.5f * scale, 0.0f).getSmallestIntegerContainer().getIntersection (r.behind.getBounds());
+                                float most = 0.0f;
+                                for (int y = area.getY(); y < area.getBottom(); ++y)
+                                    for (int x = area.getX(); x < area.getRight(); ++x)
+                                        most = jmax (most, share (r.behind.getPixelAt (x, y)));
+                                if (most > 0.30f)
+                                    struck.addIfNotAlreadyThere ("\"" + t.text + "\" (rows " + String (t.box.getY() / scale, 1) + " to " + String (t.box.getBottom() / scale, 1) + " of " + String (h) + ") at " + at);
+                            }
+                            // ... and the value can still be read off: the line, or its two ends, in the accent colour itself
+                            if (percent >= 3)
+                            {
+                                const float is = (float) pixelsOf (r.behind, r.behind.getBounds(), accent) / (scale * scale);
+                                least = jmin (least, is);
+                                if (is < 8.0f)
+                                    lost.add (String (is, 1) + " px at " + at);
+                            }
+                        }
+                        holder.setLookAndFeel (nullptr);
+                    }
+        }
+        theme->setTheme (ThemeId::Sakura);
+        check (ko (u8"a track's bars (음정, 박자, 레벨, 믹스): the line at the value never stands in the letters or digits, for every value 0 to 100 %, in both themes"),
+               struck.isEmpty() && looked > 3000 && sizes.size() >= 2,
+               String (looked) + " texts, " + String (sizes.size()) + " sizes, " + String (struck.size()) + " struck: " + struck.joinIntoString ("; ").substring (0, 700));
+        check ("a track's bars: the line at the value, or its two ends above and below the letters, is there for every value from 3 % on (8 px of the accent colour at least)", lost.isEmpty(),
+               "least " + String (least, 1) + " px, " + String (lost.size()) + " lost: " + lost.joinIntoString ("; ").substring (0, 500));
+    }
+
     // ---------------------------------------------------------------- the notice (an ordinary insert)
     {
         StringArray wrong;

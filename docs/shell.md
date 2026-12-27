@@ -156,5 +156,6 @@ document the plug-in was written from; it is not part of this repository.)
 - **Typed numbers** (`typedNumber`): the first number of the text; full-width digits are digits, a comma without a dot is a decimal comma, every kind of
   dash is a minus. A text without a number changes nothing.
 - **The track list** brings a newly selected track into view, and keeps it there when the size changes. Beside the note editor it is narrow and can be widened
-  at every size; without the room for both it lies over the editor's left part until it is folded back.
+  at every size; without the room for both it lies over the editor's left part until it is folded back. A bar's line stands at its value; where a name or a
+  number is written there, only the line's ends show, above and below the letters.
 - **Listening** to the original, or to the automatic correction alone, is marked by a red ground with white letters in both themes; a click ends it.
