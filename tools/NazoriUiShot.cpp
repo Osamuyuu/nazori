@@ -6303,7 +6303,8 @@ static void simpleTests (const String& prefix, Component& frame, MainView& view,
             w.deltaY = 0.2f;
             w.isReversed = w.isSmooth = w.isInertial = false;
             s.mouseWheelMove (MouseEvent (src, at, {}, MouseInputSource::defaultPressure, MouseInputSource::defaultOrientation, MouseInputSource::defaultRotation,
-                                          MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &s, &s, Time (clock += 40), at, Time (clock), 0, false), w);
+                                          MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &s, &s, Time (clock + 40), at, Time (clock + 40), 0, false), w);
+            clock += 40;
             refresh();
             const double wheeled = now();
             if (! (wheeled > dragged)) wrong.add ("wheel " + String (wheeled, 3));
