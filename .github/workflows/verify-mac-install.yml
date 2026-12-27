@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'the machine: macos-15-intel, macos-26 (Apple Silicon)'
+        description: 'the machine: macos-26-intel, macos-15-intel, macos-26 (Apple Silicon)'
         type: string
-        default: macos-15-intel
+        default: macos-26-intel
   workflow_call:   # from build.yml, right after it has published a release
 
 jobs:
   install:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
