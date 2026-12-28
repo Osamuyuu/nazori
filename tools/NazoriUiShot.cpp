@@ -5510,12 +5510,13 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
                            MouseInputSource::defaultRotation, MouseInputSource::defaultTiltX, MouseInputSource::defaultTiltY, &c, &c, t, down, t, clicks, dragged);
     };
     auto asComponent = [] (Component& c) -> Component& { return c; };
-    auto wheel = [&] (Component& c, Point<float> at, ModifierKeys mods, float dx, float dy)
+    auto wheel = [&] (Component& c, Point<float> at, ModifierKeys mods, float dx, float dy, bool smooth = false)
     {
         MouseWheelDetails w;
         w.deltaX = dx;
         w.deltaY = dy;
-        w.isReversed = w.isSmooth = w.isInertial = false;
+        w.isReversed = w.isInertial = false;
+        w.isSmooth = smooth;
         c.mouseWheelMove (mouse (c, at, at, mods.getRawFlags(), 0), w);
     };
 
@@ -5839,20 +5840,24 @@ static void noteEditorInputTests (const String& prefix, Component& frame, MainVi
         settle();
         auto& s = panel.macroPanel.centreSlider;
         const auto at = s.getLocalBounds().getCentre().toFloat();
-        s.setValue (50.0, sendNotificationSync);
-        wheel (s, at, none, 0.0f, 0.25f);
-        const double notch = s.getValue() - 50.0;
-        s.setValue (50.0, sendNotificationSync);
-        for (int k = 0; k < 25; ++k)
-            wheel (s, at, none, 0.0f, 0.01f);
-        const double fine = s.getValue() - 50.0;
-        s.setValue (50.0, sendNotificationSync);
-        s.mouseDown (mouse (s, at, at, right));
-        s.mouseDrag (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
-        s.mouseUp (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
-        const double byRight = s.getValue() - 50.0;
-        check (ko (u8"음정 맞춤: ") + "25 small messages of the wheel go as far as one of their sum, and the right button moves no slider",
-               notch > 0.5 && std::abs (fine - notch) <= 1.01 && byRight == 0.0, String (notch, 1) + " / " + String (fine, 1) + " / " + String (byRight, 1));
+        for (const bool mac : { false, true })                          // (the small ones as each system sends them)
+        {
+            const ScopedValueSetter<bool> whose (mouse::FineSlider::macWheel, mac);
+            s.setValue (50.0, sendNotificationSync);
+            wheel (s, at, none, 0.0f, 0.25f);
+            const double notch = s.getValue() - 50.0;
+            s.setValue (50.0, sendNotificationSync);
+            for (int k = 0; k < 25; ++k)
+                wheel (s, at, none, 0.0f, 0.01f, mac);
+            const double fine = s.getValue() - 50.0;
+            s.setValue (50.0, sendNotificationSync);
+            s.mouseDown (mouse (s, at, at, right));
+            s.mouseDrag (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
+            s.mouseUp (mouse (s, at.translated (60.0f, 0.0f), at, right, 1, true));
+            const double byRight = s.getValue() - 50.0;
+            check (ko (u8"음정 맞춤") + (mac ? ", a Mac's wheel" : ", a wheel on Windows") + ": 25 small messages go as far as one of their sum, and the right button moves no slider",
+                   notch > 0.5 && std::abs (fine - notch) <= 1.01 && byRight == 0.0, String (notch, 1) + " / " + String (fine, 1) + " / " + String (byRight, 1));
+        }
         panel.macroPanel.close (false);
         settle();
     }
@@ -6778,6 +6783,13 @@ struct DrawnText
     float covered = 0.0f;               // the share of its pixels that something drawn later hides
 };
 
+/** The size of a text's letters in em px, what a text program calls its size: the height of the line they stand on is 1.33 times that in
+    the font of Windows and 1.2 times in that of a Mac. */
+static float emOf (const DrawnText&);
+
+/** The pixel a point lies in (the nearest whole numbers are another one for half of all points: below the lower edge of a part, too). */
+static Point<int> pixelAt (Point<float> p) { return { (int) std::floor (p.x), (int) std::floor (p.y) }; }
+
 /** Draws into an image as every window without a graphics card does, and writes down each text; 'withText' false leaves the texts
     out: what is behind them. */
 class TextRecorder : public LowLevelGraphicsSoftwareRenderer
@@ -7058,8 +7070,8 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                 for (const auto& t : r.texts)
                 {
                     ++texts;
-                    if (t.height < smallest) { smallest = t.height; smallestText = t.text; }
-                    const auto* c = view.getComponentAt (t.box.getCentre().roundToInt());
+                    if (emOf (t) < smallest) { smallest = emOf (t); smallestText = t.text; }
+                    const auto* c = view.getComponentAt (pixelAt (t.box.getCentre()));
                     const bool isOff = c != nullptr && ! c->isEnabled();
                     off += isOff ? 1 : 0;
                     auto& low = isOff ? lowestOff : lowest;
@@ -7067,15 +7079,15 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                     if (t.contrast < (isOff ? 3.0f : 4.5f))
                         wrong.addIfNotAlreadyThere ("\"" + t.text + "\" " + String (t.contrast, 2) + " : 1");
                 }
-                // which text is what
-                auto atLeast = [&] (Component& c, const String& what, float height, bool bold)
+                // which text is what (em px)
+                auto atLeast = [&] (Component& c, const String& what, float em, bool bold)
                 {
                     const auto found = r.in (frame, c);
                     if (found.empty())
                         wrong.addIfNotAlreadyThere (what + ": no text");
                     for (const auto* t : found)
-                        if (t->height < height - 0.01f || (bold && ! t->bold))
-                            wrong.addIfNotAlreadyThere (what + " \"" + t->text + "\" " + String (t->height, 1) + (t->bold ? " bold" : ""));
+                        if (emOf (*t) < em - 0.05f || (bold && ! t->bold))
+                            wrong.addIfNotAlreadyThere (what + " \"" + t->text + "\" " + String (emOf (*t), 1) + (t->bold ? " bold" : ""));
                 };
                 auto value = [] (Knob& k) -> Component&
                 {
@@ -7097,8 +7109,8 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                 }
                 atLeast (view.linkButton, "name", name, simple);
                 atLeast (view.hintLabel, "hint bar", 15.0f, false);
-                atLeast (view.viewSwitch.simpleButton, "switch", name, simple);
-                atLeast (view.viewSwitch.fullButton, "switch", name, simple);
+                atLeast (view.viewSwitch.simpleButton, "switch", 14.0f, simple);
+                atLeast (view.viewSwitch.fullButton, "switch", 14.0f, simple);
                 if (simple)
                 {
                     atLeast (view.editButton, "name", name, true);
@@ -7112,12 +7124,12 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                             atLeast (*b, "tool", name, true);
                 }
                 if (sc.editor)
-                    atLeast (panel.canvas, "axis", simple ? 14.0f : 13.0f, false);
+                    atLeast (panel.canvas, "axis", simple ? 13.0f : 12.5f, false);
             }
-            check (where + ": every text is tall enough (names, values, captions, axis numbers, hint bar) and stands out from what is behind it "
+            check (where + ": every text is large enough (names, values, captions, axis numbers, hint bar; em px) and stands out from what is behind it "
                            "(4.5 : 1, switched off 3 : 1)",
-                   wrong.isEmpty() && texts > 150 && smallest >= (simple ? 14.0f : 13.0f) && off > 0, wrong.joinIntoString (", ").substring (0, 900));
-            say ("      MEASURED " + where + ": " + String (texts) + " texts, smallest " + String (smallest, 1) + " px (\"" + smallestText + "\"), lowest contrast "
+                   wrong.isEmpty() && texts > 150 && smallest >= (simple ? 13.0f : 12.5f) - 0.05f && off > 0, wrong.joinIntoString (", ").substring (0, 900));
+            say ("      MEASURED " + where + ": " + String (texts) + " texts, smallest " + String (smallest, 1) + " em px (\"" + smallestText + "\"), lowest contrast "
                  + String (lowest, 2) + " : 1 (\"" + lowestText + "\"), switched off " + String (lowestOff, 2) + " : 1 (\"" + lowestOffText + "\", " + String (off) + " texts)");
         }
 
@@ -7144,7 +7156,7 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                         for (const auto& t : readTexts (frame, 1.0f).texts)
                         {
                             ++texts;
-                            const auto* c = view.getComponentAt (t.box.getCentre().roundToInt());
+                            const auto* c = view.getComponentAt (pixelAt (t.box.getCentre()));
                             if (t.contrast < (c != nullptr && ! c->isEnabled() ? 3.0f : 4.5f))
                                 wrong.addIfNotAlreadyThere ("\"" + t.text + "\" " + String (t.contrast, 2) + " : 1 after " + String (themeName (from)));
                         }
@@ -7287,7 +7299,7 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
                     for (const auto& t : r.texts)
                     {
                         // (a row that is half scrolled out of the list ends there; a name the user gave may end in "...")
-                        auto* c = view.getComponentAt ((t.box.getCentre() / scale).roundToInt());
+                        auto* c = view.getComponentAt (pixelAt (t.box.getCentre() / scale));
                         const TrackRow* row = nullptr;
                         bool scrolled = false;
                         for (const auto* k : view.trackList.rows)
@@ -7327,7 +7339,6 @@ static void marksTests (const String& prefix, Component& frame, MainView& view, 
 }
 
 //==============================================================================
-static float emOf (const DrawnText&);
 
 /** The note editor's letters and marks (window plan D1), measured on its pictures in em px: the size a text program gives its letters (JUCE's
     font height is that of a line, a third more). Simple: tools 18 bold, the chosen note and the value beside a drag 20 bold, messages 15,
@@ -7532,7 +7543,7 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                         if (em < l.em) { l.em = em; l.text = t->text; }
                         if (em < a.em - 0.05f || (a.bold && ! t->bold))
                             small.addIfNotAlreadyThere (String (a.kind) + " \"" + t->text + "\" " + String (em, 1) + (a.bold && ! t->bold ? " not bold" : "") + where);
-                        const auto* c = view.getComponentAt (t->box.getCentre().roundToInt());
+                        const auto* c = view.getComponentAt (pixelAt (t->box.getCentre()));
                         const bool off = c != nullptr && ! c->isEnabled();
                         if (! off && t->contrast < l.contrast) { l.contrast = t->contrast; l.faint = t->text; }
                         if (t->contrast < (off ? 3.0f : 4.5f))
@@ -7573,7 +7584,7 @@ static void noteEditorLetterTests (const String& prefix, Component& frame, MainV
                     for (const auto* t : textsOf (panel, r))
                     {
                         // (the inspector's rows scroll where its column is low: one that is half out ends there)
-                        auto* c = view.getComponentAt ((t->box.getCentre() / scale).roundToInt());
+                        auto* c = view.getComponentAt (pixelAt (t->box.getCentre() / scale));
                         if (c != nullptr && panel.inspector.isParentOf (c) && ! panel.inspectorView.getViewArea().contains (panel.inspector.getLocalArea (c, c->getLocalBounds())))
                             continue;
                         ++texts;
@@ -9142,10 +9153,14 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
     }
 
     // ---------------------------------------------------------------- the wheel, fine movement, the other mouse buttons
+    // (the wheel as each system sends it: a notch in small messages is known by their size on Windows; a Mac marks them as smooth, and
+    // what it does not mark is a mouse's notch, however small)
+    for (const bool mac : { false, true })
     for (auto mode : { ViewMode::simple, ViewMode::full })
     {
+        const ScopedValueSetter<bool> whose (mouse::FineSlider::macWheel, mac);
         StringArray wrong;
-        const String name = mode == ViewMode::simple ? "Simple" : "Full";
+        const String name = String (mode == ViewMode::simple ? "Simple" : "Full") + (mac ? ", a Mac's wheel" : ", a wheel on Windows");
         fresh (mode, false, kDefaultWidth, kDefaultHeight);
         model.state.params.link = false;
         refresh();
@@ -9161,7 +9176,7 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
             {
                 const double start = from();
                 for (int i = 0; i < notches * pieces; ++i)
-                    turn (s, at, kNotch / (float) pieces, mods);
+                    turn (s, at, kNotch / (float) pieces, mods, mac && pieces > 1);
                 return s.getValue() - start;
             };
             const auto what = k->label.getText();
@@ -9171,6 +9186,14 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
             for (const int pieces : { 4, 30, 120 })
                 if (const double w = parts (8, pieces, {}); std::abs (w - whole) > 1.6 * step)
                     wrong.add (what + ": the same in " + String (pieces) + " parts " + String (w, 2) + ", not " + String (whole, 2));
+            if (mac)                                                    // (a wheel turned slowly)
+            {
+                const double start = from();
+                for (int i = 0; i < 8; ++i)
+                    turn (s, at, kNotch / 30.0f);
+                if (const double slow = s.getValue() - start; slow < 7.99 * step)
+                    wrong.add (what + ": eight slow notches move " + String (slow, 3) + ", less than eight steps");
+            }
             for (const auto m : { ModifierKeys::shiftModifier, ModifierKeys::ctrlModifier, ModifierKeys::commandModifier })
             {
                 const double f = parts (8, 1, ModifierKeys (m)), d = [&]
@@ -9213,8 +9236,12 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
         check (name + ": the knobs: a turn of the wheel is the same way in 1, 4, 30 or 120 messages a notch; Shift, Ctrl and Cmd move finely (a tenth); no wheel during a drag; "
                       "only the left button moves them",
                wrong.isEmpty(), String (wrong.size()) + ": " + wrong.joinIntoString ("; ").substring (0, 900));
+    }
 
-        // every button, bar and row: nothing with the right or the middle button
+    // ---------------------------------------------------------------- every button, bar and row: nothing with the right or the middle button
+    for (auto mode : { ViewMode::simple, ViewMode::full })
+    {
+        const String name = mode == ViewMode::simple ? "Simple" : "Full";
         for (const bool editor : { false, true })
         {
             StringArray moved;
@@ -9488,7 +9515,7 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
                     if (b->isVisible() && std::find (sizes.begin(), sizes.end(), std::pair<int, int> (b->getWidth(), b->getHeight())) == sizes.end())
                         sizes.push_back ({ b->getWidth(), b->getHeight() });
         }
-        StringArray struck, lost;
+        StringArray struck, lost, high;
         int looked = 0;
         float least = 1000.0f;
         for (auto themeId : { ThemeId::Sakura, ThemeId::Dark })
@@ -9522,6 +9549,8 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
                             for (const auto& t : r.texts)
                             {
                                 ++looked;
+                                if (const float off = t.box.getCentreY() / scale - 0.5f * (float) h; t.text == bar.name && std::abs (off) > 0.75f)
+                                    high.addIfNotAlreadyThere (String (off, 1) + " px, " + String (h) + " px high at " + String (scale, 0));
                                 const auto area = t.box.expanded (0.5f * scale, 0.0f).getSmallestIntegerContainer().getIntersection (r.behind.getBounds());
                                 float most = 0.0f;
                                 for (int y = area.getY(); y < area.getBottom(); ++y)
@@ -9546,6 +9575,7 @@ static void frameTests (const String& prefix, Component& frame, MainView& view, 
         check (ko (u8"a track's bars (음정, 박자, 레벨, 믹스): the line at the value never stands in the letters or digits, for every value 0 to 100 %, in both themes"),
                struck.isEmpty() && looked > 3000 && sizes.size() >= 2,
                String (looked) + " texts, " + String (sizes.size()) + " sizes, " + String (struck.size()) + " struck: " + struck.joinIntoString ("; ").substring (0, 700));
+        check ("a track's bars: the letters of the name are in the middle, not a pixel above or below it", high.isEmpty(), high.joinIntoString ("; "));
         check ("a track's bars: the line at the value, or its two ends above and below the letters, is there for every value from 3 % on (8 px of the accent colour at least)", lost.isEmpty(),
                "least " + String (least, 1) + " px, " + String (lost.size()) + " lost: " + lost.joinIntoString ("; ").substring (0, 500));
     }

@@ -35,6 +35,17 @@ namespace
     {
         return juce::GlyphArrangement::getStringWidth (f, s);
     }
+
+    /** How far down (px) a text in the middle of an area has to go for the ink of its Hangul to be in the middle there: a font has it
+        a little lower in its line (Malgun Gothic) or higher (that of a Mac). */
+    int downToMiddle (const juce::Font& f)
+    {
+        juce::GlyphArrangement g;
+        g.addLineOfText (f, ko (u8"박자"), 0.0f, 0.0f);         // (on a baseline at 0; up is negative)
+        juce::Path ink;
+        g.createPath (ink);
+        return juce::roundToInt (0.5f * (f.getDescent() - f.getAscent()) - ink.getBounds().getCentreY());
+    }
 }
 
 juce::String plainText (const juce::String& typed)
@@ -956,7 +967,7 @@ namespace
     }
 }
 
-ShareBar::ShareBar (const juce::String& n) : name (n)
+ShareBar::ShareBar (const juce::String& n) : name (n), down (downToMiddle (frameFont (kTextEm)))
 {
     setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);        // (to the right or up: more, as the knobs)
     setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -1004,7 +1015,7 @@ void ShareBar::paint (juce::Graphics& g)
     const auto r = getLocalBounds().toFloat().reduced (0.5f);
     const auto t = texts();
     const auto font = frameFont (kTextEm);
-    const auto inside = getLocalBounds().reduced (6, 0).translated (0, -1);         // (the letters' ink in the middle)
+    const auto inside = getLocalBounds().reduced (6, 0).translated (0, down);       // (the letters' ink in the middle)
     // from where to where the texts go: the name at the left and the value at the right, or one text in the middle
     using Span = juce::Range<float>;
     const float first = textWidth (t.front(), font), last = textWidth (t.back(), font), middle = inside.toFloat().getCentreX();

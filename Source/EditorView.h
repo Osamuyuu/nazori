@@ -151,6 +151,7 @@ public:
 
 private:
     juce::String other;
+    const int down;                     // (px) what puts the ink of the letters, not their line, in the middle
 };
 
 class TrackRow : public juce::Component
