@@ -171,6 +171,11 @@ at the largest scale at which 900 × 330 fit:
 
 ![Compact layout at 900 x 330](docs/screenshot_compact.png)
 
+## Changes in 1.3.1
+
+For Windows and macOS again; 1.3.0 was for Windows only. On a Mac, the letters in the bars of a track's row are in the middle of the bar (they
+would have been almost 2 px too high). The sound, and the window on Windows, are 1.3.0's.
+
 ## Changes in 1.3.0
 
 New:
